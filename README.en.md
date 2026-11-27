@@ -1,0 +1,91 @@
+English | [简体中文](README.md)
+
+# Aurora Engine
+
+A browser engine written from scratch in plain JavaScript, plus a thin macOS WKWebView shell. It does **not** use the system browser's layout engine — HTML parsing, CSS cascade, the box model, layout and painting are all implemented here, and the result is drawn onto a Canvas frame by frame.
+
+> Goal: take a browser engine apart, explain it clearly, and write it down. Code comments are in Chinese; contributions of any language are welcome.
+
+## Features
+
+- **Full rendering pipeline**: HTML parsing → CSS parsing / selector matching → cascade & inheritance → box tree → layout → Canvas 2D painting
+- **Layout**: block / inline / inline-block, floats & clearing, Flex, Grid, tables, absolute & fixed positioning, scroll containers
+- **Styling**: cascade with `!important`, inline styles, inheritance, `em/rem/%/vw/vh`, `calc()/min()/max()/clamp()`, CSS variables `var()`, media queries, `::before/::after`, `@font-face`, gradients, shadows, radii, clipping
+- **Isolated page scripts**: site scripts run inside a hidden iframe sandbox (`srcdoc` first, real URL as fallback); once the DOM settles it is serialized back and re-rendered by the engine, so JS-heavy pages still work
+- **Native network bridge**: the shell proxies `fetch` through `URLSession`, bypassing WKWebView's CORS restrictions
+- **Observable**: log panel, DOM tree / style panels, node/box/rule counters, and style/layout/paint timings
+- **Self-testing**: env-var driven batch self-tests and performance probes (see below)
+
+## Architecture
+
+```
+index.html + css/app.css     Shell UI (tabs, address bar, dev panels, start page)
+js/app.js                    Shell logic: navigation, bookmarks, weather, settings, panels
+js/engine.js                 Engine facade: load pipeline, sandbox, input, hit testing, history
+js/html-parser.js            HTML → DOM tree
+js/css-parser.js             CSS → rules / declarations
+js/selectors.js              Selector parsing and matching
+js/style.js                  Cascade, inheritance, units, shorthands
+js/layout.js                 Box tree and layout (block/inline/float/Flex/Grid/table/positioning)
+js/paint.js                  Canvas painting
+macapp/main.swift            macOS shell (Cocoa + WebKit, native fetch/font bridge)
+macapp/build.sh              One-command .app build
+```
+
+Load pipeline:
+
+1. The shell `fetch`es the HTML
+2. **Progressive first paint**: parse the static HTML and paint immediately; the address bar updates right away
+3. Page scripts run in the sandbox; when the DOM settles it is serialized back to HTML
+4. Re-parse the script-produced HTML, recompute styles, layout and paint to replace the first paint
+
+## Build & Run
+
+Requirements: macOS 11+, Xcode Command Line Tools (provides `xcrun swiftc`).
+
+```bash
+./macapp/build.sh          # produces dist/Aurora.app
+open dist/Aurora.app
+```
+
+## Self-test & Profiling Probes
+
+```bash
+# Open a URL, print stats once the page settles, and take a screenshot
+AURORA_SELFTEST=1 \
+AURORA_SELFTEST_URL=https://developer.mozilla.org/en-US/ \
+AURORA_SELFTEST_WAIT=30 \
+AURORA_PROBE=/tmp/probe.js \
+AURORA_SNAPSHOT=/tmp/shot.png \
+./dist/Aurora.app/Contents/MacOS/Aurora
+```
+
+`AURORA_PROBE` points to a snippet that runs in the shell after load; its return value is printed as `PROBE ...`. For example:
+
+```js
+(function () {
+  var e = AuroraApp.engine, s = e.getStats();
+  return 'load=' + s.load + ' firstPaint=' + s.firstPaint + ' sandbox=' + s.sandbox +
+    ' style=' + s.style + ' layout=' + s.layout + ' paint=' + s.paint;
+})()
+```
+
+## Known Limitations
+
+- Page scripts run in an isolated sandbox, so pages don't get real-origin Cookie / localStorage semantics
+- Modern CSS is not fully covered (container queries, `:has()`, parts of Grid, transitions and animations, …)
+- No multi-process or per-tab isolation: all tabs share one Canvas and one main thread
+- Only the macOS shell exists; the engine itself is plain JS and could be ported to other hosts
+
+## Contributing
+
+- Open an issue with the symptom, the URL that reproduces it, and a screenshot — `getStats()` numbers help
+- Before opening a PR, run the self-test above to make sure nothing regressed
+- Conventions: comments in Chinese; **no site-specific hacks** — fix problems in the engine; make sure `index.html` and `js/*` still parse
+- Priorities: incremental style/layout, broader CSS support, animations and transitions, per-tab isolation
+
+Roadmap: [#1](https://github.com/ikkjz/aurora-kernel/issues/1) · Newcomer tasks: [#2](https://github.com/ikkjz/aurora-kernel/issues/2)
+
+## License
+
+[GPL-3.0](LICENSE)

@@ -1,3 +1,5 @@
+简体中文 | [English](README.en.md)
+
 # Aurora 内核
 
 一个用纯 JavaScript 从零实现的浏览器内核，外加一个 macOS 的 WKWebView 外壳。它不调用系统浏览器的排版引擎——HTML 解析、CSS 层叠、盒模型、布局、绘制全部自己实现，最终把页面逐帧画到一块 Canvas 上。
@@ -81,6 +83,8 @@ AURORA_SNAPSHOT=/tmp/shot.png \
 - 提 PR 前请跑一次上面的自检，确认没有引入回归
 - 约定：代码注释用中文；**不要写站点特判/hack**，问题在内核层修；提交前保证 `index.html` 与 `js/*` 语法可解析
 - 优先方向：样式计算与布局的增量更新、更完整的 CSS 支持、动画与过渡、多标签隔离
+
+路线图：[#1](https://github.com/ikkjz/aurora-kernel/issues/1) · 新手任务：[#2](https://github.com/ikkjz/aurora-kernel/issues/2)
 
 ## 许可证
 
