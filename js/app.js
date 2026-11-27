@@ -1,0 +1,1525 @@
+/* Aurora 内核 · 应用外壳：标签页、地址栏、起始页与各类面板 */
+(function (global) {
+  'use strict';
+
+  const $ = function (id) { return document.getElementById(id); };
+
+  const STORAGE = {
+    get: function (key, fallback) {
+      try {
+        const raw = localStorage.getItem(key);
+        return raw == null ? fallback : JSON.parse(raw);
+      } catch (e) { return fallback; }
+    },
+    set: function (key, value) {
+      try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { /* ignore */ }
+    }
+  };
+
+  const DEFAULT_SETTINGS = { searchEngine: 'baidu', hiddenIcons: [], adblock: false };
+
+  const SEARCH_ENGINES = {
+    baidu: { name: '百度', url: 'https://www.baidu.com/s?wd=' },
+    google: { name: '谷歌', url: 'https://www.google.com/search?q=' },
+    bing: { name: '微软 Bing', url: 'https://www.bing.com/search?q=' }
+  };
+
+  const ICON_ROWS = [
+    ['download', '下载', true],
+    ['settings', '设置', true],
+    ['adblock', '关闭网页广告', false],
+    ['ai', 'AI 聊天', false],
+    ['star', '收藏网页', false],
+    ['toolbox', '工具箱', false],
+    ['profile', '我的', true]
+  ];
+
+  const DEFAULT_FAVS = [
+    { name: 'MDN', url: 'https://developer.mozilla.org' },
+    { name: 'GitHub', url: 'https://github.com' },
+    { name: '百度', url: 'https://www.baidu.com' },
+    { name: '谷歌', url: 'https://www.google.com' },
+    { name: '微博', url: 'https://weibo.com' },
+    { name: '知乎', url: 'https://www.zhihu.com' }
+  ];
+
+  const DEFAULT_SERVICES = [
+    { name: '音乐', glyph: '♪', url: 'https://music.163.com' },
+    { name: '视频', glyph: '▶', url: 'https://www.bilibili.com' },
+    { name: '云盘', glyph: '☁', url: 'https://pan.baidu.com' },
+    { name: '邮件', glyph: '✉', url: 'https://mail.qq.com' },
+    { name: '地图', glyph: '◎', url: 'https://map.baidu.com' },
+    { name: '商店', glyph: '▦', url: 'https://www.microsoft.com/zh-cn/store' }
+  ];
+
+  const DEFAULT_QUICK = [
+    { name: '翻译', glyph: '文', url: 'https://fanyi.baidu.com' },
+    { name: '笔记', glyph: '✎', url: '' },
+    { name: '截图', glyph: '▣', url: '' },
+    { name: '日历', glyph: '▤', url: '' }
+  ];
+
+  const DEFAULT_NOTIFICATIONS = [
+    { title: '欢迎使用 Aurora', desc: '试试地址栏右侧的工具箱与设置，图标可在设置中隐藏。', time: '刚刚' },
+    { title: '内核更新', desc: '已支持 CSS Grid、::before/::after、@font-face 与 Shadow DOM。', time: '今天 09:20' },
+    { title: '服务卡片', desc: '卡片链接指向服务，从 fw.iikjz.com 拉取。', time: '昨天' }
+  ];
+
+  const AD_CSS = [
+    '.ad, .ads, .advert, .advertisement, .advertising, .adsbygoogle',
+    '[class*="ad-slot"], [class*="ad-banner"], [class*="ads-"], [class*="banner-ad"]',
+    '[id^="ad-"], [id^="ads-"], [id*="-ad-slot"]',
+    'iframe[src*="doubleclick"], iframe[src*="googlesyndication"]'
+  ].join(',') + ' { display:none !important; }';
+
+  const AVATAR_COLORS = ['#4f6bed', '#0f9d8a', '#e0703a', '#8b5cf6', '#c2410c', '#0b7285', '#b3379c', '#2f855a'];
+
+  const state = {
+    engine: null,
+    desiredWidth: 0,
+    mode: 'home',
+    tabs: [],
+    activeTabId: null,
+    tabSeq: 1,
+    settings: DEFAULT_SETTINGS,
+    favorites: [],
+    recents: [],
+    notifications: DEFAULT_NOTIFICATIONS.slice(),
+    services: DEFAULT_SERVICES.slice(),
+    quick: DEFAULT_QUICK.slice(),
+    metrics: {},
+    docRef: null,
+    selectedLine: null,
+    logsLen: 0,
+    progressTimer: null,
+    pop: null,
+    chat: [],
+    adDoc: null,
+    downloads: []
+  };
+
+  /* ---------------- 小工具 ---------------- */
+
+  function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text != null) node.textContent = text;
+    return node;
+  }
+
+  function debounce(fn, delay) {
+    let timer = null;
+    return function () {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(fn, delay);
+    };
+  }
+
+  function hostOf(url) {
+    try { return new URL(url).hostname.replace(/^www\./, ''); }
+    catch (e) { return String(url || '').replace(/^[a-z]+:\/\//i, '').split('/')[0]; }
+  }
+
+  function initialOf(name) {
+    const s = String(name == null ? '' : name).trim();
+    return s ? s[0].toUpperCase() : '?';
+  }
+
+  function colorOf(name) {
+    let h = 0;
+    const s = String(name || '');
+    for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+    return AVATAR_COLORS[h % AVATAR_COLORS.length];
+  }
+
+  function avatar(name, cls) {
+    const node = el('span', 'avatar' + (cls ? ' ' + cls : ''), initialOf(name));
+    node.style.background = colorOf(name);
+    return node;
+  }
+
+  function toast(message) {
+    const node = $('toast');
+    if (!node) return;
+    node.textContent = message;
+    node.classList.add('show');
+    clearTimeout(node._timer);
+    node._timer = setTimeout(function () { node.classList.remove('show'); }, 2200);
+  }
+
+  function fetchJSON(url, timeout) {
+    return new Promise(function (resolve, reject) {
+      if (typeof fetch !== 'function') { reject(new Error('no fetch')); return; }
+      let ctrl = null;
+      try { ctrl = new AbortController(); } catch (e) { /* ignore */ }
+      const timer = setTimeout(function () {
+        if (ctrl) ctrl.abort();
+        reject(new Error('timeout'));
+      }, timeout || 2500);
+      fetch(url, ctrl ? { signal: ctrl.signal } : undefined).then(function (res) {
+        clearTimeout(timer);
+        if (!res.ok) throw new Error('status ' + res.status);
+        return res.json();
+      }).then(resolve, reject);
+    });
+  }
+
+  /* ---------------- 初始化 ---------------- */
+
+  function init() {
+    state.settings = Object.assign({}, DEFAULT_SETTINGS, STORAGE.get('aurora3.settings', {}));
+    if (!Array.isArray(state.settings.hiddenIcons)) state.settings.hiddenIcons = [];
+    state.favorites = STORAGE.get('aurora3.favs', null) || DEFAULT_FAVS.slice();
+    state.recents = STORAGE.get('aurora3.recent', null) || [];
+
+    state.engine = new global.Aurora.Engine($('view'), $('overlay'), {
+      onUpdate: handleUpdate,
+      onLog: handleLog
+    });
+
+    bindTabs();
+    bindToolbar();
+    bindTools();
+    bindHome();
+    bindDevTools();
+    bindPopoverDismiss();
+    applyViewport();
+    window.addEventListener('resize', debounce(applyViewport, 120));
+
+    createTab(true);
+    renderHome();
+    applyToolVisibility();
+    renderBell();
+    loadRemoteBits();
+    initWeather();
+
+    const page = readInitialPage();
+    if (page) {
+      state.engine.loadBuiltIn(page === 'start' ? 'start' : page);
+      hideHome();
+    }
+
+    document.addEventListener('keydown', handleGlobalHotkeys);
+    window.addEventListener('error', function (e) {
+      showError('运行错误: ' + (e.message || e.error));
+    });
+
+    global.AuroraApp = {
+      engine: state.engine,
+      navigate: navigate,
+      openBuiltIn: function (key) {
+        if (key === 'start') showHome();
+        else { hideHome(); state.engine.loadBuiltIn(key); }
+      }
+    };
+  }
+
+  function readInitialPage() {
+    try {
+      const params = new URLSearchParams(location.search);
+      const page = params.get('page');
+      if (page && global.Aurora.Samples.get(page)) return page;
+    } catch (e) { /* ignore */ }
+    return '';
+  }
+
+  /* ---------------- 视口 ---------------- */
+
+  function applyViewport() {
+    const stage = $('stage');
+    const engine = state.engine;
+    if (!engine || !stage) return;
+    // 网页默认铺满内容区；选择固定宽度时才按该宽度居中显示
+    const availW = Math.max(320, stage.clientWidth);
+    const availH = Math.max(320, stage.clientHeight);
+    const width = state.desiredWidth ? Math.min(state.desiredWidth, availW) : availW;
+    engine.setViewport(width, availH);
+    updateMetrics();
+  }
+
+  /* ---------------- 标签页 ---------------- */
+
+  function createTab(activate) {
+    const tab = {
+      id: 'tab' + (state.tabSeq++),
+      title: '新标签页',
+      url: 'about:start'
+    };
+    state.tabs.push(tab);
+    if (activate) {
+      state.activeTabId = tab.id;
+      showHome();
+    }
+    renderTabs();
+    return tab;
+  }
+
+  function activeTab() {
+    for (let i = 0; i < state.tabs.length; i++) {
+      if (state.tabs[i].id === state.activeTabId) return state.tabs[i];
+    }
+    return null;
+  }
+
+  function renderTabs() {
+    const wrap = $('tabs');
+    if (!wrap) return;
+    wrap.innerHTML = '';
+    state.tabs.forEach(function (tab) {
+      const node = el('div', 'tab' + (tab.id === state.activeTabId ? ' active' : ''));
+      node.title = tab.url;
+      const title = el('span', 'tab-title', tab.title || '新标签页');
+      const close = el('button', 'tab-close', '×');
+      close.type = 'button';
+      close.title = '关闭标签页';
+      close.addEventListener('click', function (e) {
+        e.stopPropagation();
+        closeTab(tab.id);
+      });
+      node.appendChild(title);
+      node.appendChild(close);
+      node.addEventListener('click', function () { activateTab(tab.id); });
+      wrap.appendChild(node);
+    });
+  }
+
+  function activateTab(id) {
+    if (id === state.activeTabId) return;
+    state.activeTabId = id;
+    const tab = activeTab();
+    renderTabs();
+    if (!tab) return;
+    if (tab.url === 'about:start') {
+      showHome();
+    } else {
+      hideHome();
+      loadIntoEngine(tab.url);
+    }
+  }
+
+  function closeTab(id) {
+    const index = state.tabs.findIndex(function (t) { return t.id === id; });
+    if (index < 0) return;
+    const wasActive = state.tabs[index].id === state.activeTabId;
+    state.tabs.splice(index, 1);
+    if (!state.tabs.length) {
+      createTab(true);
+      return;
+    }
+    if (wasActive) {
+      const next = state.tabs[Math.min(index, state.tabs.length - 1)];
+      state.activeTabId = next.id;
+      renderTabs();
+      if (next.url === 'about:start') showHome();
+      else { hideHome(); loadIntoEngine(next.url); }
+    } else {
+      renderTabs();
+    }
+  }
+
+  function syncTabFromEngine(engine) {
+    const tab = activeTab();
+    if (!tab || !engine.url || engine.url === 'about:start') return;
+    tab.url = engine.url;
+    const title = engine.title || hostOf(engine.url) || '新标签页';
+    if (tab.title !== title) {
+      tab.title = title;
+      renderTabs();
+    }
+  }
+
+  function bindTabs() {
+    $('btn-newtab').addEventListener('click', function () {
+      createTab(true);
+      $('url').focus();
+    });
+  }
+
+  /* ---------------- 起始页 ---------------- */
+
+  function showHome() {
+    state.mode = 'home';
+    $('home').hidden = false;
+    $('canvas-wrap').hidden = true;
+    const tab = activeTab();
+    if (tab) { tab.url = 'about:start'; tab.title = '新标签页'; }
+    renderTabs();
+    renderHome();
+    updateAddress(state.engine);
+    updateNav(state.engine);
+    updateStarState();
+    const input = $('url');
+    input.value = '';
+    document.title = '新标签页 · Aurora 内核';
+  }
+
+  function hideHome() {
+    state.mode = 'page';
+    $('home').hidden = true;
+    $('canvas-wrap').hidden = false;
+  }
+
+  function renderHome() {
+    renderFavorites();
+    renderRecent();
+    renderServices();
+    renderQuick();
+  }
+
+  function renderFavorites() {
+    const grid = $('fav-grid');
+    if (!grid) return;
+    grid.innerHTML = '';
+    if (!state.favorites.length) {
+      grid.appendChild(el('div', 'empty', '还没有收藏，点击地址栏的星标即可收藏当前页面。'));
+      return;
+    }
+    state.favorites.forEach(function (fav) {
+      const btn = el('button', 'fav-item');
+      btn.type = 'button';
+      btn.title = fav.url;
+      btn.appendChild(avatar(fav.name));
+      btn.appendChild(el('span', 'lbl', fav.name));
+      btn.addEventListener('click', function () { if (fav.url) navigate(fav.url); });
+      grid.appendChild(btn);
+    });
+  }
+
+  function renderRecent() {
+    const row = $('recent-row');
+    if (!row) return;
+    row.innerHTML = '';
+    if (!state.recents.length) {
+      row.appendChild(el('div', 'empty', '还没有访问记录。'));
+      return;
+    }
+    state.recents.forEach(function (item) {
+      const btn = el('button', 'recent-item');
+      btn.type = 'button';
+      btn.title = item.url;
+      const name = item.title || hostOf(item.url);
+      btn.appendChild(avatar(name));
+      btn.appendChild(el('span', 'lbl', hostOf(item.url)));
+      btn.addEventListener('click', function () { navigate(item.url); });
+      row.appendChild(btn);
+    });
+  }
+
+  function renderServices() {
+    const grid = $('svc-grid');
+    if (!grid) return;
+    grid.innerHTML = '';
+    state.services.forEach(function (svc) {
+      const btn = el('button', 'svc');
+      btn.type = 'button';
+      btn.title = svc.name;
+      btn.appendChild(el('span', null, svc.glyph || initialOf(svc.name)));
+      btn.addEventListener('click', function () {
+        if (svc.url) navigate(svc.url);
+        else toast('「' + svc.name + '」服务即将上线');
+      });
+      grid.appendChild(btn);
+    });
+  }
+
+  function renderQuick() {
+    const list = $('quick-list');
+    if (!list) return;
+    list.innerHTML = '';
+    state.quick.forEach(function (item) {
+      const btn = el('button', 'quick-tile');
+      btn.type = 'button';
+      btn.title = item.name;
+      btn.appendChild(el('span', null, item.glyph || initialOf(item.name)));
+      btn.addEventListener('click', function () {
+        if (item.url) navigate(item.url);
+        else toast('「' + item.name + '」快捷入口即将上线');
+      });
+      list.appendChild(btn);
+    });
+  }
+
+  function bindHome() {
+    $('home-search').addEventListener('submit', function (e) {
+      e.preventDefault();
+      const value = $('home-query').value.trim();
+      if (!value) { $('home-query').focus(); return; }
+      searchWith(value);
+    });
+  }
+
+  function searchWith(query) {
+    const engine = SEARCH_ENGINES[state.settings.searchEngine] || SEARCH_ENGINES.baidu;
+    navigate(engine.url + encodeURIComponent(query));
+  }
+
+  function recordVisit(engine) {
+    const url = engine.url;
+    if (!url || !/^https?:/i.test(url)) return;
+    const title = engine.title || hostOf(url);
+    const existing = state.recents.filter(function (item) { return item.url !== url; });
+    existing.unshift({ url: url, title: title, time: Date.now() });
+    state.recents = existing.slice(0, 8);
+    STORAGE.set('aurora3.recent', state.recents);
+    renderRecent();
+  }
+
+  /* ---------------- 导航 ---------------- */
+
+  function isLikelyUrl(value) {
+    if (/^[a-z][a-z0-9+.-]*:/i.test(value)) return true;
+    if (/^localhost(:\d+)?(\/|$)/i.test(value)) return true;
+    if (/^[\w-]+(\.[\w-]+)+([/:?#]|$)/.test(value)) return true;
+    return false;
+  }
+
+  function navigate(value) {
+    const engine = state.engine;
+    const text = String(value || '').trim();
+    if (!text) return;
+    if (!isLikelyUrl(text)) {
+      searchWith(text);
+      return;
+    }
+    closePopover();
+    const tab = activeTab();
+    if (tab) { tab.url = text; tab.title = '加载中…'; renderTabs(); }
+    loadIntoEngine(text);
+  }
+
+  function loadIntoEngine(url) {
+    const input = $('url');
+    if (input && document.activeElement !== input) input.value = url;
+    showProgress();
+    hideHome();
+    const result = state.engine.navigate(url);
+    if (result && typeof result.then === 'function') {
+      result.then(hideProgress, hideProgress);
+    } else {
+      setTimeout(hideProgress, 600);
+    }
+  }
+
+  function reload() {
+    const engine = state.engine;
+    if (state.mode === 'home') { renderHome(); return; }
+    if (/^https?:/i.test(engine.url)) {
+      loadIntoEngine(engine.url);
+    } else if (engine.url === 'about:start') {
+      showHome();
+    } else if (engine.url.indexOf('aurora://') === 0) {
+      state.engine.loadBuiltIn(engine.url.slice('aurora://'.length));
+    } else {
+      engine.load(engine.source, engine.url, { pushHistory: false });
+    }
+  }
+
+  function goHome() {
+    closePopover();
+    showHome();
+    $('url').blur();
+  }
+
+  function bindToolbar() {
+    const engine = state.engine;
+
+    $('address-form').addEventListener('submit', function (e) {
+      e.preventDefault();
+      const value = $('url').value.trim();
+      if (value) navigate(value);
+      $('url').blur();
+    });
+
+    $('btn-back').addEventListener('click', function () { engine.goBack(); });
+    $('btn-forward').addEventListener('click', function () { engine.goForward(); });
+    $('btn-reload').addEventListener('click', reload);
+    $('btn-start').addEventListener('click', goHome);
+    $('btn-home').addEventListener('click', goHome);
+
+    $('btn-find').addEventListener('click', function () {
+      openSearchPanel($('btn-find'));
+    });
+
+    $('file-input').addEventListener('change', function () {
+      const file = this.files && this.files[0];
+      this.value = '';
+      if (!file) return;
+      const reader = new FileReader();
+      showProgress();
+      reader.onload = function () {
+        hideHome();
+        engine.load(String(reader.result), 'file://' + file.name).then(hideProgress, hideProgress);
+      };
+      reader.readAsText(file);
+    });
+  }
+
+  /* ---------------- 工具图标 ---------------- */
+
+  function bindTools() {
+    const tools = $('tool-icons');
+    tools.addEventListener('click', function (e) {
+      const btn = e.target.closest('.tool');
+      if (!btn) return;
+      handleTool(btn.getAttribute('data-tool'), btn);
+    });
+
+    $('btn-bell').addEventListener('click', function (e) {
+      e.stopPropagation();
+      openNotifications($('btn-bell'));
+    });
+  }
+
+  function handleTool(name, btn) {
+    switch (name) {
+      case 'download': openDownloads(btn); break;
+      case 'settings': openSettings(btn); break;
+      case 'adblock': toggleAdblock(btn); break;
+      case 'ai': openAI(btn); break;
+      case 'star': toggleBookmark(); break;
+      case 'toolbox': openToolbox(btn); break;
+      case 'profile': openProfile(btn); break;
+    }
+  }
+
+  function applyToolVisibility() {
+    const hidden = state.settings.hiddenIcons || [];
+    const tools = $('tool-icons').querySelectorAll('.tool');
+    for (let i = 0; i < tools.length; i++) {
+      tools[i].hidden = hidden.indexOf(tools[i].getAttribute('data-tool')) >= 0;
+    }
+    const adBtn = document.querySelector('.tool[data-tool="adblock"]');
+    if (adBtn) adBtn.classList.toggle('on', !!state.settings.adblock);
+    updateStarState();
+  }
+
+  function updateStarState() {
+    const btn = document.querySelector('.tool[data-tool="star"]');
+    if (!btn) return;
+    const url = state.mode === 'home' ? '' : state.engine.url;
+    const marked = !!url && state.favorites.some(function (f) { return f.url === url; });
+    btn.classList.toggle('on', marked);
+  }
+
+  function toggleBookmark() {
+    const engine = state.engine;
+    if (state.mode === 'home' || !/^https?:|^file:/i.test(engine.url)) {
+      toast('当前页面无法收藏');
+      return;
+    }
+    const url = engine.url;
+    const index = state.favorites.findIndex(function (f) { return f.url === url; });
+    if (index >= 0) {
+      state.favorites.splice(index, 1);
+      toast('已取消收藏');
+    } else {
+      state.favorites.unshift({ name: engine.title || hostOf(url), url: url });
+      toast('已收藏到起始页');
+    }
+    STORAGE.set('aurora3.favs', state.favorites);
+    renderFavorites();
+    updateStarState();
+  }
+
+  function toggleAdblock(anchor) {
+    state.settings.adblock = !state.settings.adblock;
+    STORAGE.set('aurora3.settings', state.settings);
+    state.adDoc = null;
+    applyToolVisibility();
+    if (state.mode === 'page') state.engine.refresh();
+    toast(state.settings.adblock ? '已开启网页广告拦截' : '已关闭网页广告拦截');
+    if (state.pop && state.pop.kind === 'settings') {
+      closePopover();
+      openSettings(anchor);
+    }
+  }
+
+  function applyAdblock(engine) {
+    if (!state.settings.adblock || !engine.doc || state.adDoc === engine.doc) return;
+    state.adDoc = engine.doc;
+    try {
+      const sheet = global.Aurora.CSS.parse(AD_CSS);
+      engine.sheets.push(sheet);
+      engine.refresh();
+    } catch (e) { /* ignore */ }
+  }
+
+  /* ---------------- 浮层 ---------------- */
+
+  function closePopover() {
+    const pop = $('popover');
+    if (!pop) return;
+    pop.hidden = true;
+    pop.innerHTML = '';
+    state.pop = null;
+  }
+
+  function showPopover(anchor, kind) {
+    const pop = $('popover');
+    pop.hidden = false;
+    state.pop = { kind: kind, anchor: anchor };
+    positionPopover(anchor);
+  }
+
+  function positionPopover(anchor) {
+    const pop = $('popover');
+    if (!pop || pop.hidden) return;
+    const rect = anchor.getBoundingClientRect();
+    const width = pop.offsetWidth;
+    const height = pop.offsetHeight;
+    let left = rect.right - width;
+    left = Math.min(Math.max(8, left), window.innerWidth - width - 8);
+    let top = rect.bottom + 8;
+    if (top + height > window.innerHeight - 8) top = Math.max(8, rect.top - height - 8);
+    pop.style.left = Math.round(left) + 'px';
+    pop.style.top = Math.round(top) + 'px';
+  }
+
+  function togglePopover(anchor, kind, builder) {
+    if (state.pop && state.pop.kind === kind) { closePopover(); return; }
+    $('popover').innerHTML = '';
+    showPopover(anchor, kind);
+    builder($('popover'));
+    positionPopover(anchor);
+  }
+
+  function bindPopoverDismiss() {
+    document.addEventListener('mousedown', function (e) {
+      if (!state.pop) return;
+      const pop = $('popover');
+      if (pop.contains(e.target)) return;
+      if (e.target.closest('.tool') || e.target.closest('#btn-bell') || e.target.closest('#btn-find')) return;
+      closePopover();
+    });
+    window.addEventListener('resize', function () {
+      if (state.pop) positionPopover(state.pop.anchor);
+    });
+  }
+
+  /* ---------------- 下载 / 设置 / AI / 我的 / 通知 / 搜索 / 工具箱 ---------------- */
+
+  function openDownloads(anchor) {
+    togglePopover(anchor, 'download', function (pop) {
+      pop.appendChild(el('div', 'pop-title', '下载'));
+      if (!state.downloads.length) {
+        pop.appendChild(el('div', 'pop-empty', '暂无下载内容。' + '\n' + '从网页触发的下载会显示在这里。'));
+      } else {
+        state.downloads.forEach(function (item) {
+          pop.appendChild(el('div', 'pop-row', item.name));
+        });
+      }
+    });
+  }
+
+  function openSettings(anchor) {
+    togglePopover(anchor, 'settings', function (pop) {
+      pop.appendChild(el('div', 'pop-title', '设置'));
+
+      const engineRow = el('div', 'pop-row');
+      const engineInfo = el('div');
+      engineInfo.appendChild(el('div', 'k', '搜索引擎'));
+      engineInfo.appendChild(el('div', 'sub', '起始页搜索使用'));
+      const select = el('select', 'sel');
+      Object.keys(SEARCH_ENGINES).forEach(function (key) {
+        const opt = el('option', null, SEARCH_ENGINES[key].name);
+        opt.value = key;
+        if (state.settings.searchEngine === key) opt.selected = true;
+        select.appendChild(opt);
+      });
+      select.addEventListener('change', function () {
+        state.settings.searchEngine = this.value;
+        STORAGE.set('aurora3.settings', state.settings);
+        toast('搜索引擎已切换为 ' + SEARCH_ENGINES[this.value].name);
+      });
+      engineRow.appendChild(engineInfo);
+      engineRow.appendChild(select);
+      pop.appendChild(engineRow);
+
+      const adRow = el('div', 'pop-row');
+      const adInfo = el('div');
+      adInfo.appendChild(el('div', 'k', '网页广告拦截'));
+      adInfo.appendChild(el('div', 'sub', '隐藏常见广告位'));
+      const adSwitch = el('button', 'switch' + (state.settings.adblock ? ' on' : ''));
+      adSwitch.type = 'button';
+      adSwitch.addEventListener('click', function () { toggleAdblock(anchor); });
+      adRow.appendChild(adInfo);
+      adRow.appendChild(adSwitch);
+      pop.appendChild(adRow);
+
+      pop.appendChild(el('div', 'pop-sep'));
+      pop.appendChild(el('div', 'pop-title', '地址栏图标'));
+
+      ICON_ROWS.forEach(function (row) {
+        const name = row[0], label = row[1], locked = row[2];
+        const item = el('div', 'pop-row' + (locked ? ' locked' : ''));
+        item.appendChild(el('span', 'k', label));
+        if (locked) {
+          item.appendChild(el('span', 'sub', '常驻'));
+        } else {
+          const visible = state.settings.hiddenIcons.indexOf(name) < 0;
+          const sw = el('button', 'switch' + (visible ? ' on' : ''));
+          sw.type = 'button';
+          sw.addEventListener('click', function () {
+            const hidden = state.settings.hiddenIcons;
+            const idx = hidden.indexOf(name);
+            if (idx >= 0) hidden.splice(idx, 1); else hidden.push(name);
+            STORAGE.set('aurora3.settings', state.settings);
+            applyToolVisibility();
+            sw.classList.toggle('on', hidden.indexOf(name) < 0);
+          });
+          item.appendChild(sw);
+        }
+        pop.appendChild(item);
+      });
+
+      pop.appendChild(el('div', 'sub', '下载、设置与我的不可隐藏；其余图标可在设置中自由隐藏。'));
+    });
+  }
+
+  function openAI(anchor) {
+    togglePopover(anchor, 'ai', function (pop) {
+      pop.appendChild(el('div', 'pop-title', 'AI 聊天'));
+      const log = el('div', 'chat-log');
+      log.id = 'ai-log';
+      pop.appendChild(log);
+      if (!state.chat.length) {
+        state.chat.push({ role: 'ai', text: '你好，我是 Aurora 的 AI 助手。当前为本地演示模式，接入模型后即可对话。' });
+      }
+      state.chat.forEach(function (msg) {
+        log.appendChild(el('div', 'msg ' + (msg.role === 'me' ? 'me' : 'ai'), msg.text));
+      });
+      log.scrollTop = log.scrollHeight;
+
+      const row = el('div', 'chat-input');
+      const input = el('input', 'txt');
+      input.placeholder = '输入消息…';
+      const send = el('button', 'btn primary', '发送');
+      send.type = 'button';
+      send.style.flex = 'none';
+      send.style.padding = '0 14px';
+      function submit() {
+        const text = input.value.trim();
+        if (!text) return;
+        state.chat.push({ role: 'me', text: text });
+        log.appendChild(el('div', 'msg me', text));
+        input.value = '';
+        log.scrollTop = log.scrollHeight;
+        setTimeout(function () {
+          const reply = '本地演示模式：已收到「' + text + '」。接入 fw.iikjz.com 的模型服务后，我会在这里回答。';
+          state.chat.push({ role: 'ai', text: reply });
+          if ($('ai-log')) {
+            $('ai-log').appendChild(el('div', 'msg ai', reply));
+            $('ai-log').scrollTop = $('ai-log').scrollHeight;
+          }
+        }, 320);
+      }
+      send.addEventListener('click', submit);
+      input.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') { e.preventDefault(); submit(); }
+      });
+      row.appendChild(input);
+      row.appendChild(send);
+      pop.appendChild(row);
+      setTimeout(function () { input.focus(); }, 30);
+    });
+  }
+
+  function openProfile(anchor) {
+    togglePopover(anchor, 'profile', function (pop) {
+      const head = el('div', 'pop-row');
+      head.appendChild(avatar('用户'));
+      const info = el('div');
+      info.style.flex = '1';
+      info.appendChild(el('div', 'k', '用户'));
+      info.appendChild(el('div', 'sub', '本地配置文件'));
+      head.appendChild(info);
+      pop.appendChild(head);
+      pop.appendChild(el('div', 'pop-sep'));
+
+      const items = [
+        ['历史记录', function () { toast('已访问 ' + state.recents.length + ' 个页面'); closePopover(); }],
+        ['书签', function () { toast('起始页共有 ' + state.favorites.length + ' 个收藏'); closePopover(); }],
+        ['设置', function () { openSettings(anchor); }],
+        ['关于 Aurora', function () { toast('Aurora 内核 · 自研渲染引擎'); closePopover(); }]
+      ];
+      items.forEach(function (item) {
+        const btn = el('button', 'pop-item', item[0]);
+        btn.type = 'button';
+        btn.addEventListener('click', item[1]);
+        pop.appendChild(btn);
+      });
+    });
+  }
+
+  function fillNotifications(pop) {
+    pop.innerHTML = '';
+    pop.appendChild(el('div', 'pop-title', '通知 · 来自 fw.iikjz.com'));
+    state.notifications.forEach(function (item) {
+      const row = el('div', 'notif');
+      row.appendChild(el('span', 'ico', '!'));
+      const body = el('div');
+      body.appendChild(el('div', 't', item.title || '通知'));
+      body.appendChild(el('div', 'd', item.desc || ''));
+      body.appendChild(el('div', 'd', item.time || ''));
+      row.appendChild(body);
+      pop.appendChild(row);
+    });
+  }
+
+  function openNotifications(anchor) {
+    togglePopover(anchor, 'notifications', function (pop) {
+      fillNotifications(pop);
+      const dot = $('bell-dot');
+      if (dot) dot.classList.add('hidden');
+      fetchJSON('https://fw.iikjz.com/notifications.json', 1800).then(function (list) {
+        if (Array.isArray(list) && list.length) {
+          state.notifications = list.map(normalizeNotification);
+          const open = $('popover');
+          if (!open.hidden && state.pop && state.pop.kind === 'notifications') fillNotifications(open);
+        }
+      }, function () { /* 保持默认通知 */ });
+    });
+  }
+
+  function normalizeNotification(item) {
+    return {
+      title: item.title || item.name || '通知',
+      desc: item.desc || item.body || item.content || '',
+      time: item.time || item.date || ''
+    };
+  }
+
+  function openSearchPanel(anchor) {
+    togglePopover(anchor, 'search', function (pop) {
+      pop.appendChild(el('div', 'pop-title', '搜索网页'));
+      const input = el('input', 'txt');
+      input.placeholder = '输入关键词并回车';
+      input.style.width = '100%';
+      input.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          const value = input.value.trim();
+          if (value) searchWith(value);
+        }
+      });
+      pop.appendChild(input);
+      const hint = el('div', 'sub', '使用 ' + (SEARCH_ENGINES[state.settings.searchEngine] || SEARCH_ENGINES.baidu).name + ' 搜索');
+      hint.style.marginTop = '8px';
+      pop.appendChild(hint);
+      setTimeout(function () { input.focus(); }, 30);
+    });
+  }
+
+  function openToolbox(anchor) {
+    togglePopover(anchor, 'toolbox', function (pop) {
+      pop.appendChild(el('div', 'pop-title', '工具箱'));
+
+      const wRow = el('div', 'pop-row');
+      wRow.appendChild(el('span', 'k', '页面宽度'));
+      const widthSel = el('select', 'sel');
+      const widthOptions = [[0, '铺满内容区'], [1200, '1200 px'], [1024, '1024 px'], [768, '768 px'], [430, '430 px']];
+      widthOptions.forEach(function (item) {
+        const opt = el('option', null, item[1]);
+        opt.value = String(item[0]);
+        if (state.desiredWidth === item[0]) opt.selected = true;
+        widthSel.appendChild(opt);
+      });
+      widthSel.addEventListener('change', function () {
+        state.desiredWidth = parseInt(this.value, 10) || 0;
+        applyViewport();
+      });
+      wRow.appendChild(widthSel);
+      pop.appendChild(wRow);
+
+      const sRow = el('div', 'pop-row');
+      sRow.appendChild(el('span', 'k', '内置页面'));
+      const sampleSel = el('select', 'sel');
+      const placeholder = el('option', null, '选择页面…');
+      placeholder.value = '';
+      sampleSel.appendChild(placeholder);
+      global.Aurora.Samples.list().forEach(function (item) {
+        const opt = el('option', null, item.title.replace(' · Aurora 内核', ''));
+        opt.value = item.key;
+        sampleSel.appendChild(opt);
+      });
+      sampleSel.addEventListener('change', function () {
+        const key = this.value;
+        this.value = '';
+        if (!key) return;
+        closePopover();
+        if (key === 'start') showHome();
+        else { hideHome(); state.engine.loadBuiltIn(key); }
+      });
+      sRow.appendChild(sampleSel);
+      pop.appendChild(sRow);
+
+      const actions = el('div', 'pop-actions');
+      const paste = el('button', 'btn', '粘贴 HTML');
+      paste.type = 'button';
+      paste.addEventListener('click', function () {
+        const html = window.prompt('粘贴要渲染的 HTML 源码：',
+          '<!DOCTYPE html><html><head><title>测试页</title><style>body{font-family:-apple-system,"PingFang SC",sans-serif;padding:40px}h1{color:#2f6fed}</style></head><body><h1>Hello, Aurora!</h1><p>这是一段由自研内核渲染的 HTML。</p></body></html>');
+        if (html != null) {
+          closePopover();
+          hideHome();
+          showProgress();
+          state.engine.load(html, 'about:blank').then(hideProgress, hideProgress);
+        }
+      });
+      const file = el('button', 'btn', '打开文件');
+      file.type = 'button';
+      file.addEventListener('click', function () { $('file-input').click(); });
+      actions.appendChild(paste);
+      actions.appendChild(file);
+      pop.appendChild(actions);
+
+      pop.appendChild(el('div', 'pop-sep'));
+
+      const dtRow = el('div', 'pop-row');
+      dtRow.appendChild(el('span', 'k', '开发者工具'));
+      const dtSwitch = el('button', 'switch' + ($('devtools').classList.contains('hidden') ? '' : ' on'));
+      dtSwitch.type = 'button';
+      dtSwitch.addEventListener('click', function () {
+        toggleDevTools();
+        dtSwitch.classList.toggle('on', !$('devtools').classList.contains('hidden'));
+      });
+      dtRow.appendChild(dtSwitch);
+      pop.appendChild(dtRow);
+
+      const mRow = el('div', 'pop-row');
+      mRow.appendChild(el('span', 'k', '引擎信息'));
+      const metrics = el('span', 'sub', metricsText());
+      metrics.id = 'tb-metrics';
+      mRow.appendChild(metrics);
+      pop.appendChild(mRow);
+    });
+  }
+
+  function metricsText() {
+    const m = state.metrics;
+    if (!m.viewport) return '—';
+    return m.viewport + ' · ' + m.boxes + ' 盒 · ' + m.style + '/' + m.layout + '/' + m.paint + ' ms';
+  }
+
+  /* ---------------- 引擎更新 ---------------- */
+
+  function updateAddress(engine) {
+    const input = $('url');
+    if (!input) return;
+    const isHome = state.mode === 'home' || engine.url === 'about:start';
+    if (document.activeElement !== input) {
+      input.value = isHome ? '' : engine.url;
+    }
+    const lock = $('scheme-badge');
+    lock.classList.remove('insecure');
+    if (/^https:/i.test(engine.url)) lock.title = '安全连接';
+    else if (/^http:/i.test(engine.url)) { lock.classList.add('insecure'); lock.title = '不安全连接'; }
+    else lock.title = '本地页面';
+  }
+
+  function updateNav(engine) {
+    const back = $('btn-back');
+    const forward = $('btn-forward');
+    if (!back || !forward) return;
+    back.disabled = state.mode === 'home' || !engine.canGoBack();
+    forward.disabled = state.mode === 'home' || !engine.canGoForward();
+  }
+
+  function updateMetrics() {
+    const engine = state.engine;
+    if (!engine) return;
+    const stats = engine.stats || { style: 0, layout: 0, paint: 0, boxes: 0, nodes: 0 };
+    state.metrics = {
+      viewport: engine.viewport.width + '×' + engine.viewport.height,
+      style: stats.style.toFixed(1),
+      layout: stats.layout.toFixed(1),
+      paint: stats.paint.toFixed(1),
+      boxes: stats.boxes,
+      nodes: stats.nodes
+    };
+    const node = $('tb-metrics');
+    if (node) node.textContent = metricsText();
+  }
+
+  function handleUpdate(engine, opts) {
+    // light：渐进首屏的静态预渲染，只更新地址栏等轻量 UI，
+    // 耗时的 DOM 树 / 样式面板留给脚本沙箱结果回来后的完整更新
+    const light = !!(opts && opts.light);
+    if (!light) applyAdblock(engine);
+    updateAddress(engine);
+    updateNav(engine);
+    updateMetrics();
+    updateStarState();
+
+    if (engine.url === 'about:start') {
+      if (state.mode !== 'home') showHome();
+    } else if (state.mode === 'home' && engine.doc) {
+      hideHome();
+    }
+
+    if (!light && state.docRef !== engine.doc) {
+      state.docRef = engine.doc;
+      state.selectedLine = null;
+      rebuildDomTree(engine);
+      $('console-list').innerHTML = '';
+      state.logsLen = 0;
+      (engine.logs || []).forEach(renderLogLine);
+      updateStylePanel(engine);
+    }
+
+    syncTabFromEngine(engine);
+    if (!light) recordVisit(engine);
+    updateInfo(engine);
+    if (!light) updateStylePanel(engine);
+    document.title = (engine.title || 'Aurora') + ' · Aurora 内核';
+  }
+
+  function showProgress() {
+    $('progress').classList.add('loading');
+    if (state.progressTimer) clearTimeout(state.progressTimer);
+    state.progressTimer = setTimeout(hideProgress, 8000);
+  }
+
+  function hideProgress() {
+    $('progress').classList.remove('loading');
+    if (state.progressTimer) {
+      clearTimeout(state.progressTimer);
+      state.progressTimer = null;
+    }
+  }
+
+  /* ---------------- 热键 ---------------- */
+
+  function handleGlobalHotkeys(e) {
+    if (e.key === 'Escape') {
+      if (state.pop) { closePopover(); return; }
+      if (document.activeElement === $('url')) $('url').blur();
+    }
+    const meta = e.metaKey || e.ctrlKey;
+    if (!meta) return;
+    const key = e.key.toLowerCase();
+    if (key === 'l') {
+      e.preventDefault();
+      $('url').focus();
+      $('url').select();
+    } else if (key === 'r') {
+      e.preventDefault();
+      reload();
+    } else if (key === 'i' && e.shiftKey) {
+      e.preventDefault();
+      toggleDevTools();
+    } else if (key === 't') {
+      e.preventDefault();
+      createTab(true);
+    } else if (key === 'w') {
+      e.preventDefault();
+      if (state.activeTabId) closeTab(state.activeTabId);
+    } else if (e.key === '[') {
+      e.preventDefault();
+      state.engine.goBack();
+    } else if (e.key === ']') {
+      e.preventDefault();
+      state.engine.goForward();
+    }
+  }
+
+  /* ---------------- 控制台 ---------------- */
+
+  function handleLog(entry) {
+    if (state.logsLen === 0) $('console-list').innerHTML = '';
+    renderLogLine(entry);
+    state.logsLen++;
+    updateInfo(state.engine);
+  }
+
+  function renderLogLine(entry) {
+    const list = $('console-list');
+    if (!list) return;
+    const line = el('div', 'console-line' + (entry.level === 'warn' ? ' warn' : entry.level === 'error' ? ' error' : ''));
+    line.appendChild(el('span', 't', entry.time.toLocaleTimeString('zh-CN', { hour12: false })));
+    line.appendChild(el('span', 'm', entry.message));
+    list.appendChild(line);
+    while (list.children.length > 200) list.removeChild(list.firstChild);
+    list.scrollTop = list.scrollHeight;
+  }
+
+  /* ---------------- 引擎信息 ---------------- */
+
+  function updateInfo(engine) {
+    const stats = engine.stats;
+    const cards = [
+      ['DOM 节点', stats.nodes, ''],
+      ['布局盒', stats.boxes, ''],
+      ['样式规则', stats.rules, ''],
+      ['样式计算', stats.style.toFixed(1), 'ms'],
+      ['布局', stats.layout.toFixed(1), 'ms'],
+      ['绘制', stats.paint.toFixed(1), 'ms'],
+      ['文档高度', Math.round(engine.docHeight || 0), 'px'],
+      ['滚动位置', Math.round(engine.scrollY || 0), 'px']
+    ];
+    let html = '<div class="info-grid">';
+    cards.forEach(function (c) {
+      html += '<div class="info-card"><div class="label">' + c[0] + '</div><div class="value">' +
+        c[1] + '<small>' + c[2] + '</small></div></div>';
+    });
+    html += '</div>';
+    html += '<div class="info-note">' +
+      '内核流水线：HTML 解析 → 选择器匹配 / 层叠 → 盒树布局 → Canvas 绘制。' +
+      '站点脚本先在隐藏沙箱中执行，再把稳定后的 DOM 交给内核；' +
+      '已支持 <code>CSS Grid（含 grid-template-areas）</code>、<code>::before / ::after</code>、' +
+      '<code>@font-face</code>、声明式 <code>Shadow DOM</code> 与 <code>srcset</code> 图片。' +
+      '在左侧画布中悬停、点击链接、滚轮滚动、聚焦输入框均可交互。' +
+      '</div>';
+    $('info-panel').innerHTML = html;
+  }
+
+  /* ---------------- DOM 树 ---------------- */
+
+  function rebuildDomTree(engine) {
+    const container = $('dom-tree');
+    container.innerHTML = '';
+    if (!engine.doc) {
+      container.innerHTML = '<div class="style-empty">暂无文档</div>';
+      return;
+    }
+    const root = engine.doc.documentElement;
+    if (!root) return;
+    container.appendChild(createDomNode(root, 0));
+  }
+
+  function createDomNode(node, depth) {
+    const wrapper = el('div', 'dom-node');
+    const line = el('div', 'dom-line');
+    wrapper.appendChild(line);
+
+    const caret = el('span', 'dom-caret');
+
+    if (node.nodeType === 1) {
+      const hasChildren = node.children && node.children.length > 0;
+      caret.textContent = hasChildren ? '▾' : '•';
+      if (!hasChildren) caret.classList.add('empty');
+      line.appendChild(caret);
+
+      const open = el('span');
+      open.innerHTML = '&lt;<span class="tag-name">' + node.tagName.toLowerCase() + '</span>';
+      line.appendChild(open);
+
+      const attrs = node.attributes || {};
+      const keys = Object.keys(attrs).slice(0, 4);
+      keys.forEach(function (k) {
+        line.appendChild(el('span', 'attr-name', ' ' + k));
+        if (attrs[k] !== '') line.appendChild(el('span', 'attr-val', '="' + truncate(attrs[k], 42) + '"'));
+      });
+      if (Object.keys(attrs).length > 4) line.appendChild(el('span', 'attr-name', ' …'));
+      const close = el('span');
+      close.innerHTML = '&gt;';
+      line.appendChild(close);
+
+      if (hasChildren) {
+        const children = el('div', 'dom-children');
+        if (depth >= 4) children.classList.add('collapsed');
+        for (let i = 0; i < node.children.length; i++) {
+          const child = node.children[i];
+          if (child.nodeType === 8) continue;
+          children.appendChild(createDomNode(child, depth + 1));
+        }
+        wrapper.appendChild(children);
+
+        caret.addEventListener('click', function (e) {
+          e.stopPropagation();
+          const collapsed = children.classList.toggle('collapsed');
+          caret.textContent = collapsed ? '▸' : '▾';
+        });
+      }
+
+      line.addEventListener('click', function () { selectInTree(node, line); });
+    } else if (node.nodeType === 3) {
+      caret.classList.add('empty');
+      line.appendChild(caret);
+      line.appendChild(el('span', 'dom-text', truncate(String(node.data || '').trim(), 70) || ' '));
+      line.addEventListener('click', function () { selectInTree(node.parent, line); });
+    } else {
+      return wrapper;
+    }
+
+    return wrapper;
+  }
+
+  function truncate(str, len) {
+    const s = String(str).replace(/\s+/g, ' ').trim();
+    return s.length > len ? s.slice(0, len) + '…' : s;
+  }
+
+  function selectInTree(node, line) {
+    if (!node || node.nodeType !== 1) return;
+    const engine = state.engine;
+    engine.selectElement(node);
+    const previous = document.querySelector('.dom-line.selected');
+    if (previous) previous.classList.remove('selected');
+    if (line) line.classList.add('selected');
+    state.selectedLine = line;
+    updateStylePanel(engine);
+  }
+
+  /* ---------------- 样式面板 ---------------- */
+
+  function updateStylePanel(engine) {
+    const panel = $('style-panel');
+    const node = engine.selectedElement;
+    if (!node || !node._style) {
+      panel.innerHTML = '<div class="style-empty">在 DOM 树中选择一个元素，或在画布中点击元素后再查看。</div>';
+      return;
+    }
+    const style = node._style;
+    const box = node._box;
+
+    let html = '';
+    html += '<div class="style-section"><h4>所选元素</h4>';
+    html += '<div class="style-row"><span class="k">tag</span><span class="v">' + node.tagName.toLowerCase() + '</span></div>';
+    if (node.attributes.id) html += '<div class="style-row"><span class="k">id</span><span class="v">' + node.attributes.id + '</span></div>';
+    if (node.classes.length) html += '<div class="style-row"><span class="k">class</span><span class="v">' + node.classes.join(' ') + '</span></div>';
+    html += '</div>';
+
+    if (box) {
+      const b = box.border;
+      const p = box.padding;
+      const m = box.margin;
+      html += '<div class="style-section"><h4>盒模型</h4><div class="boxmodel">';
+      html += 'margin: <b>' + fmt(m.top) + '</b> <b>' + fmt(m.right) + '</b> <b>' + fmt(m.bottom) + '</b> <b>' + fmt(m.left) + '</b><br>';
+      html += 'border: <b>' + fmt(b.top) + '</b> <b>' + fmt(b.right) + '</b> <b>' + fmt(b.bottom) + '</b> <b>' + fmt(b.left) + '</b><br>';
+      html += 'padding: <b>' + fmt(p.top) + '</b> <b>' + fmt(p.right) + '</b> <b>' + fmt(p.bottom) + '</b> <b>' + fmt(p.left) + '</b><br>';
+      html += 'content: <b>' + Math.round(box.contentW) + ' × ' + Math.round(box.contentH) + '</b>';
+      html += '</div></div>';
+    }
+
+    const props = [
+      ['display', style.display],
+      ['position', style.position],
+      ['width', style.width || 'auto'],
+      ['height', style.height || 'auto'],
+      ['color', style.color],
+      ['background', style.backgroundColor],
+      ['font-size', style.fontSize + 'px'],
+      ['font-weight', String(style.fontWeight)],
+      ['line-height', style.lineHeight + 'px'],
+      ['text-align', style.textAlign],
+      ['flex-direction', style.flexDirection],
+      ['justify-content', style.justifyContent],
+      ['align-items', style.alignItems],
+      ['flex-grow', String(style.flexGrow)],
+      ['overflow', style.overflowX + ' / ' + style.overflowY],
+      ['border-radius', style.borderRadius.tl],
+      ['margin', [style.margin.top, style.margin.right, style.margin.bottom, style.margin.left].join(' ')],
+      ['padding', [style.padding.top, style.padding.right, style.padding.bottom, style.padding.left].join(' ')]
+    ];
+
+    html += '<div class="style-section"><h4>计算样式</h4>';
+    props.forEach(function (p) {
+      html += '<div class="style-row"><span class="k">' + p[0] + '</span><span class="v">' + escapeHTML(String(p[1])) + '</span></div>';
+    });
+    html += '</div>';
+
+    panel.innerHTML = html;
+  }
+
+  function fmt(n) { return Math.round(n * 10) / 10; }
+
+  function escapeHTML(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  /* ---------------- 开发者工具 ---------------- */
+
+  function bindDevTools() {
+    const tabs = document.querySelectorAll('.dt-tab');
+    tabs.forEach(function (tab) {
+      tab.addEventListener('click', function () {
+        tabs.forEach(function (t) { t.classList.remove('active'); });
+        tab.classList.add('active');
+        document.querySelectorAll('.dt-pane').forEach(function (pane) {
+          pane.classList.toggle('active', pane.getAttribute('data-pane') === tab.getAttribute('data-tab'));
+        });
+      });
+    });
+    $('dt-close').addEventListener('click', function () { toggleDevTools(false); });
+  }
+
+  function toggleDevTools(force) {
+    const panel = $('devtools');
+    const shouldShow = force == null ? panel.classList.contains('hidden') : force;
+    panel.classList.toggle('hidden', !shouldShow);
+    setTimeout(applyViewport, 280);
+  }
+
+  /* ---------------- 通知标记 ---------------- */
+
+  function renderBell() {
+    const dot = $('bell-dot');
+    if (dot) dot.classList.toggle('hidden', !state.notifications.length);
+  }
+
+  /* ---------------- 远端内容（失败则用默认） ---------------- */
+
+  function loadRemoteBits() {
+    fetchJSON('https://fw.iikjz.com/notifications.json', 2200).then(function (list) {
+      if (Array.isArray(list) && list.length) {
+        state.notifications = list.map(normalizeNotification);
+        renderBell();
+      }
+    }, function () { /* 使用默认通知 */ });
+
+    fetchJSON('https://fw.iikjz.com/services.json', 2200).then(function (list) {
+      if (!Array.isArray(list) || !list.length) return;
+      state.services = list.map(function (item) {
+        return { name: item.name || '服务', glyph: item.glyph || item.icon || initialOf(item.name), url: item.url || '' };
+      });
+      renderServices();
+    }, function () { /* 使用默认服务 */ });
+
+    fetchJSON('https://fw.iikjz.com/widgets.json', 2200).then(function (list) {
+      if (!Array.isArray(list) || !list.length) return;
+      state.quick = list.map(function (item) {
+        return { name: item.name || '入口', glyph: item.glyph || item.icon || initialOf(item.name), url: item.url || '' };
+      });
+      renderQuick();
+    }, function () { /* 使用默认快捷入口 */ });
+  }
+
+  /* ---------------- 首页天气（真实数据） ---------------- */
+
+  // WMO 天气代码 → 中文描述（Open-Meteo 使用 WMO 4677 编码）
+  const WEATHER_CODES = {
+    0: '晴', 1: '晴间多云', 2: '多云', 3: '阴',
+    45: '雾', 48: '雾凇',
+    51: '小毛雨', 53: '毛雨', 55: '大毛雨', 56: '冻毛雨', 57: '冻毛雨',
+    61: '小雨', 63: '中雨', 65: '大雨', 66: '冻雨', 67: '冻雨',
+    71: '小雪', 73: '中雪', 75: '大雪', 77: '雪粒',
+    80: '阵雨', 81: '强阵雨', 82: '暴雨', 85: '阵雪', 86: '强阵雪',
+    95: '雷阵雨', 96: '雷阵雨伴冰雹', 99: '强雷雨伴冰雹'
+  };
+
+  function weatherLabel(code) {
+    return Object.prototype.hasOwnProperty.call(WEATHER_CODES, code) ? WEATHER_CODES[code] : '未知';
+  }
+
+  function renderWeather(data) {
+    const box = $('weather');
+    if (!box || !data || data.temp == null) return;
+    const b = box.querySelector('b');
+    const span = box.querySelector('span');
+    if (b) b.textContent = Math.round(data.temp) + '°';
+    if (span) {
+      const label = weatherLabel(data.code);
+      span.textContent = data.city ? label + ' · ' + data.city : label;
+    }
+    box.title = '实时天气' + (data.humidity != null ? ' · 湿度 ' + Math.round(data.humidity) + '%' : '') +
+      (data.time ? ' · 更新于 ' + new Date(data.time).toLocaleTimeString() : '');
+  }
+
+  function renderWeatherHint(text) {
+    const box = $('weather');
+    if (!box) return;
+    const span = box.querySelector('span');
+    if (span) span.textContent = text;
+  }
+
+  /** 天气：先用本地缓存立刻显示，再异步换成实时数据 */
+  function initWeather() {
+    const cached = STORAGE.get('aurora3.weather', null);
+    if (cached && cached.temp != null) {
+      renderWeather(cached);
+      // 30 分钟内的数据够新，不必立刻再请求
+      if (Date.now() - (cached.time || 0) < 30 * 60 * 1000) return;
+    }
+    refreshWeather();
+    setInterval(refreshWeather, 30 * 60 * 1000);
+  }
+
+  function refreshWeather() {
+    locateWeatherCity().then(function (loc) {
+      const url = 'https://api.open-meteo.com/v1/forecast?latitude=' + loc.lat +
+        '&longitude=' + loc.lon +
+        '&current=temperature_2m,relative_humidity_2m,weather_code&timezone=auto';
+      // 城市名与天气并行请求：IP 服务返回的多是英文名，这里换成中文
+      const cityName = localizeCityName(loc.city);
+      return Promise.all([fetchJSON(url, 6000), cityName]).then(function (out) {
+        const res = out[0];
+        const city = out[1] || loc.city;
+        const cur = res && res.current;
+        if (!cur || cur.temperature_2m == null) throw new Error('weather payload');
+        const data = {
+          temp: cur.temperature_2m,
+          code: cur.weather_code,
+          humidity: cur.relative_humidity_2m,
+          city: city,
+          time: Date.now()
+        };
+        STORAGE.set('aurora3.weather', data);
+        renderWeather(data);
+      });
+    }).catch(function () {
+      if (!STORAGE.get('aurora3.weather', null)) renderWeatherHint('获取失败');
+    });
+  }
+
+  /** 把英文城市名换成中文（Open-Meteo 地名库支持 language=zh），失败则原样返回 */
+  function localizeCityName(name) {
+    if (!name || /[\u4e00-\u9fa5]/.test(name)) return Promise.resolve(name);
+    return fetchJSON('https://geocoding-api.open-meteo.com/v1/search?name=' +
+      encodeURIComponent(name) + '&language=zh&count=1', 4000).then(function (j) {
+      const first = j && j.results && j.results[0];
+      if (!first || !first.name) return name;
+      // "石家庄市" → "石家庄"，保留两字以上的地名
+      return first.name.length > 2 ? first.name.replace(/市$/, '') : first.name;
+    }, function () { return name; });
+  }
+
+  /** IP 定位（免权限）：依次尝试免费服务，都失败就用北京；结果缓存一天 */
+  function locateWeatherCity() {
+    const cached = STORAGE.get('aurora3.geo', null);
+    if (cached && cached.time && Date.now() - cached.time < 24 * 60 * 60 * 1000) {
+      return Promise.resolve(cached);
+    }
+    const attempts = [
+      function () {
+        return fetchJSON('https://ipwho.is/', 4500).then(function (j) {
+          if (!j || j.success === false || j.latitude == null) throw new Error('ipwho');
+          return { lat: j.latitude, lon: j.longitude, city: j.city || j.region || '' };
+        });
+      },
+      function () {
+        return fetchJSON('https://ipinfo.io/json', 4500).then(function (j) {
+          const loc = j && String(j.loc || '').split(',');
+          if (!loc || loc.length !== 2) throw new Error('ipinfo');
+          return { lat: parseFloat(loc[0]), lon: parseFloat(loc[1]), city: j.city || j.region || '' };
+        });
+      }
+    ];
+    let chain = Promise.reject(new Error('no source'));
+    attempts.forEach(function (fn) { chain = chain.catch(fn); });
+    return chain.then(function (loc) {
+      loc.time = Date.now();
+      STORAGE.set('aurora3.geo', loc);
+      return loc;
+    }, function () {
+      return { lat: 39.9042, lon: 116.4074, city: '北京' };
+    });
+  }
+
+  /* ---------------- 错误提示 ---------------- */
+
+  function showError(message) {
+    const overlay = $('error-overlay');
+    overlay.textContent = message;
+    overlay.classList.add('show');
+    setTimeout(function () { overlay.classList.remove('show'); }, 6000);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+})(window);

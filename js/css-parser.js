@@ -1,0 +1,354 @@
+/* Aurora 内核 · CSS 解析器 */
+(function (global) {
+  'use strict';
+
+  function removeComments(css) {
+    return css.replace(/\/\*[\s\S]*?\*\//g, '');
+  }
+
+  /* 从 from 开始找到顶层终止字符，跳过字符串 / 括号 */
+  function findTopLevel(css, from, targets) {
+    let quote = null;
+    let paren = 0;
+    let bracket = 0;
+    for (let i = from; i < css.length; i++) {
+      const ch = css[i];
+      if (quote) {
+        if (ch === '\\') { i++; continue; }
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") { quote = ch; continue; }
+      if (ch === '(') { paren++; continue; }
+      if (ch === ')') { if (paren > 0) paren--; continue; }
+      if (ch === '[') { bracket++; continue; }
+      if (ch === ']') { if (bracket > 0) bracket--; continue; }
+      if (paren === 0 && bracket === 0 && targets.indexOf(ch) !== -1) return i;
+    }
+    return -1;
+  }
+
+  function readBlock(css, braceIndex) {
+    let depth = 0;
+    let quote = null;
+    let paren = 0;
+    for (let i = braceIndex; i < css.length; i++) {
+      const ch = css[i];
+      if (quote) {
+        if (ch === '\\') { i++; continue; }
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") { quote = ch; continue; }
+      if (ch === '(') { paren++; continue; }
+      if (ch === ')') { if (paren > 0) paren--; continue; }
+      if (ch === '{') { depth++; continue; }
+      if (ch === '}') {
+        depth--;
+        if (depth === 0) return { content: css.slice(braceIndex + 1, i), end: i + 1 };
+      }
+    }
+    return { content: css.slice(braceIndex + 1), end: css.length };
+  }
+
+  function splitTopLevel(text, sep) {
+    const out = [];
+    let start = 0;
+    let quote = null;
+    let paren = 0;
+    let bracket = 0;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (quote) {
+        if (ch === '\\') { i++; continue; }
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") { quote = ch; continue; }
+      if (ch === '(') { paren++; continue; }
+      if (ch === ')') { if (paren > 0) paren--; continue; }
+      if (ch === '[') { bracket++; continue; }
+      if (ch === ']') { if (bracket > 0) bracket--; continue; }
+      if (paren === 0 && bracket === 0 && ch === sep) {
+        out.push(text.slice(start, i));
+        start = i + 1;
+      }
+    }
+    out.push(text.slice(start));
+    return out;
+  }
+
+  function parseDeclarations(text) {
+    const decls = [];
+    const parts = splitTopLevel(text, ';');
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i].trim();
+      if (!part) continue;
+      const colon = findTopLevel(part, 0, ':');
+      if (colon === -1) continue;
+      let prop = part.slice(0, colon).trim().toLowerCase();
+      let value = part.slice(colon + 1).trim();
+      if (!prop || !value) continue;
+      let important = false;
+      if (/!\s*important\s*$/i.test(value)) {
+        important = true;
+        value = value.replace(/!\s*important\s*$/i, '').trim();
+      }
+      decls.push({ property: prop, value: value, important: important });
+    }
+    return decls;
+  }
+
+  const LENGTH_RE = /^([+-]?\d*\.?\d+)\s*(px|pt|em|rem|%|vw|vh|vmin|vmax|ch|ex|cm|mm|in|pc|q)?$/i;
+
+  function mediaLength(str, viewport) {
+    const m = String(str).trim().match(LENGTH_RE);
+    if (!m) return null;
+    const n = parseFloat(m[1]);
+    const unit = (m[2] || 'px').toLowerCase();
+    switch (unit) {
+      case 'px': return n;
+      case 'pt': return n * 96 / 72;
+      case 'pc': return n * 16;
+      case 'in': return n * 96;
+      case 'cm': return n * 96 / 2.54;
+      case 'mm': return n * 96 / 25.4;
+      case 'em': case 'rem': return n * 16;
+      case 'vw': return n * (viewport ? viewport.width : 1200) / 100;
+      case 'vh': return n * (viewport ? viewport.height : 800) / 100;
+      default: return null;
+    }
+  }
+
+  // 桌面 Safari 的常态媒体特性取值；命中则表示条件成立
+  const MEDIA_FEATURE_DEFAULTS = {
+    'hover': 'hover', 'any-hover': 'hover',
+    'pointer': 'fine', 'any-pointer': 'fine',
+    'prefers-color-scheme': 'light',
+    'prefers-reduced-motion': 'no-preference',
+    'prefers-reduced-transparency': 'no-preference',
+    'prefers-contrast': 'no-preference',
+    'forced-colors': 'none',
+    'inverted-colors': 'none',
+    'display-mode': 'browser',
+    'update': 'fast',
+    'scan': 'progressive',
+    'scripting': 'enabled',    // 沙箱会先执行站点脚本，再交给内核渲染
+    'color-gamut': 'srgb',
+    'monochrome': '0',
+    'grid': '0'
+  };
+
+  const BOOL_FEATURES = { 'color': true, 'hover': true, 'any-hover': true, 'pointer': true,
+    'any-pointer': true, 'update': true };
+
+  /** 解析单个媒体特性表达式（已去掉外层括号） */
+  function mediaFeature(inner, vw, vh) {
+    const q = String(inner || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    if (!q) return true;
+    const dims = { width: vw, height: vh };
+
+    function toPx(token) {
+      const t = token.trim();
+      let m = t.match(/^(\d+\.?\d*)(px|em|rem|%)?$/);
+      if (m) {
+        const n = parseFloat(m[1]);
+        if (!m[2] || m[2] === 'px') return n;
+        if (m[2] === 'em' || m[2] === 'rem') return n * 16;
+        return n * vw / 100;
+      }
+      m = t.match(/^(\d+\.?\d*)(dppx|dpi|dpcm)$/);
+      if (m) {
+        const n = parseFloat(m[1]);
+        const unit = m[2];
+        return unit === 'dppx' ? n * 96 : unit === 'dpi' ? n : n * 2.54;
+      }
+      return null;
+    }
+
+    // 范围语法：width >= 600px、600px < width、400px < width <= 1000px
+    if (/[<>]/.test(q)) {
+      const parts = q.split(/\s*(<=|>=|<|>)\s*/);
+      let ok = true;
+      let left = null;
+      for (let i = 0; i < parts.length; i += 2) {
+        const token = parts[i];
+        let val;
+        if (dims[token] != null) val = dims[token];
+        else if (/^resolution$/.test(token)) val = 192; // 2x 屏
+        else val = toPx(token);
+        if (val == null) return false;
+        if (i === 0) { left = val; continue; }
+        const op = parts[i - 1];
+        const right = val;
+        if (op === '<') ok = ok && left < right;
+        else if (op === '<=') ok = ok && left <= right;
+        else if (op === '>') ok = ok && left > right;
+        else if (op === '>=') ok = ok && left >= right;
+        left = right;
+      }
+      return ok;
+    }
+
+    const colon = q.match(/^([a-z-]+)\s*:\s*(.+)$/);
+    if (colon) {
+      let name = colon[1].replace(/^-webkit-/, '');
+      const value = colon[2].trim();
+      let bound = '';
+      if (/^(min|max)-/.test(name)) { bound = name.slice(0, 3); name = name.slice(4); }
+
+      if (name === 'device-pixel-ratio' || name === 'device-aspect-ratio') {
+        const target = parseFloat(value);
+        if (!isFinite(target)) return false;
+        const actual = name === 'device-pixel-ratio' ? 2 : vw / vh;
+        if (bound === 'min') return actual >= target;
+        if (bound === 'max') return actual <= target;
+        return Math.abs(actual - target) < 0.01;
+      }
+
+      if (name === 'width' || name === 'height') {
+        const target = toPx(value);
+        if (target == null) return false;
+        const actual = dims[name];
+        if (bound === 'min') return actual >= target;
+        if (bound === 'max') return actual <= target;
+        return Math.abs(actual - target) < 0.5;
+      }
+      if (name === 'resolution') {
+        const target = toPx(value);
+        if (target == null) return false;
+        if (bound === 'min') return 192 >= target;
+        if (bound === 'max') return 192 <= target;
+        return Math.abs(192 - target) < 1;
+      }
+      if (name === 'aspect-ratio') {
+        const ratio = (function () { const p = value.split('/'); return parseFloat(p[0]) / (parseFloat(p[1]) || 1); })();
+        const actual = vw / vh;
+        if (bound === 'min') return actual >= ratio;
+        if (bound === 'max') return actual <= ratio;
+        return Math.abs(actual - ratio) < 0.01;
+      }
+      if (name === 'orientation') return value === (vw >= vh ? 'landscape' : 'portrait');
+      if (Object.prototype.hasOwnProperty.call(MEDIA_FEATURE_DEFAULTS, name)) {
+        return MEDIA_FEATURE_DEFAULTS[name] === value;
+      }
+      return false;
+    }
+
+    // 布尔型特性：单独出现即表示该特性成立
+    if (BOOL_FEATURES[q]) return true;
+    if (q === 'orientation') return vw >= vh;
+    if (q === 'color-index' || q === 'monochrome' || q === 'grid') return false;
+    return false;
+  }
+
+  /* 媒体查询求值：支持 min/max-width、范围语法与常见桌面特性 */
+  function matchesMedia(query, viewport) {
+    if (!query) return true;
+    const viewportW = viewport ? viewport.width : 1200;
+    const viewportH = viewport ? viewport.height : 800;
+    const orParts = splitTopLevel(query, ',');
+    return orParts.some(function (part) {
+      let q = part.trim().toLowerCase();
+      if (!q) return true;
+      let negate = false;
+      if (/^not\s+/.test(q)) { negate = true; q = q.replace(/^not\s+/, ''); }
+      if (/(^|\s)(print|speech)(\s|$)/.test(q)) return negate;
+      // 媒体类型：仅 all / screen 适用于本内核，其余（print/braille/tty…）不匹配
+      const typeWord = q.replace(/\([^()]*\)/g, ' ').replace(/\b(only|not|and)\b/g, ' ')
+        .trim().split(/\s+/).filter(Boolean)[0];
+      if (typeWord && typeWord !== 'all' && typeWord !== 'screen') {
+        return negate;
+      }
+      // 仅保留特性条件
+      const conditions = q.match(/\(([^()]+)\)/g) || [];
+      let ok = true;
+      for (let i = 0; i < conditions.length; i++) {
+        const inner = conditions[i].slice(1, -1).trim();
+        if (!mediaFeature(inner, viewportW, viewportH)) { ok = false; break; }
+      }
+      return negate ? !ok : ok;
+    });
+  }
+
+  function parse(css, options) {
+    const opts = options || {};
+    const text = removeComments(String(css || ''));
+    const rules = [];
+    let i = 0;
+    let order = opts.orderOffset || 0;
+    const len = text.length;
+    let guard = 0;
+
+    while (i < len && guard++ < 20000) {
+      while (i < len && /\s/.test(text[i])) i++;
+      if (i >= len) break;
+
+      if (text[i] === '@') {
+        const semi = findTopLevel(text, i, ';{');
+        if (semi === -1) break;
+        const prelude = text.slice(i, semi).trim();
+        const atName = (prelude.match(/^@([\w-]+)/) || [])[1] || '';
+        if (text[semi] === ';') {
+          i = semi + 1;
+          continue;
+        }
+        const block = readBlock(text, semi);
+        i = block.end;
+        if (atName === 'media') {
+          rules.push({
+            type: 'media',
+            query: prelude.replace(/^@media\s*/i, '').trim(),
+            rules: parse(block.content, { orderOffset: order }),
+            order: order++
+          });
+        } else if (atName === 'supports' || atName === 'layer') {
+          // 近似处理：条件 / 图层视为成立，继续解析内部规则
+          const inner = parse(block.content, { orderOffset: order });
+          Array.prototype.push.apply(rules, inner);
+          order += inner.length;
+        } else if (atName === 'font-face') {
+          const declarations = parseDeclarations(block.content);
+          if (declarations.length) {
+            rules.push({ type: 'font-face', declarations: declarations, order: order++ });
+          }
+        }
+        // @keyframes / @import 等目前忽略
+        continue;
+      }
+
+      const brace = findTopLevel(text, i, '{;');
+      if (brace === -1) break;
+      if (text[brace] === ';') { i = brace + 1; continue; }
+
+      const selectorText = text.slice(i, brace).trim();
+      const block = readBlock(text, brace);
+      i = block.end;
+
+      if (!selectorText) continue;
+      const selectors = global.Aurora.Selector ? global.Aurora.Selector.parseList(selectorText) : null;
+      const declarations = parseDeclarations(block.content);
+      if (!selectors || !selectors.length || !declarations.length) {
+        order++;
+        continue;
+      }
+      rules.push({
+        type: 'style',
+        selectorText: selectorText,
+        selectors: selectors,
+        declarations: declarations,
+        order: order++
+      });
+    }
+
+    return rules;
+  }
+
+  global.Aurora.CSS = {
+    parse: parse,
+    parseDeclarations: parseDeclarations,
+    splitTopLevel: splitTopLevel,
+    matchesMedia: matchesMedia,
+    mediaLength: mediaLength
+  };
+})(window);

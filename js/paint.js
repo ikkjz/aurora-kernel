@@ -1,0 +1,1014 @@
+/* Aurora 内核 · 绘制引擎：背景、边框、文字、图片与控件 */
+(function (global) {
+  'use strict';
+
+  const Style = global.Aurora.Style;
+  const Layout = global.Aurora.Layout;
+  const CSS = global.Aurora.CSS;
+
+  function fontString(style) { return Layout.fontString(style); }
+
+  function radiusPx(value, base, style) {
+    if (!value) return 0;
+    const v = Style.resolveLength(value, { base: base, fontSize: style.fontSize });
+    return v == null ? 0 : Math.max(0, v);
+  }
+
+  function boxRadii(box) {
+    const s = box.style;
+    const base = Math.min(box.w, box.h);
+    return {
+      tl: radiusPx(s.borderRadius.tl, base, s),
+      tr: radiusPx(s.borderRadius.tr, base, s),
+      br: radiusPx(s.borderRadius.br, base, s),
+      bl: radiusPx(s.borderRadius.bl, base, s)
+    };
+  }
+
+  function roundedRectPath(ctx, x, y, w, h, r) {
+    const max = Math.min(w, h) / 2;
+    const tl = Math.min(r.tl, max);
+    const tr = Math.min(r.tr, max);
+    const br = Math.min(r.br, max);
+    const bl = Math.min(r.bl, max);
+    ctx.beginPath();
+    ctx.moveTo(x + tl, y);
+    ctx.lineTo(x + w - tr, y);
+    ctx.arcTo(x + w, y, x + w, y + tr, tr);
+    ctx.lineTo(x + w, y + h - br);
+    ctx.arcTo(x + w, y + h, x + w - br, y + h, br);
+    ctx.lineTo(x + bl, y + h);
+    ctx.arcTo(x, y + h, x, y + h - bl, bl);
+    ctx.lineTo(x, y + tl);
+    ctx.arcTo(x, y, x + tl, y, tl);
+    ctx.closePath();
+  }
+
+  /* ---------------- 渐变 ---------------- */
+
+  function parseLinearGradient(value) {
+    const m = String(value).match(/^linear-gradient\((.*)\)$/i);
+    if (!m) return null;
+    const parts = CSS.splitTopLevel(m[1], ',').map(function (s) { return s.trim(); }).filter(Boolean);
+    if (!parts.length) return null;
+    let angle = 180;
+    let start = 0;
+    const head = parts[0].toLowerCase();
+    if (/^[+-]?[\d.]+deg$/.test(head)) { angle = parseFloat(head); start = 1; }
+    else if (head === 'to top') { angle = 0; start = 1; }
+    else if (head === 'to right') { angle = 90; start = 1; }
+    else if (head === 'to bottom') { angle = 180; start = 1; }
+    else if (head === 'to left') { angle = 270; start = 1; }
+    else if (head === 'to top right' || head === 'to right top') { angle = 45; start = 1; }
+    else if (head === 'to bottom right' || head === 'to right bottom') { angle = 135; start = 1; }
+    else if (head === 'to bottom left' || head === 'to left bottom') { angle = 225; start = 1; }
+    else if (head === 'to top left' || head === 'to left top') { angle = 315; start = 1; }
+
+    const stops = [];
+    for (let i = start; i < parts.length; i++) {
+      const seg = parts[i];
+      const pm = seg.match(/^(.*?)(?:\s+([\d.]+)%)?$/);
+      const color = Style.normalizeColor((pm[1] || '').trim());
+      if (!color) continue;
+      stops.push({ color: color, pos: pm[2] != null ? parseFloat(pm[2]) / 100 : null });
+    }
+    if (stops.length < 2) return null;
+    if (stops[0].pos == null) stops[0].pos = 0;
+    if (stops[stops.length - 1].pos == null) stops[stops.length - 1].pos = 1;
+    for (let i = 0; i < stops.length; i++) {
+      if (stops[i].pos == null) stops[i].pos = i / (stops.length - 1);
+    }
+    return { angle: angle, stops: stops };
+  }
+
+  function parseRadialGradient(value) {
+    const m = String(value).match(/^radial-gradient\((.*)\)$/i);
+    if (!m) return null;
+    const parts = CSS.splitTopLevel(m[1], ',').map(function (s) { return s.trim(); }).filter(Boolean);
+    const stops = [];
+    for (let i = 0; i < parts.length; i++) {
+      const seg = parts[i];
+      if (/^(circle|ellipse|at\s|closest|farthest)/i.test(seg)) continue;
+      const pm = seg.match(/^(.*?)(?:\s+([\d.]+)%)?$/);
+      const color = Style.normalizeColor((pm[1] || '').trim());
+      if (!color) continue;
+      stops.push({ color: color, pos: pm[2] != null ? parseFloat(pm[2]) / 100 : null });
+    }
+    if (stops.length < 2) return null;
+    if (stops[0].pos == null) stops[0].pos = 0;
+    if (stops[stops.length - 1].pos == null) stops[stops.length - 1].pos = 1;
+    return { stops: stops };
+  }
+
+  function paintGradient(ctx, x, y, w, h, value) {
+    if (/radial-gradient/i.test(value)) {
+      const g = parseRadialGradient(value);
+      if (!g) return false;
+      const grad = ctx.createRadialGradient(x + w / 2, y + h / 2, 0, x + w / 2, y + h / 2, Math.max(w, h) / 1.4);
+      for (let i = 0; i < g.stops.length; i++) {
+        grad.addColorStop(Math.max(0, Math.min(1, g.stops[i].pos)), g.stops[i].color);
+      }
+      ctx.fillStyle = grad;
+      ctx.fillRect(x, y, w, h);
+      return true;
+    }
+    const g = parseLinearGradient(value);
+    if (!g) return false;
+    const rad = (g.angle - 90) * Math.PI / 180;
+    const dx = Math.sin(rad);
+    const dy = -Math.cos(rad);
+    const cx = x + w / 2;
+    const cy = y + h / 2;
+    const half = (Math.abs(w * dx) + Math.abs(h * dy)) / 2;
+    const grad = ctx.createLinearGradient(cx - dx * half, cy - dy * half, cx + dx * half, cy + dy * half);
+    for (let i = 0; i < g.stops.length; i++) {
+      grad.addColorStop(Math.max(0, Math.min(1, g.stops[i].pos)), g.stops[i].color);
+    }
+    ctx.fillStyle = grad;
+    ctx.fillRect(x, y, w, h);
+    return true;
+  }
+
+  /* ---------------- 背景与边框 ---------------- */
+
+  function paintBackgroundAndBorder(ctx, box, x, y, engine) {
+    const style = box.style;
+    if (box.type === 'inline') return;
+
+    const radii = boxRadii(box);
+    const hasRadius = radii.tl || radii.tr || radii.br || radii.bl;
+    const bgColor = style.backgroundColor && style.backgroundColor !== 'transparent' ? style.backgroundColor : null;
+    const bgImage = style.backgroundImage;
+
+    // background-clip：padding-box / content-box 时背景不覆盖边框区域，
+    // 这样「透明边框 + 背后渐变层」的描边方案才能正确显示
+    let bgX = x, bgY = y, bgW = box.w, bgH = box.h, bgRadii = radii;
+    if (style.backgroundClip === 'padding-box' || style.backgroundClip === 'content-box') {
+      const bb = style.border;
+      let insetL = bb.left.width, insetT = bb.top.width;
+      let insetR = bb.right.width, insetB = bb.bottom.width;
+      if (style.backgroundClip === 'content-box') {
+        insetL += box.padding.left; insetR += box.padding.right;
+        insetT += box.padding.top; insetB += box.padding.bottom;
+      }
+      const w2 = box.w - insetL - insetR;
+      const h2 = box.h - insetT - insetB;
+      if (w2 > 0 && h2 > 0) {
+        bgX += insetL; bgY += insetT; bgW = w2; bgH = h2;
+        const shrink = Math.max(insetL, insetT, insetR, insetB);
+        bgRadii = {
+          tl: Math.max(0, radii.tl - shrink),
+          tr: Math.max(0, radii.tr - shrink),
+          br: Math.max(0, radii.br - shrink),
+          bl: Math.max(0, radii.bl - shrink)
+        };
+      }
+    }
+    const bgHasRadius = bgRadii.tl || bgRadii.tr || bgRadii.br || bgRadii.bl;
+
+    if (bgColor || bgImage) {
+      ctx.save();
+      if (bgHasRadius) {
+        roundedRectPath(ctx, bgX, bgY, bgW, bgH, bgRadii);
+      } else {
+        ctx.beginPath();
+        ctx.rect(bgX, bgY, bgW, bgH);
+      }
+      if (box.style.boxShadow) {
+        const sh = box.style.boxShadow[0];
+        ctx.shadowColor = sh.color;
+        ctx.shadowBlur = sh.blur;
+        ctx.shadowOffsetX = sh.x;
+        ctx.shadowOffsetY = sh.y;
+      }
+      ctx.fillStyle = bgColor || 'transparent';
+      if (bgColor) ctx.fill();
+      ctx.shadowColor = 'transparent';
+      ctx.shadowBlur = 0;
+      ctx.shadowOffsetX = 0;
+      ctx.shadowOffsetY = 0;
+
+      if (bgImage) {
+        ctx.save();
+        ctx.clip();
+        if (/gradient\(/i.test(bgImage)) {
+          paintGradient(ctx, bgX, bgY, bgW, bgH, bgImage);
+        } else {
+          paintBackgroundImage(ctx, box, x, y, engine);
+        }
+        ctx.restore();
+      }
+      ctx.restore();
+    }
+
+    // 边框
+    const b = style.border;
+    const borders = [b.top, b.right, b.bottom, b.left];
+    let anyBorder = false;
+    let allBorders = true;
+    for (let i = 0; i < borders.length; i++) {
+      if (borders[i].width > 0 && borders[i].style !== 'none') anyBorder = true;
+      if (borders[i].width <= 0 || borders[i].style === 'none') allBorders = false;
+    }
+    if (!anyBorder) return;
+
+    if (hasRadius && allBorders) {
+      const top = b.top.width > 0 ? b.top : (b.left.width > 0 ? b.left : b.right);
+      ctx.save();
+      ctx.strokeStyle = top.color;
+      ctx.lineWidth = Math.max(b.top.width, b.left.width, b.right.width, b.bottom.width);
+      roundedRectPath(ctx, x + ctx.lineWidth / 2, y + ctx.lineWidth / 2,
+        Math.max(0, box.w - ctx.lineWidth), Math.max(0, box.h - ctx.lineWidth), radii);
+      ctx.stroke();
+      ctx.restore();
+      return;
+    }
+
+    ctx.save();
+    if (b.top.width > 0 && b.top.style !== 'none') {
+      ctx.fillStyle = b.top.color;
+      ctx.fillRect(x, y, box.w, b.top.width);
+    }
+    if (b.bottom.width > 0 && b.bottom.style !== 'none') {
+      ctx.fillStyle = b.bottom.color;
+      ctx.fillRect(x, y + box.h - b.bottom.width, box.w, b.bottom.width);
+    }
+    if (b.left.width > 0 && b.left.style !== 'none') {
+      ctx.fillStyle = b.left.color;
+      ctx.fillRect(x, y, b.left.width, box.h);
+    }
+    if (b.right.width > 0 && b.right.style !== 'none') {
+      ctx.fillStyle = b.right.color;
+      ctx.fillRect(x + box.w - b.right.width, y, b.right.width, box.h);
+    }
+    ctx.restore();
+  }
+
+  function paintImageBox(ctx, box, x, y, engine) {
+    const el = box.element;
+    const src = engine.imageSourceOf(el);
+    if (!src) return;
+    const img = engine.getImage(src);
+    if (!img || !img.complete || !img.naturalWidth || !img.naturalHeight) return;
+
+    const cw = box.contentW;
+    const ch = box.contentH;
+    if (cw <= 0 || ch <= 0) return;
+    const cx = x + box.border.left + box.padding.left;
+    const cy = y + box.border.top + box.padding.top;
+
+    const fit = String(box.style.objectFit || 'fill').toLowerCase();
+    if (fit === 'contain' || fit === 'cover' || fit === 'scale-down' || fit === 'none') {
+      let dw, dh;
+      if (fit === 'none') {
+        dw = img.naturalWidth;
+        dh = img.naturalHeight;
+      } else {
+        const cover = Math.max(cw / img.naturalWidth, ch / img.naturalHeight);
+        const contain = Math.min(cw / img.naturalWidth, ch / img.naturalHeight);
+        const scale = fit === 'cover' ? cover
+          : fit === 'scale-down' ? Math.min(1, contain) : contain;
+        dw = img.naturalWidth * scale;
+        dh = img.naturalHeight * scale;
+      }
+      const dx = cx + (cw - dw) / 2;
+      const dy = cy + (ch - dh) / 2;
+      if (fit === 'cover') {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(cx, cy, cw, ch);
+        ctx.clip();
+        ctx.drawImage(img, dx, dy, dw, dh);
+        ctx.restore();
+      } else {
+        ctx.drawImage(img, dx, dy, dw, dh);
+      }
+    } else {
+      ctx.drawImage(img, cx, cy, cw, ch);
+    }
+  }
+
+  /* ---------------- 内联 SVG ---------------- */
+
+  function svgAttr(el, name) {
+    return el.attributes ? el.attributes[name] : null;
+  }
+
+  function svgNumber(el, name, fallback) {
+    const v = svgAttr(el, name);
+    if (v == null) return fallback;
+    const n = parseFloat(v);
+    return isFinite(n) ? n : fallback;
+  }
+
+  function applySvgTransform(ctx, value) {
+    const re = /(matrix|translate|scale|rotate|skewX|skewY)\s*\(([^)]*)\)/gi;
+    let m;
+    while ((m = re.exec(value))) {
+      const name = m[1].toLowerCase();
+      const a = m[2].split(/[\s,]+/).filter(Boolean).map(parseFloat);
+      if (a.some(function (n) { return !isFinite(n); })) continue;
+      if (name === 'translate') ctx.translate(a[0] || 0, a.length > 1 ? a[1] : 0);
+      else if (name === 'scale') ctx.scale(a[0] == null ? 1 : a[0], a.length > 1 ? a[1] : (a[0] == null ? 1 : a[0]));
+      else if (name === 'rotate') {
+        ctx.translate(a.length > 2 ? a[1] : 0, a.length > 2 ? a[2] : 0);
+        ctx.rotate((a[0] || 0) * Math.PI / 180);
+        ctx.translate(a.length > 2 ? -a[1] : 0, a.length > 2 ? -a[2] : 0);
+      } else if (name === 'matrix' && a.length === 6) {
+        ctx.transform(a[0], a[1], a[2], a[3], a[4], a[5]);
+      }
+    }
+  }
+
+  function svgShapePath(el) {
+    const tag = el.tagName;
+    const attrs = el.attributes || {};
+    try {
+      if (tag === 'path' && attrs.d) return new Path2D(attrs.d);
+      const p = new Path2D();
+      if (tag === 'rect') {
+        const x = svgNumber(el, 'x', 0);
+        const y = svgNumber(el, 'y', 0);
+        const w = svgNumber(el, 'width', 0);
+        const h = svgNumber(el, 'height', 0);
+        const rx = svgNumber(el, 'rx', 0);
+        if (rx > 0 && typeof p.roundRect === 'function') p.roundRect(x, y, w, h, rx);
+        else p.rect(x, y, w, h);
+        return p;
+      }
+      if (tag === 'circle') {
+        p.arc(svgNumber(el, 'cx', 0), svgNumber(el, 'cy', 0), Math.max(0, svgNumber(el, 'r', 0)), 0, Math.PI * 2);
+        return p;
+      }
+      if (tag === 'ellipse') {
+        p.ellipse(svgNumber(el, 'cx', 0), svgNumber(el, 'cy', 0),
+          Math.max(0, svgNumber(el, 'rx', 0)), Math.max(0, svgNumber(el, 'ry', 0)), 0, 0, Math.PI * 2);
+        return p;
+      }
+      if (tag === 'line') {
+        p.moveTo(svgNumber(el, 'x1', 0), svgNumber(el, 'y1', 0));
+        p.lineTo(svgNumber(el, 'x2', 0), svgNumber(el, 'y2', 0));
+        return p;
+      }
+      if (tag === 'polyline' || tag === 'polygon') {
+        const pts = String(attrs.points || '').trim().split(/[\s,]+/).filter(Boolean).map(parseFloat);
+        if (pts.length < 4) return null;
+        p.moveTo(pts[0], pts[1]);
+        for (let i = 2; i + 1 < pts.length; i += 2) p.lineTo(pts[i], pts[i + 1]);
+        if (tag === 'polygon') p.closePath();
+        return p;
+      }
+    } catch (e) {
+      return null;
+    }
+    return null;
+  }
+
+  function paintSvgNode(ctx, el, paint) {
+    if (el.nodeType !== 1) return;
+    const attrs = el.attributes || {};
+    if (attrs.display === 'none' || attrs.visibility === 'hidden') return;
+
+    const fillAttr = attrs.fill;
+    const strokeAttr = attrs.stroke;
+    const fill = fillAttr == null || fillAttr === 'inherit'
+      ? paint.fill : (fillAttr === 'currentColor' ? paint.color : fillAttr);
+    const stroke = strokeAttr == null || strokeAttr === 'inherit'
+      ? paint.stroke : (strokeAttr === 'currentColor' ? paint.color : strokeAttr);
+
+    const tag = el.tagName;
+    ctx.save();
+    if (attrs.transform) applySvgTransform(ctx, String(attrs.transform));
+
+    if (tag === 'g' || tag === 'svg' || tag === 'a' || tag === 'defs' || tag === 'symbol') {
+      const childPaint = { fill: fill, stroke: stroke, color: paint.color };
+      for (let i = 0; i < el.children.length; i++) paintSvgNode(ctx, el.children[i], childPaint);
+      ctx.restore();
+      return;
+    }
+
+    const path = svgShapePath(el);
+    if (path) {
+      if (fill && fill !== 'none') {
+        ctx.fillStyle = fill;
+        const rule = attrs['fill-rule'] === 'evenodd' ? 'evenodd' : 'nonzero';
+        ctx.fill(path, rule);
+      }
+      if (stroke && stroke !== 'none') {
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = svgNumber(el, 'stroke-width', 1);
+        ctx.stroke(path);
+      }
+    }
+    ctx.restore();
+  }
+
+  function paintSvgBox(ctx, box, x, y) {
+    const el = box.element;
+    if (!el) return;
+    const cw = box.contentW;
+    const ch = box.contentH;
+    if (cw <= 0 || ch <= 0) return;
+    const cx = x + box.border.left + box.padding.left;
+    const cy = y + box.border.top + box.padding.top;
+
+    let vb = { x: 0, y: 0, w: cw, h: ch };
+    const raw = svgAttr(el, 'viewBox') || svgAttr(el, 'viewbox');
+    if (raw) {
+      const p = String(raw).trim().split(/[\s,]+/).map(parseFloat);
+      if (p.length === 4 && p.every(function (n) { return isFinite(n); }) && p[2] > 0 && p[3] > 0) {
+        vb = { x: p[0], y: p[1], w: p[2], h: p[3] };
+      }
+    }
+    const scale = Math.min(cw / vb.w, ch / vb.h);
+    const ox = cx + (cw - vb.w * scale) / 2;
+    const oy = cy + (ch - vb.h * scale) / 2;
+
+    ctx.save();
+    ctx.translate(ox, oy);
+    ctx.scale(scale, scale);
+    ctx.translate(-vb.x, -vb.y);
+    paintSvgNode(ctx, el, { fill: '#000000', stroke: 'none', color: box.style.color || '#000000' });
+    ctx.restore();
+  }
+
+  function paintBackgroundImage(ctx, box, x, y, engine) {
+    const s = box.style;
+    const m = String(s.backgroundImage).match(/^url\((['"]?)(.*?)\1\)$/i);
+    if (!m) return;
+    const img = engine.getImage(m[2]);
+    if (!img || !img.complete || !img.naturalWidth) return;
+
+    const iw = img.naturalWidth;
+    const ih = img.naturalHeight;
+    let dw = iw;
+    let dh = ih;
+    const size = String(s.backgroundSize || 'auto').toLowerCase();
+    if (size === 'cover' || size === 'contain') {
+      const scale = size === 'cover'
+        ? Math.max(box.w / iw, box.h / ih)
+        : Math.min(box.w / iw, box.h / ih);
+      dw = iw * scale;
+      dh = ih * scale;
+    } else {
+      const parts = size.split(/\s+/);
+      const wpx = Style.resolveLength(parts[0], { base: box.contentW, fontSize: s.fontSize });
+      const hpx = parts[1] ? Style.resolveLength(parts[1], { base: box.contentH, fontSize: s.fontSize }) : null;
+      if (wpx != null) dw = wpx;
+      if (hpx != null) dh = hpx;
+      else if (wpx != null) dh = ih * (wpx / iw);
+      if (parts.length === 1 && parts[0] !== 'auto' && wpx != null) dh = ih * (wpx / iw);
+    }
+    const repeat = String(s.backgroundRepeat || 'repeat');
+    if (repeat.indexOf('no-repeat') === 0) {
+      ctx.drawImage(img, x, y, dw, dh);
+    } else if (repeat === 'repeat-x') {
+      for (let px = x; px < x + box.w; px += dw) ctx.drawImage(img, px, y, dw, dh);
+    } else if (repeat === 'repeat-y') {
+      for (let py = y; py < y + box.h; py += dh) ctx.drawImage(img, x, py, dw, dh);
+    } else {
+      for (let py = y; py < y + box.h; py += dh) {
+        for (let px = x; px < x + box.w; px += dw) {
+          ctx.drawImage(img, px, py, dw, dh);
+          if (dw <= 0) return;
+        }
+        if (dh <= 0) return;
+      }
+    }
+  }
+
+  /* ---------------- 滚动条 ---------------- */
+
+  function paintScrollbar(ctx, x, y, w, h, contentSize, viewSize, horizontal) {
+    if (contentSize <= viewSize + 1) return;
+    const trackAlpha = 0.06;
+    const thumbAlpha = 0.24;
+    if (horizontal) {
+      ctx.fillStyle = 'rgba(0,0,0,' + trackAlpha + ')';
+      ctx.fillRect(x, y + h - 3, w, 3);
+      const ratio = viewSize / contentSize;
+      const thumbW = Math.max(24, w * ratio);
+      ctx.fillStyle = 'rgba(0,0,0,' + thumbAlpha + ')';
+      ctx.fillRect(x, y + h - 3, thumbW, 3);
+    } else {
+      ctx.fillStyle = 'rgba(0,0,0,' + trackAlpha + ')';
+      ctx.fillRect(x + w - 3, y, 3, h);
+      const ratio = viewSize / contentSize;
+      const thumbH = Math.max(24, h * ratio);
+      ctx.fillStyle = 'rgba(0,0,0,' + thumbAlpha + ')';
+      ctx.fillRect(x + w - 3, y, 3, thumbH);
+    }
+  }
+
+  /* ---------------- 文字 ---------------- */
+
+  function paintTextFragment(ctx, frag, offX, offY) {
+    if (!frag.text) return;
+    const style = frag.style;
+    ctx.font = fontString(style);
+    ctx.fillStyle = style.color;
+    ctx.textBaseline = 'alphabetic';
+    const tx = frag.x + offX;
+    const ty = frag.y + offY;
+
+    if (style.letterSpacing) {
+      let cx = tx;
+      for (let i = 0; i < frag.text.length; i++) {
+        const ch = frag.text[i];
+        ctx.fillText(ch, cx, ty);
+        cx += ctx.measureText(ch).width + style.letterSpacing;
+      }
+    } else {
+      ctx.fillText(frag.text, tx, ty);
+    }
+
+    const line = style.textDecorationLine || 'none';
+    if (line !== 'none') {
+      ctx.strokeStyle = style.textDecorationColor || style.color;
+      ctx.lineWidth = Math.max(1, Math.round(style.fontSize / 16));
+      if (line.indexOf('underline') !== -1) {
+        ctx.beginPath();
+        ctx.moveTo(tx, ty + style.fontSize * 0.12 + 1);
+        ctx.lineTo(tx + frag.w, ty + style.fontSize * 0.12 + 1);
+        ctx.stroke();
+      }
+      if (line.indexOf('line-through') !== -1) {
+        ctx.beginPath();
+        ctx.moveTo(tx, ty - style.fontSize * 0.3);
+        ctx.lineTo(tx + frag.w, ty - style.fontSize * 0.3);
+        ctx.stroke();
+      }
+      if (line.indexOf('overline') !== -1) {
+        ctx.beginPath();
+        ctx.moveTo(tx, ty - style.fontSize * 0.82);
+        ctx.lineTo(tx + frag.w, ty - style.fontSize * 0.82);
+        ctx.stroke();
+      }
+    }
+  }
+
+  function paintInlineDecorations(ctx, line, offX, offY) {
+    for (let i = 0; i < line.ranges.length; i++) {
+      const r = line.ranges[i];
+      const box = r.box;
+      const s = box.style;
+      const ib = box.inlineBorder || { left: 0, right: 0, top: 0, bottom: 0 };
+      const x = r.x + offX;
+      const y = r.y + offY;
+      const w = r.w;
+      const h = r.h;
+
+      if (s.backgroundColor && s.backgroundColor !== 'transparent') {
+        ctx.fillStyle = s.backgroundColor;
+        ctx.fillRect(x, y, w, h);
+      }
+      if (ib.top > 0) { ctx.fillStyle = s.border.top.color; ctx.fillRect(x, y, w, ib.top); }
+      if (ib.bottom > 0) { ctx.fillStyle = s.border.bottom.color; ctx.fillRect(x, y + h - ib.bottom, w, ib.bottom); }
+      if (ib.left > 0) { ctx.fillStyle = s.border.left.color; ctx.fillRect(x, y, ib.left, h); }
+      if (ib.right > 0) { ctx.fillStyle = s.border.right.color; ctx.fillRect(x + w - ib.right, y, ib.right, h); }
+    }
+  }
+
+  /* ---------------- 列表标记 ---------------- */
+
+  function paintListMarker(ctx, box, offX, offY) {
+    const el = box.element;
+    if (!el || el.tagName !== 'li') return;
+    const type = box.style.listStyleType;
+    if (!type || type === 'none') return;
+    const parent = el.parent;
+    const ordered = parent && parent.tagName === 'ol';
+    let text;
+    if (ordered) {
+      const siblings = parent.children.filter(function (c) { return c.nodeType === 1 && c.tagName === 'li'; });
+      const index = siblings.indexOf(el) + 1;
+      text = index + '.';
+    } else if (type === 'circle') text = '◦';
+    else if (type === 'square') text = '▪';
+    else text = '•';
+
+    const style = box.style;
+    ctx.font = fontString(style);
+    ctx.fillStyle = style.color;
+    ctx.textBaseline = 'alphabetic';
+    const mw = ctx.measureText(text).width;
+    const lineTop = box.lines && box.lines.length ? box.lines[0].top : box.contentY;
+    const baseline = box.lines && box.lines.length
+      ? box.lines[0].baseline
+      : lineTop + style.fontSize * 0.8;
+    const x = box.contentX - mw - 6 + offX;
+    const y = baseline + offY;
+    ctx.fillText(text, Math.max(offX + 2, x), y);
+  }
+
+  /* ---------------- 表单控件 ---------------- */
+
+  function getControlInfo(box, engine) {
+    if (box.control) return box.control;
+    return null;
+  }
+
+  function paintControl(ctx, box, x, y, engine) {
+    const el = box.element;
+    const s = box.style;
+    const info = box.control;
+    if (!info) return;
+    const cx = x + box.border.left + box.padding.left;
+    const cy = y + box.border.top + box.padding.top;
+    const cw = box.contentW;
+    const ch = box.contentH;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(cx, cy, cw, ch);
+    ctx.clip();
+    ctx.font = fontString(s);
+    ctx.textBaseline = 'alphabetic';
+
+    const isFocused = engine.focusElement === el;
+
+    if (info.type === 'checkbox' || info.type === 'radio') {
+      ctx.strokeStyle = '#6b6b6b';
+      ctx.lineWidth = 1;
+      if (info.type === 'radio') {
+        ctx.beginPath();
+        ctx.arc(cx + cw / 2, cy + ch / 2, Math.min(cw, ch) / 2 - 0.5, 0, Math.PI * 2);
+        ctx.stroke();
+        if (info.checked) {
+          ctx.fillStyle = '#1a73e8';
+          ctx.beginPath();
+          ctx.arc(cx + cw / 2, cy + ch / 2, Math.min(cw, ch) / 2 - 3, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(cx + 0.5, cy + 0.5, cw - 1, ch - 1);
+        ctx.strokeRect(cx + 0.5, cy + 0.5, cw - 1, ch - 1);
+        if (info.checked) {
+          ctx.strokeStyle = '#1a73e8';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(cx + cw * 0.22, cy + ch * 0.52);
+          ctx.lineTo(cx + cw * 0.43, cy + ch * 0.72);
+          ctx.lineTo(cx + cw * 0.8, cy + ch * 0.28);
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+      return;
+    }
+
+    let text = info.label;
+    if (box.element.tagName === 'input' && info.type === 'password') {
+      text = text.replace(/./g, '•');
+    }
+    const placeholder = !text && info.placeholder;
+
+    ctx.fillStyle = placeholder ? '#9aa1ad' : s.color;
+    const showText = placeholder ? info.placeholder : text;
+
+    if (info.tag === 'button' || info.type === 'submit' || info.type === 'button' || info.type === 'reset') {
+      const tw = ctx.measureText(showText).width;
+      const tx = cx + (cw - tw) / 2;
+      const ty = cy + ch / 2 + s.fontSize * 0.35;
+      ctx.fillText(showText, tx, ty);
+      ctx.restore();
+      return;
+    }
+
+    if (info.tag === 'select') {
+      const ty = cy + ch / 2 + s.fontSize * 0.35;
+      ctx.fillText(showText, cx + 2, ty);
+      // 箭头
+      const ax = cx + cw - 12;
+      const ay = cy + ch / 2 - 2;
+      ctx.fillStyle = '#555';
+      ctx.beginPath();
+      ctx.moveTo(ax, ay);
+      ctx.lineTo(ax + 8, ay);
+      ctx.lineTo(ax + 4, ay + 5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+      return;
+    }
+
+    if (info.tag === 'textarea') {
+      const lines = String(showText).split('\n');
+      const lh = s.lineHeight;
+      for (let i = 0; i < lines.length && i * lh < ch; i++) {
+        ctx.fillText(lines[i], cx + 1, cy + i * lh + s.fontSize * 0.85);
+      }
+      if (isFocused) {
+        const caretIndex = el._caret != null ? el._caret : String(showText).length;
+        const before = String(showText).slice(0, caretIndex);
+        const caretLines = before.split('\n');
+        const lastLine = caretLines[caretLines.length - 1];
+        const caretX = cx + 1 + ctx.measureText(lastLine).width;
+        const caretY = cy + (caretLines.length - 1) * lh;
+        drawCaret(ctx, caretX, caretY, s.fontSize, engine.caretVisible);
+      }
+      ctx.restore();
+      return;
+    }
+
+    // 单行输入框
+    const ty = cy + ch / 2 + s.fontSize * 0.35;
+    ctx.fillText(showText, cx + 2, ty);
+    if (isFocused) {
+      const caretIndex = el._caret != null ? el._caret : String(text).length;
+      const before = String(text).slice(0, caretIndex);
+      const caretX = cx + 2 + ctx.measureText(before).width;
+      drawCaret(ctx, caretX, cy + (ch - s.fontSize * 1.2) / 2, s.fontSize, engine.caretVisible);
+    }
+    ctx.restore();
+  }
+
+  function drawCaret(ctx, x, y, fontSize, visible) {
+    if (!visible) return;
+    ctx.fillStyle = '#1a1a1a';
+    ctx.fillRect(x, y, 1.2, fontSize * 1.2);
+  }
+
+  /* ---------------- 主绘制 ---------------- */
+
+  function render(ctx, layoutResult, engine) {
+    const viewport = engine.viewport;
+    const rootBox = layoutResult.rootBox;
+    const scrollX = engine.scrollX || 0;
+    const scrollY = engine.scrollY || 0;
+    const dpr = engine.dpr || 1;
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, viewport.width, viewport.height);
+
+    // 背景传播：html / body 背景绘制到画布
+    let backdrop = '#ffffff';
+    const htmlStyle = rootBox.style;
+    if (htmlStyle.backgroundColor && htmlStyle.backgroundColor !== 'transparent') {
+      backdrop = htmlStyle.backgroundColor;
+    }
+    let bodyBox = null;
+    (function findBody(b) {
+      if (b.element && b.element.tagName === 'body') { bodyBox = b; return; }
+      for (let i = 0; i < b.children.length; i++) findBody(b.children[i]);
+    })(rootBox);
+    if (bodyBox && bodyBox.style.backgroundColor && bodyBox.style.backgroundColor !== 'transparent') {
+      const htmlHasBg = htmlStyle.backgroundColor && htmlStyle.backgroundColor !== 'transparent';
+      if (!htmlHasBg) backdrop = bodyBox.style.backgroundColor;
+    }
+    if (typeof backdrop === 'string' && /gradient\(/.test(htmlStyle.backgroundImage || '') && !(bodyBox && bodyBox.style.backgroundImage)) {
+      paintGradient(ctx, 0, 0, viewport.width, viewport.height, htmlStyle.backgroundImage);
+    } else {
+      ctx.fillStyle = backdrop;
+      ctx.fillRect(0, 0, viewport.width, viewport.height);
+    }
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, viewport.width, viewport.height);
+    ctx.clip();
+    paintBox(ctx, rootBox, -scrollX, -scrollY, engine, 0);
+
+    // 文档滚动条
+    const docH = layoutResult.docHeight;
+    if (docH > viewport.height + 1) {
+      paintScrollbar(ctx, viewport.width - 10, 0, 10, viewport.height, docH, viewport.height, false);
+    }
+    ctx.restore();
+  }
+
+  // 仅处理 translate 类变换：作为视觉偏移，不建立新的包含块
+  function boxTranslate(box) {
+    const t = box.style && box.style.translate;
+    if (!t) return null;
+    return { x: translateValue(t.x, box.w), y: translateValue(t.y, box.h) };
+  }
+
+  function translateValue(value, base) {
+    if (value == null) return 0;
+    const v = String(value).trim();
+    if (!v) return 0;
+    if (v.charAt(v.length - 1) === '%') {
+      const n = parseFloat(v);
+      return isNaN(n) ? 0 : n / 100 * base;
+    }
+    const n = parseFloat(v);
+    return isNaN(n) ? 0 : n;
+  }
+
+  // 取子树中最大的显式 z-index，近似 CSS 非层叠上下文子树的绘制层级
+  function effectiveZ(box) {
+    if (box._effZ != null) return box._effZ;
+    let z = 0;
+    const raw = box.style && box.style.zIndex;
+    const pos = box.style && box.style.position;
+    // z-index 仅对定位元素生效
+    if ((pos === 'relative' || pos === 'absolute' || pos === 'fixed' || pos === 'sticky') &&
+        raw != null && raw !== 'auto') {
+      const n = parseInt(raw, 10);
+      if (!isNaN(n)) z = n;
+    }
+    // 递归全部后代（z-index 可出现在更深层，祖先需随之提升）
+    if (box.children) {
+      for (let i = 0; i < box.children.length; i++) {
+        z = Math.max(z, effectiveZ(box.children[i]));
+      }
+    }
+    box._effZ = z;
+    return z;
+  }
+
+  // 传统「视觉隐藏」写法：clip: rect(0 0 0 0) + 1px 尺寸，或 clip-path 全裁
+  function isVisuallyHidden(box) {
+    const s = box.style;
+    if (!s || !box.element) return false;
+    if (s.clip && /rect/i.test(s.clip)) {
+      const nums = String(s.clip).match(/-?[\d.]+/g) || [];
+      if (nums.length >= 4 && nums.every(function (n) { return Math.abs(parseFloat(n)) <= 1; })) return true;
+    }
+    if (s.clipPath && /inset\(\s*(50|100)%|circle\(\s*0|polygon\(\s*0(px|%)?\s+0/i.test(s.clipPath)) return true;
+    if ((box.w <= 1 || box.h <= 1) && (s.overflowX === 'hidden' || s.overflowY === 'hidden') &&
+        s.position !== 'static' && !box.anonymous) return true;
+    return false;
+  }
+
+  function paintBox(ctx, box, offX, offY, engine, depth) {
+    if (!box) return;
+    if (box.type === 'br') return;
+    if (isVisuallyHidden(box)) return;
+
+    if (box.fixed && box.element) {
+      // 固定定位：使用视口坐标
+      offX = 0;
+      offY = 0;
+    }
+
+    const tr = boxTranslate(box);
+    const tx = tr ? tr.x : 0;
+    const ty = tr ? tr.y : 0;
+    const x = box.x + offX + tx;
+    const y = box.y + offY + ty;
+    const vw = engine.viewport.width;
+    const vh = engine.viewport.height;
+
+    // 视口裁剪（叶子节点）
+    if (!box.fixed && depth > 2 && box.children.length === 0 && !box.lines) {
+      if (x + box.w < -2 || x > vw + 2 || y + box.h < -2 || y > vh + 2) return;
+    }
+
+    ctx.save();
+    if (box.style.opacity !== 1) {
+      ctx.globalAlpha = Math.max(0, Math.min(1, ctx.globalAlpha * box.style.opacity));
+    }
+
+    if (box.style.visibility !== 'hidden') {
+      if (!box.anonymous) paintBackgroundAndBorder(ctx, box, x, y, engine);
+      paintListMarker(ctx, box, offX + tx, offY + ty);
+      if (box.type === 'image') {
+        if (box.element && box.element.tagName === 'svg') paintSvgBox(ctx, box, x, y);
+        else paintImageBox(ctx, box, x, y, engine);
+      }
+
+      let clip = null;
+      if (!box.anonymous && (box.style.overflowX !== 'visible' || box.style.overflowY !== 'visible')) {
+        clip = {
+          x: x + box.border.left,
+          y: y + box.border.top,
+          w: Math.max(0, box.w - box.border.left - box.border.right),
+          h: Math.max(0, box.h - box.border.top - box.border.bottom)
+        };
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(clip.x, clip.y, clip.w, clip.h);
+        ctx.clip();
+      }
+
+      const childOffX = offX + tx - (box.scrollX || 0);
+      const childOffY = offY + ty - (box.scrollY || 0);
+      // 所有定位元素（含 relative）都晚于流内内容绘制，按子树最大 z-index 排序
+      const positioned = [];
+      const normal = [];
+      for (let i = 0; i < box.children.length; i++) {
+        const child = box.children[i];
+        const pos = child.style.position;
+        if (pos === 'absolute' || pos === 'fixed' || pos === 'relative' || pos === 'sticky') positioned.push(child);
+        else normal.push(child);
+      }
+
+      // 行内装饰先于文字
+      if (box.lines && box.type !== 'inline') {
+        for (let i = 0; i < box.lines.length; i++) {
+          paintInlineDecorations(ctx, box.lines[i], childOffX, childOffY);
+        }
+      }
+
+      for (let i = 0; i < normal.length; i++) {
+        paintBox(ctx, normal[i], childOffX, childOffY, engine, depth + 1);
+      }
+
+      // 文字
+      if (box.lines && box.type !== 'inline') {
+        for (let i = 0; i < box.lines.length; i++) {
+          const line = box.lines[i];
+          for (let k = 0; k < line.fragments.length; k++) {
+            const frag = line.fragments[k];
+            if (frag.kind === 'text' && !frag.isSpace) {
+              paintTextFragment(ctx, frag, childOffX, childOffY);
+            }
+          }
+        }
+      }
+
+      // 表单控件
+      if (box.type === 'control') {
+        paintControl(ctx, box, x, y, engine);
+      }
+
+      // 定位元素（按 z-index）
+      if (positioned.length) {
+        positioned.sort(function (a, b) {
+          return effectiveZ(a) - effectiveZ(b);
+        });
+        for (let i = 0; i < positioned.length; i++) {
+          paintBox(ctx, positioned[i], offX + tx, offY + ty, engine, depth + 1);
+        }
+      }
+
+      if (clip) {
+        // 滚动条
+        if (box.scrollH > box.contentH + 1 && (box.style.overflowY === 'auto' || box.style.overflowY === 'scroll')) {
+          paintScrollbar(ctx, clip.x, clip.y, clip.w, clip.h, box.scrollH, box.contentH, false);
+        }
+        if (box.scrollW > box.contentW + 1 && (box.style.overflowX === 'auto' || box.style.overflowX === 'scroll')) {
+          paintScrollbar(ctx, clip.x, clip.y, clip.w, clip.h, box.scrollW, box.contentW, true);
+        }
+        ctx.restore();
+      }
+
+      // 焦点环
+      if (engine.focusElement === box.element && (box.type === 'control' || box.element)) {
+        if (box.type === 'control' || (box.style.cursor === 'pointer')) {
+          ctx.strokeStyle = 'rgba(26, 115, 232, 0.75)';
+          ctx.lineWidth = 2;
+          ctx.strokeRect(x + 1, y + 1, Math.max(0, box.w - 2), Math.max(0, box.h - 2));
+        }
+      }
+    }
+
+    ctx.restore();
+  }
+
+  /* ---------------- 高亮选中盒（DevTools） ---------------- */
+
+  function highlightBox(ctx, box, engine) {
+    if (!box) return;
+    const scrollX = engine.scrollX || 0;
+    const scrollY = engine.scrollY || 0;
+    const dpr = engine.dpr || 1;
+    const canvas = ctx.canvas;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, canvas.width / dpr, canvas.height / dpr);
+
+    const x = box.x - scrollX;
+    const y = box.y - scrollY;
+
+    // margin
+    const m = box.margin || { top: 0, right: 0, bottom: 0, left: 0 };
+    ctx.fillStyle = 'rgba(246, 178, 107, 0.35)';
+    ctx.fillRect(x - m.left, y - m.top, box.w + m.left + m.right, box.h + m.top + m.bottom);
+
+    // border
+    const b = box.border || { top: 0, right: 0, bottom: 0, left: 0 };
+    ctx.fillStyle = 'rgba(255, 229, 153, 0.6)';
+    ctx.fillRect(x, y, box.w, box.h);
+
+    // padding
+    const p = box.padding || { top: 0, right: 0, bottom: 0, left: 0 };
+    ctx.fillStyle = 'rgba(147, 196, 125, 0.55)';
+    ctx.fillRect(x + b.left, y + b.top, box.w - b.left - b.right, box.h - b.top - b.bottom);
+
+    // content
+    ctx.fillStyle = 'rgba(111, 168, 220, 0.55)';
+    ctx.fillRect(box.contentX - scrollX, box.contentY - scrollY, box.contentW, box.contentH);
+
+    ctx.strokeStyle = 'rgba(47, 111, 237, 0.9)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(box.contentX - scrollX + 0.5, box.contentY - scrollY + 0.5, box.contentW, box.contentH);
+
+    const tag = box.element ? box.element.tagName.toLowerCase() : 'anon';
+    ctx.font = '11px -apple-system, sans-serif';
+    const label = tag + '  ' + Math.round(box.contentW) + ' × ' + Math.round(box.contentH);
+    const tw = ctx.measureText(label).width;
+    ctx.fillStyle = 'rgba(47, 111, 237, 0.92)';
+    ctx.fillRect(box.contentX - scrollX, box.contentY - scrollY - 18, tw + 10, 17);
+    ctx.fillStyle = '#fff';
+    ctx.fillText(label, box.contentX - scrollX + 5, box.contentY - scrollY - 5);
+  }
+
+  global.Aurora.Paint = {
+    render: render,
+    highlightBox: highlightBox,
+    roundedRectPath: roundedRectPath
+  };
+})(window);

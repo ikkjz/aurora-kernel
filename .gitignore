@@ -1,0 +1,8 @@
+.DS_Store
+dist/
+build/
+.screenshots/
+.trae/
+.trae-html-share-packages/
+*.log
+xcuserdata/
