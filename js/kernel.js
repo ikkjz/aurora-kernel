@@ -21,6 +21,7 @@
     mediaReady: false,   // C++ 媒体查询求值是否可用（P1b）
     selectorReady: false, // C++ 选择器解析是否可用（P1c）
     matchReady: false,    // C++ 选择器匹配是否可用（P1c-2）
+    layoutTreeReady: false, // C++ 盒树 / 块级布局是否可用（P2a，仅用于对照）
     error: '',
     instance: null,
     exports: null
@@ -716,6 +717,8 @@
             exports.aurora_selector_ready() === 1;
           state.matchReady = typeof exports.aurora_match_ready === 'function' &&
             exports.aurora_match_ready() === 1;
+          state.layoutTreeReady = typeof exports.aurora_layout_tree_ready === 'function' &&
+            exports.aurora_layout_tree_ready() === 1;
           state.status = state.layoutReady ? 'ready' : 'js-fallback';
           notify();
           resolve(state);
@@ -730,6 +733,268 @@
     return loading;
   }
 
+  /* ---------------- 布局盒树桥（P2a） ---------------- */
+
+  var LT_HEADER_SIZE = 32;
+  var LT_NODE_SIZE = 148;
+  var LEN_AUTO = 0;
+  var LEN_PX = 1;
+  var LEN_PERCENT = 2;
+  var LEN_UNSUPPORTED = 3;
+  var LEN_ZERO = 4;
+
+  function ltDisplayCode(d) {
+    switch (d) {
+      case 'block': return 0;
+      case 'inline': return 1;
+      case 'inline-block': return 2;
+      case 'flex': return 3;
+      case 'inline-flex': return 4;
+      case 'grid': return 5;
+      case 'inline-grid': return 6;
+      case 'inline-table': return 7;
+      case 'table': return 8;
+      case 'table-row': return 9;
+      case 'table-cell': return 10;
+      case 'table-row-group': return 11;
+      case 'list-item': return 12;
+      case 'contents': return 13;
+      case 'none': return 14;
+      default: return 15;
+    }
+  }
+
+  function ltTagCode(tag) {
+    switch (tag) {
+      case 'img': return 1;
+      case 'svg': return 2;
+      case 'br': return 3;
+      case 'input': return 4;
+      case 'textarea': return 5;
+      case 'select': return 6;
+      case 'button': return 7;
+      default: return 0;
+    }
+  }
+
+  function ltZeroLen(kind) {
+    return { kind: kind, value: 0 };
+  }
+
+  // 把计算后的 CSS 长度归一化：px / 百分比 / auto / 不支持
+  // mode: width | height | min | max | margin | pad
+  function ltLength(raw, mode, style, ctx) {
+    var s = raw == null ? '' : String(raw).trim();
+    if (typeof raw === 'number') {
+      if (raw === 0) return ltZeroLen(LEN_AUTO);
+      return { kind: LEN_PX, value: raw };
+    }
+    if (mode === 'margin') {
+      if (s === 'auto') return ltZeroLen(LEN_AUTO);
+      if (!s) return ltZeroLen(LEN_ZERO);
+    } else if (mode === 'width' || mode === 'height') {
+      if (!s || s === 'auto') return ltZeroLen(LEN_AUTO);
+    } else {
+      if (!s || s === 'auto' || s === 'none' || s === 'normal') return ltZeroLen(LEN_AUTO);
+    }
+    var m = s.match(/^([+-]?(?:\d+\.?\d*|\.\d+))([a-zA-Z%]*)$/);
+    if (!m) return ltZeroLen(LEN_UNSUPPORTED);
+    var n = parseFloat(m[1]);
+    if (!isFinite(n)) return ltZeroLen(LEN_UNSUPPORTED);
+    var unit = (m[2] || '').toLowerCase();
+    if (unit === '' || unit === 'px') return { kind: LEN_PX, value: n };
+    if (unit === '%') return { kind: LEN_PERCENT, value: n };
+    // em/rem/vw/vh 等与包含块无关的单位在 JS 侧就地解析，保持两端一致
+    var Style = global.Aurora.Style;
+    var px = Style && Style.resolveLength ? Style.resolveLength(s, {
+      base: null,
+      fontSize: style.fontSize || 16,
+      rootFontSize: ctx.rootFontSize,
+      viewport: ctx.viewport
+    }) : null;
+    if (px == null || !isFinite(px)) return ltZeroLen(LEN_UNSUPPORTED);
+    return { kind: LEN_PX, value: px };
+  }
+
+  function ltBorderWidth(b) {
+    if (!b) return 0;
+    var v = b.width;
+    if (typeof v === 'number') return v;
+    var n = parseFloat(v);
+    return isFinite(n) ? n : 0;
+  }
+
+  // 把当前 DOM + 计算样式序列化为 ABI 输入；返回 null 表示无法序列化
+  function ltSerialize(doc, engine) {
+    if (!doc || !engine || !engine.viewport) return null;
+    var rootEl = doc.documentElement || (doc.children && doc.children[0]);
+    if (!rootEl) return null;
+    var viewport = { width: engine.viewport.width, height: engine.viewport.height };
+    var ctx = {
+      viewport: viewport,
+      rootFontSize: (rootEl._style && rootEl._style.fontSize) || 16
+    };
+
+    // 广度优先收集元素 / 文本节点，父节点先于子节点编号
+    var list = [];
+    var queue = [{ el: rootEl, parent: -1 }];
+    var qi = 0;
+    while (qi < queue.length) {
+      var item = queue[qi++];
+      var id = list.length;
+      list.push({ el: item.el, parent: item.parent, kids: [] });
+      if (item.parent >= 0) list[item.parent].kids.push(id);
+      var kids = item.el.children || [];
+      for (var k = 0; k < kids.length; k++) {
+        var kk = kids[k];
+        if (kk.nodeType === 1 || kk.nodeType === 3) queue.push({ el: kk, parent: id });
+      }
+    }
+    var count = list.length;
+    if (!count) return null;
+
+    var meta = new Array(count);
+    for (var i = 0; i < count; i++) {
+      var el = list[i].el;
+      var st = el._style;
+      if (!st) return null;
+      var isText = el.nodeType === 3;
+      var flags = 0;
+      if (isText) {
+        if (!el.data) flags |= 0x40;
+        if (/\S/.test(el.data || '')) flags |= 0x20;
+        meta[i] = { st: st, isText: true, flags: flags, display: 0, tag: 0, boxSizing: 0 };
+        continue;
+      }
+      if (st.position === 'absolute' || st.position === 'fixed') flags |= 0x1;
+      if (el._before || el._after) flags |= 0x2;
+      if (st.float && st.float !== 'none') flags |= 0x4;
+      if (st.position === 'relative' &&
+          ((st.left != null && st.left !== 'auto') ||
+           (st.right != null && st.right !== 'auto') ||
+           (st.top != null && st.top !== 'auto') ||
+           (st.bottom != null && st.bottom !== 'auto'))) flags |= 0x8;
+      if (st.aspectRatio && st.aspectRatio !== 'auto' && st.aspectRatio !== 'none') flags |= 0x10;
+      meta[i] = {
+        st: st,
+        isText: false,
+        flags: flags,
+        display: ltDisplayCode(st.display),
+        tag: ltTagCode(String(el.tagName || '').toLowerCase()),
+        boxSizing: st.boxSizing === 'border-box' ? 1 : 0
+      };
+    }
+
+    var size = LT_HEADER_SIZE + count * LT_NODE_SIZE;
+    var addr = arenaAlloc(size);
+    if (!addr) return null;
+    var mem = state.exports.memory;
+    var heap = new Uint8Array(mem.buffer);
+    var view = new DataView(mem.buffer);
+
+    view.setUint32(addr + 0, count, true);
+    view.setUint32(addr + 4, LT_HEADER_SIZE, true);
+    view.setUint32(addr + 8, 0, true);      // rootId：下面固定为 0
+    view.setUint32(addr + 12, 0, true);
+    view.setFloat32(addr + 16, viewport.width, true);
+    view.setFloat32(addr + 20, viewport.height, true);
+    view.setUint32(addr + 24, 0, true);
+    view.setUint32(addr + 28, 0, true);
+
+    function putLen(p, L) {
+      view.setUint8(p, L.kind);
+      view.setUint8(p + 1, 0);
+      view.setUint8(p + 2, 0);
+      view.setUint8(p + 3, 0);
+      view.setFloat32(p + 4, L.value, true);
+    }
+
+    for (var n = 0; n < count; n++) {
+      var base = addr + LT_HEADER_SIZE + n * LT_NODE_SIZE;
+      var m = meta[n];
+      var st2 = m.st;
+      var kidsN = list[n].kids;
+      view.setUint32(base + 0, list[n].parent < 0 ? NONE_ID : list[n].parent, true);
+      view.setUint32(base + 4, kidsN.length ? kidsN[0] : NONE_ID, true);
+      // nextSibling：由父节点在写入子节点后回填
+      view.setUint32(base + 8, NONE_ID, true);
+      view.setUint16(base + 12, m.display, true);
+      view.setUint16(base + 14, m.flags, true);
+      view.setUint8(base + 16, m.isText ? 1 : 0);
+      view.setUint8(base + 17, m.tag);
+      view.setUint8(base + 18, m.boxSizing);
+      view.setUint8(base + 19, 0);
+      if (!m.isText) {
+        putLen(base + 20, ltLength(st2.width, 'width', st2, ctx));
+        putLen(base + 28, ltLength(st2.height, 'height', st2, ctx));
+        putLen(base + 36, ltLength(st2.minWidth, 'min', st2, ctx));
+        putLen(base + 44, ltLength(st2.maxWidth, 'max', st2, ctx));
+        putLen(base + 52, ltLength(st2.minHeight, 'min', st2, ctx));
+        putLen(base + 60, ltLength(st2.maxHeight, 'max', st2, ctx));
+        var sides = ['top', 'right', 'bottom', 'left'];
+        var mg = st2.margin || {};
+        var pd = st2.padding || {};
+        var bd = st2.border || {};
+        for (var s = 0; s < 4; s++) {
+          putLen(base + 68 + s * 8, ltLength(mg[sides[s]], 'margin', st2, ctx));
+          putLen(base + 100 + s * 8, ltLength(pd[sides[s]], 'pad', st2, ctx));
+          view.setFloat32(base + 132 + s * 4, ltBorderWidth(bd[sides[s]]), true);
+        }
+      } else {
+        // 文本节点不参与 P2a 布局，字段清零即可
+        for (var z = 0; z < 6; z++) putLen(base + 20 + z * 8, ltZeroLen(LEN_AUTO));
+        for (var z2 = 0; z2 < 8; z2++) putLen(base + 68 + z2 * 8, ltZeroLen(LEN_ZERO));
+        for (var z3 = 0; z3 < 4; z3++) view.setFloat32(base + 132 + z3 * 4, 0, true);
+      }
+    }
+    // 回填 nextSibling
+    for (var p2 = 0; p2 < count; p2++) {
+      var ks = list[p2].kids;
+      for (var q = 0; q + 1 < ks.length; q++) {
+        view.setUint32(addr + LT_HEADER_SIZE + ks[q] * LT_NODE_SIZE + 8, ks[q + 1], true);
+      }
+    }
+    return { addr: addr, count: count, list: list };
+  }
+
+  // C++ 盒树 + 块级布局；返回 { boxes: [...] }，null 表示不可用（调用方回退 JS）
+  function layoutTree(doc, engine) {
+    var ex = state.exports;
+    if (!ex || typeof ex.aurora_layout_tree !== 'function') return null;
+    if (typeof ex.aurora_layout_tree_ready === 'function' && ex.aurora_layout_tree_ready() !== 1) return null;
+
+    var built = ltSerialize(doc, engine);
+    if (!built) return null;
+
+    var cap = built.count * 2 + 16;
+    var outAddr = arenaAlloc(cap * 40);
+    if (!outAddr) return null;
+
+    var written = ex.aurora_layout_tree(built.addr, outAddr, cap) >>> 0;
+    if (!written || written > cap) return null;
+
+    var mem = ex.memory;
+    var view = new DataView(mem.buffer);
+    var boxes = [];
+    for (var i = 0; i < written; i++) {
+      var p = outAddr + i * 40;
+      var nodeId = view.getUint32(p, true);
+      boxes.push({
+        node: nodeId === NONE_ID ? null : built.list[nodeId].el,
+        x: view.getFloat32(p + 4, true),
+        y: view.getFloat32(p + 8, true),
+        w: view.getFloat32(p + 12, true),
+        h: view.getFloat32(p + 16, true),
+        contentX: view.getFloat32(p + 20, true),
+        contentY: view.getFloat32(p + 24, true),
+        contentW: view.getFloat32(p + 28, true),
+        contentH: view.getFloat32(p + 32, true),
+        scrollHeight: view.getFloat32(p + 36, true)
+      });
+    }
+    return { count: written, boxes: boxes };
+  }
+
   global.AuroraKernel = {
     load: load,
     /** 供引擎同步读取的当前状态快照 */
@@ -738,6 +1003,7 @@
         status: state.status,
         version: state.version,
         layoutReady: state.layoutReady,
+        layoutTreeReady: state.layoutTreeReady,
         cssReady: state.cssReady,
         mediaReady: state.mediaReady,
         selectorReady: state.selectorReady,
@@ -759,6 +1025,8 @@
     selectorSerialize: selectorSerialize,
     /** C++ 选择器匹配；返回 null 表示无法判定（调用方回退 JS） */
     selectorMatches: selectorMatches,
+    /** C++ 盒树 + 块级布局（P2a 对照用）；返回 null 表示不可用 */
+    layoutTree: layoutTree,
     /** 线性内存视图：后续迁移布局时，JS 直接写入节点表 */
     memory: function () {
       if (!state.exports || !state.exports.memory) return null;

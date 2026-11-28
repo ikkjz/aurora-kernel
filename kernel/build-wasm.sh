@@ -62,6 +62,8 @@ EXPORTS=(
   --export=aurora_selector_parse
   --export=aurora_match_ready
   --export=aurora_selector_matches
+  --export=aurora_layout_tree
+  --export=aurora_layout_tree_ready
 )
 
 if ZIG_BIN="$(find_zig)"; then
