@@ -1,5 +1,6 @@
+using System.IO;
 using System.Net;
-using System.Net.Http.Headers;
+using System.Net.Http;
 
 namespace Aurora.Windows;
 
@@ -40,7 +41,7 @@ public static class DownloadManager
 
     public static async Task DownloadAsync(Uri uri, Action<string>? status = null, CancellationToken cancellationToken = default)
     {
-        using var client = new HttpClient { Timeout = TimeSpan.FromMinutes(10) });
+        using var client = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
         using var request = new HttpRequestMessage(HttpMethod.Get, uri);
         request.Headers.UserAgent.ParseAdd(UserAgent);
         request.Headers.Accept.ParseAdd("*/*");

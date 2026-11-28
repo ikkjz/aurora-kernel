@@ -6,6 +6,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Threading;
 using Microsoft.Web.WebView2.Core;
+using Uri = System.Uri;
 
 namespace Aurora.Windows;
 
@@ -16,7 +17,6 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer toastTimer = new() { Interval = TimeSpan.FromMilliseconds(2200) };
     private CoreWebView2Environment? environment;
     private BrowserTab? activeTab;
-    private bool updatingAddress;
     private bool restoringSession;
     private int navigationGeneration;
 
@@ -96,7 +96,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task<BrowserTab> CreateTabAsync(Uri? uri = null, bool activate = true)
+    internal async Task<BrowserTab> CreateTabAsync(Uri? uri = null, bool activate = true)
     {
         if (environment is null)
             throw new InvalidOperationException("WebView2 尚未初始化");
@@ -189,11 +189,7 @@ public partial class MainWindow : Window
         BackButton.IsEnabled = activeTab.CanGoBack;
         ForwardButton.IsEnabled = activeTab.CanGoForward;
         if (!AddressBox.IsKeyboardFocusWithin)
-        {
-            updatingAddress = true;
             AddressBox.Text = activeTab.DisplayUrl;
-            updatingAddress = false;
-        }
         var secure = activeTab.DisplayUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
         SecurityIcon.Text = secure ? "\uE72E" : "\uE774";
         SecurityIcon.Foreground = secure
@@ -207,7 +203,7 @@ public partial class MainWindow : Window
         ProgressFill.Width = ProgressTrack.Width * Math.Clamp(activeTab.Progress, 0, 1);
     }
 
-    private void NavigateFromOmnibox(string input) => _ = NavigateFromOmniboxAsync(input);
+    internal void NavigateFromOmnibox(string input) => _ = NavigateFromOmniboxAsync(input);
 
     private async Task NavigateFromOmniboxAsync(string input)
     {
@@ -265,9 +261,12 @@ public partial class MainWindow : Window
             Width = snapshot.Width;
             Height = snapshot.Height;
         }
-        var screen = SystemParameters.VirtualScreen;
-        var visible = snapshot.Left + Width > screen.Left + 40 && snapshot.Left < screen.Left + screen.Width - 40
-                      && snapshot.Top + Height > screen.Top + 40 && snapshot.Top < screen.Top + screen.Height - 40;
+        var screenLeft = SystemParameters.VirtualScreenLeft;
+        var screenTop = SystemParameters.VirtualScreenTop;
+        var screenRight = screenLeft + SystemParameters.VirtualScreenWidth;
+        var screenBottom = screenTop + SystemParameters.VirtualScreenHeight;
+        var visible = snapshot.Left + Width > screenLeft + 40 && snapshot.Left < screenRight - 40
+                      && snapshot.Top + Height > screenTop + 40 && snapshot.Top < screenBottom - 40;
         if (visible)
         {
             WindowStartupLocation = WindowStartupLocation.Manual;
@@ -316,7 +315,7 @@ public partial class MainWindow : Window
         SaveSession();
     }
 
-    private async void AddressBox_KeyDown(object sender, KeyEventArgs e)
+    private void AddressBox_KeyDown(object sender, KeyEventArgs e)
     {
         if (e.Key == Key.Enter)
         {
@@ -326,9 +325,7 @@ public partial class MainWindow : Window
         }
         else if (e.Key == Key.Escape)
         {
-            updatingAddress = true;
             AddressBox.Text = activeTab?.DisplayUrl ?? "";
-            updatingAddress = false;
             FocusContent();
             e.Handled = true;
         }

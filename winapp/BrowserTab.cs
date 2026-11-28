@@ -1,14 +1,16 @@
 using System.ComponentModel;
 using System.IO;
 using System.Net;
-using System.Net.Http.Headers;
+using System.Net.Http;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.Wpf;
+using Uri = System.Uri;
 
 namespace Aurora.Windows;
 
@@ -102,7 +104,7 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
         core.Settings.IsStatusBarEnabled = true;
         core.Settings.IsBuiltInErrorPageEnabled = false;
         core.Settings.IsZoomControlEnabled = true;
-        core.UserAgent = DownloadManager.UserAgent;
+        core.Settings.UserAgent = DownloadManager.UserAgent;
         core.SetVirtualHostNameToFolderMapping("aurora.local", owner.WebDirectory,
             CoreWebView2HostResourceAccessKind.Allow);
 
@@ -124,7 +126,6 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
         core.NavigationStarting += Core_NavigationStarting;
         core.SourceChanged += Core_SourceChanged;
         core.ContentLoading += Core_ContentLoading;
-        core.NavigationProgress += Core_NavigationProgress;
         core.HistoryChanged += Core_HistoryChanged;
         core.DocumentTitleChanged += Core_DocumentTitleChanged;
         core.NavigationCompleted += Core_NavigationCompleted;
@@ -132,7 +133,7 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
         core.DownloadStarting += Core_DownloadStarting;
         core.WebMessageReceived += Core_WebMessageReceived;
         core.ProcessFailed += Core_ProcessFailed;
-        webView.AcceleratorKeyPressed += WebView_AcceleratorKeyPressed;
+        webView.KeyDown += WebView_KeyDown;
     }
 
     public void Navigate(Uri uri)
@@ -144,14 +145,19 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
         }
 
         showingErrorPage = false;
-        lastRequestedUrl = uri.AbsoluteString;
+        lastRequestedUrl = uri.AbsoluteUri;
         Title = Kind == AuroraPageKind.Start ? "新标签页" : Kind == AuroraPageKind.Kernel ? "内核演示" : "加载中…";
         NotifyChanged();
-        webView.CoreWebView2.Navigate(UrlResolver.ToWebUri(uri).AbsoluteString);
+        webView.CoreWebView2.Navigate(UrlResolver.ToWebUri(uri).AbsoluteUri);
     }
 
     public void Reload()
     {
+        if (showingErrorPage && Uri.TryCreate(lastRequestedUrl, UriKind.Absolute, out var failedUri))
+        {
+            Navigate(failedUri);
+            return;
+        }
         showingErrorPage = false;
         webView.CoreWebView2.Reload();
     }
@@ -233,12 +239,6 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
             _ = SetZoomAsync(zoomFactor);
     }
 
-    private void Core_NavigationProgress(object? sender, CoreWebView2NavigationProgressEventArgs e)
-    {
-        Progress = e.Progress;
-        NotifyChanged();
-    }
-
     private void Core_HistoryChanged(object? sender, object e)
     {
         OnPropertyChanged(nameof(CanGoBack));
@@ -302,8 +302,11 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
 
     private void Core_DownloadStarting(object? sender, CoreWebView2DownloadStartingEventArgs e)
     {
-        e.ResultFilePath = DownloadManager.GetUniquePath(e.DownloadOperation.SuggestedFilename);
         var operation = e.DownloadOperation;
+        var suggestedName = Path.GetFileName(e.ResultFilePath);
+        if (string.IsNullOrWhiteSpace(suggestedName) && Uri.TryCreate(operation.Uri, UriKind.Absolute, out var downloadUri))
+            suggestedName = Path.GetFileName(downloadUri.LocalPath);
+        e.ResultFilePath = DownloadManager.GetUniquePath(suggestedName);
         operation.StateChanged += (_, _) =>
         {
             if (operation.State == CoreWebView2DownloadState.Completed)
@@ -315,7 +318,7 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
 
     private void Core_WebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
     {
-        var message = e.TryGetWebMessageAsString(out var text) ? text : e.WebMessageAsJson;
+        var message = e.WebMessageAsJson;
         try
         {
             using var document = JsonDocument.Parse(message);
@@ -349,8 +352,8 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
             using var response = await HttpClient.SendAsync(request);
             var data = await response.Content.ReadAsByteArrayAsync();
             payload["status"] = (int)response.StatusCode;
-            payload["url"] = response.RequestMessage?.RequestUri?.AbsoluteString ?? uri.AbsoluteString;
-            payload["redirected"] = payload["url"] as string != uri.AbsoluteString;
+            payload["url"] = response.RequestMessage?.RequestUri?.AbsoluteUri ?? uri.AbsoluteUri;
+            payload["redirected"] = payload["url"] as string != uri.AbsoluteUri;
             if (binary)
             {
                 payload["base64"] = Convert.ToBase64String(data);
@@ -396,68 +399,63 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
             webView.CoreWebView2.Reload();
     }
 
-    private void WebView_AcceleratorKeyPressed(object? sender, CoreWebView2AcceleratorKeyPressedEventArgs e)
+    private void WebView_KeyDown(object sender, KeyEventArgs e)
     {
-        if (e.KeyEventKind != CoreWebView2KeyEventKind.KeyDown)
-            return;
-        const uint left = 0x25, right = 0x27, t = 0x54, w = 0x57, l = 0x4C, r = 0x52;
-        const uint f = 0x46, i = 0x49, zero = 0x30, plus = 0xBB, minus = 0xBD, f5 = 0x74, f12 = 0x7B;
-        var key = (uint)e.VirtualKey;
-        var control = (e.KeyModifiers & CoreWebView2KeyModifiers.ControlKey) != 0;
-        var alt = (e.KeyModifiers & CoreWebView2KeyModifiers.AltKey) != 0;
-        var shift = (e.KeyModifiers & CoreWebView2KeyModifiers.ShiftKey) != 0;
+        var control = (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control;
+        var alt = (Keyboard.Modifiers & ModifierKeys.Alt) == ModifierKeys.Alt;
+        var shift = (Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift;
 
-        if (key == f12 || (control && shift && key == i))
+        if (e.Key == Key.F12 || (control && shift && e.Key == Key.I))
         {
             OpenDevTools();
             e.Handled = true;
         }
-        else if (control && key == t)
+        else if (control && e.Key == Key.T)
         {
             _ = owner.NewTabAndFocusAsync();
             e.Handled = true;
         }
-        else if (control && key == w)
+        else if (control && e.Key == Key.W)
         {
             owner.CloseActiveTab();
             e.Handled = true;
         }
-        else if (control && key == l)
+        else if (control && e.Key == Key.L)
         {
             owner.FocusAddress();
             e.Handled = true;
         }
-        else if ((control && key == r) || key == f5)
+        else if ((control && e.Key == Key.R) || e.Key == Key.F5)
         {
             Reload();
             e.Handled = true;
         }
-        else if (alt && key == left)
+        else if (alt && e.Key == Key.Left)
         {
             GoBack();
             e.Handled = true;
         }
-        else if (alt && key == right)
+        else if (alt && e.Key == Key.Right)
         {
             GoForward();
             e.Handled = true;
         }
-        else if (control && key == f)
+        else if (control && e.Key == Key.F)
         {
             owner.FindInPage();
             e.Handled = true;
         }
-        else if (control && key is plus or 0x6B)
+        else if (control && e.Key is Key.OemPlus or Key.Add)
         {
             _ = SetZoomAsync(ZoomFactor + 0.1);
             e.Handled = true;
         }
-        else if (control && key is minus or 0x6D)
+        else if (control && e.Key is Key.OemMinus or Key.Subtract)
         {
             _ = SetZoomAsync(ZoomFactor - 0.1);
             e.Handled = true;
         }
-        else if (control && key == zero)
+        else if (control && e.Key is Key.D0 or Key.NumPad0)
         {
             _ = ResetZoomAsync();
             e.Handled = true;
@@ -468,7 +466,7 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
     {
         try
         {
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(uri.AbsoluteString)
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(uri.AbsoluteUri)
             {
                 UseShellExecute = true
             });
