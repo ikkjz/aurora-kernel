@@ -703,6 +703,7 @@
       wordSpacing: 0,
       textTransform: 'none',
       whiteSpace: 'normal',
+      textOverflow: 'clip',
       overflowX: 'visible',
       overflowY: 'visible',
       top: 'auto', right: 'auto', bottom: 'auto', left: 'auto',
@@ -956,6 +957,11 @@
     style.textAlign = (raw['text-align'] || style.textAlign || 'left').toLowerCase();
     style.textTransform = (raw['text-transform'] || style.textTransform || 'none').toLowerCase();
     style.whiteSpace = normalizeWhiteSpace(raw['white-space'] || style.whiteSpace);
+    {
+      // text-overflow 不继承，仅 clip / ellipsis 两个常用值生效
+      const to = String(raw['text-overflow'] || style.textOverflow || 'clip').toLowerCase().trim();
+      style.textOverflow = (to === 'ellipsis') ? 'ellipsis' : 'clip';
+    }
     if (raw['letter-spacing']) {
       style.letterSpacing = resolveLength(raw['letter-spacing'], { fontSize: style.fontSize, rootFontSize: rootFontSize, viewport: viewport }) || 0;
     }

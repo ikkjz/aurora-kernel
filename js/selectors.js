@@ -5,7 +5,7 @@
   const SUPPORTED_PSEUDOS = new Set([
     'hover', 'focus', 'active', 'link', 'visited', 'first-child', 'last-child',
     'only-child', 'first-of-type', 'last-of-type', 'nth-child', 'nth-of-type',
-    'not', 'is', 'where', 'root', 'empty', 'checked', 'disabled', 'enabled',
+    'not', 'is', 'where', 'has', 'root', 'empty', 'checked', 'disabled', 'enabled',
     'required', 'optional', 'any-link', 'focus-visible', 'focus-within'
   ]);
 
@@ -247,6 +247,19 @@
           a += inner.specificity[0];
           b += inner.specificity[1];
           c += inner.specificity[2];
+        } else if (ps.name === 'has') {
+          // :has() 特异性取参数中最具体的选择器（与 Chrome 一致）
+          const rels = getHasRelatives(ps);
+          let best = [0, 0, 0];
+          for (let r = 0; r < rels.length; r++) {
+            const sp = rels[r].selector.specificity;
+            if (sp[0] > best[0] ||
+                (sp[0] === best[0] && sp[1] > best[1]) ||
+                (sp[0] === best[0] && sp[1] === best[1] && sp[2] > best[2])) {
+              best = sp;
+            }
+          }
+          a += best[0]; b += best[1]; c += best[2];
         } else {
           b++;
         }
@@ -347,6 +360,106 @@
     if (nth.a === 0) return index === nth.b;
     const n = (index - nth.b) / nth.a;
     return n >= 0 && Math.floor(n) === n;
+  }
+
+  /* ---------------- :has() 相对选择器 ---------------- */
+
+  // 收集一个元素的所有后代元素（深度优先）
+  function descendantElements(el) {
+    const out = [];
+    const kids = el.children || [];
+    const stack = [];
+    for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+    while (stack.length) {
+      const n = stack.pop();
+      if (n.nodeType !== 1) continue;
+      out.push(n);
+      const ck = n.children || [];
+      for (let i = ck.length - 1; i >= 0; i--) stack.push(ck[i]);
+    }
+    return out;
+  }
+
+  function nextElementSibling(el) {
+    if (!el || !el.parent) return null;
+    const sibs = el.parent.children;
+    let idx = sibs.indexOf(el);
+    for (let i = idx + 1; i < sibs.length; i++) {
+      if (sibs[i].nodeType === 1) return sibs[i];
+    }
+    return null;
+  }
+
+  function followingElementSiblings(el) {
+    const out = [];
+    let n = nextElementSibling(el);
+    while (n) { out.push(n); n = nextElementSibling(n); }
+    return out;
+  }
+
+  // 按组合子展开：返回从 from 出发、满足组合子关系的所有候选元素
+  function expandByCombinator(from, combinator) {
+    if (combinator === '>') {
+      const out = [];
+      const kids = from.children || [];
+      for (let i = 0; i < kids.length; i++) if (kids[i].nodeType === 1) out.push(kids[i]);
+      return out;
+    }
+    if (combinator === '+') {
+      const n = nextElementSibling(from);
+      return n ? [n] : [];
+    }
+    if (combinator === '~') return followingElementSiblings(from);
+    // 后代组合子（含 :has() 里的隐式后代）
+    return descendantElements(from);
+  }
+
+  // 解析 :has() 的参数为相对选择器列表，缓存到伪类对象上避免重复解析
+  function getHasRelatives(ps) {
+    if (ps._rels) return ps._rels;
+    const list = splitList(ps.arg || '');
+    const out = [];
+    for (let i = 0; i < list.length; i++) {
+      const raw = (list[i] || '').trim();
+      if (!raw) continue;
+      let combinator = ' '; // 未显式写出时为隐式后代组合子
+      let rest = raw;
+      const m = raw.match(/^([>+~])\s*(.*)$/);
+      if (m) { combinator = m[1]; rest = m[2]; }
+      const sel = parseSelector(rest);
+      if (sel) out.push({ combinator: combinator, selector: sel });
+    }
+    ps._rels = out;
+    return out;
+  }
+
+  // 前向匹配单个相对选择器：从 :scope(el) 出发，按组合子链逐层过滤，
+  // 终点元素匹配最右复合选择器即命中（与 Chrome :has() 语义一致）
+  function matchRelative(el, rel, state) {
+    const parts = rel.selector.parts;
+    if (!parts.length) return false;
+    let current = [el];
+    for (let i = 0; i < parts.length; i++) {
+      const comb = (i === 0) ? rel.combinator : (parts[i].combinator || ' ');
+      const next = [];
+      for (let j = 0; j < current.length; j++) {
+        const cands = expandByCombinator(current[j], comb);
+        for (let k = 0; k < cands.length; k++) {
+          if (matchCompound(cands[k], parts[i].compound, state)) next.push(cands[k]);
+        }
+      }
+      current = next;
+      if (!current.length) return false;
+    }
+    return current.length > 0;
+  }
+
+  function matchHas(el, ps, state) {
+    const rels = getHasRelatives(ps);
+    for (let i = 0; i < rels.length; i++) {
+      if (matchRelative(el, rels[i], state)) return true;
+    }
+    return false;
   }
 
   function matchCompound(el, compound, state) {
@@ -476,6 +589,9 @@
           break;
         case 'optional':
           if (('required' in el.attributes)) return false;
+          break;
+        case 'has':
+          if (!matchHas(el, ps, state)) return false;
           break;
         default:
           return false;

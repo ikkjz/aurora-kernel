@@ -995,11 +995,98 @@
     }
   }
 
+  // 单行省略号：white-space:nowrap 且 overflow-x 非 visible 时，把溢出的行截断并追加「…」
+  function truncateLineWithEllipsis(line, contentX, contentW, boxStyle, ctx) {
+    // 省略号字体取行内最后一个文本片段的样式，找不到则回退到容器样式
+    let eStyle = boxStyle;
+    for (let i = line.fragments.length - 1; i >= 0; i--) {
+      const f = line.fragments[i];
+      if ((f.kind === 'text' || f.kind === 'inline-space') && f.style) { eStyle = f.style; break; }
+    }
+    const ELL = '\u2026';
+    const ellipsisW = measureText(ELL, eStyle, ctx.mctx);
+    const avail = contentW - ellipsisW;
+
+    const kept = [];
+    let used = 0; // 已占用宽度（相对 contentX）
+    let ascent = 0, height = 0;
+
+    function keep(frag, overrideText, overrideW) {
+      const w = overrideW != null ? overrideW : frag.w;
+      const nf = {
+        kind: frag.kind,
+        text: overrideText != null ? overrideText : frag.text,
+        style: frag.style, chain: frag.chain, node: frag.node,
+        x: contentX + used, w: w,
+        ascent: frag.ascent, descent: frag.descent, y: 0
+      };
+      if (frag.kind === 'atomic') { nf.box = frag.box; nf.h = frag.h; }
+      kept.push(nf);
+      used += w;
+      ascent = Math.max(ascent, frag.ascent || 0);
+      const fh = frag.kind === 'atomic' ? (frag.h || 0) : ((frag.ascent || 0) + (frag.descent || 0));
+      height = Math.max(height, fh);
+    }
+
+    if (avail >= 0) {
+      for (let i = 0; i < line.fragments.length; i++) {
+        const f = line.fragments[i];
+        const fw = f.w || 0;
+        if (used + fw <= avail + 0.5) {
+          keep(f);
+        } else {
+          // 仅文本片段可被截断以填充剩余空间
+          if (f.kind === 'text' && f.text && used < avail - 0.5) {
+            let t = '', w = 0;
+            for (let k = 0; k < f.text.length; k++) {
+              const ch = f.text[k];
+              const cw = measureText(ch, f.style, ctx.mctx);
+              if (used + w + cw > avail + 0.5) break;
+              t += ch; w += cw;
+            }
+            if (t) keep(f, t, w);
+          }
+          break;
+        }
+      }
+      // 去掉省略号前的尾随空白，与浏览器表现一致
+      while (kept.length) {
+        const last = kept[kept.length - 1];
+        if (last.kind === 'inline-space' ||
+            (last.kind === 'text' && (last.isSpace || /^\s+$/.test(last.text || '')))) {
+          const rm = kept.pop();
+          used -= rm.w;
+        } else break;
+      }
+    }
+
+    // 追加省略号片段
+    const lh = eStyle.lineHeight;
+    const eAscent = (lh - eStyle.fontSize) / 2 + eStyle.fontSize * 0.8;
+    kept.push({
+      kind: 'text', text: ELL, style: eStyle, chain: [], node: null,
+      x: contentX + used, w: ellipsisW, ascent: eAscent, descent: lh - eAscent, y: 0
+    });
+    used += ellipsisW;
+    ascent = Math.max(ascent, eAscent);
+    height = Math.max(height, lh);
+
+    line.fragments = kept;
+    line.width = used;
+    line.ascent = Math.max(line.ascent, ascent);
+    line.height = Math.max(line.height, height, 1);
+  }
+
   function layoutInline(box, ctx) {
     const contentX = box.contentX;
     const contentY = box.contentY;
     const contentW = box.contentW;
     const style = box.style;
+    // 行内容器：text-overflow 与 overflow 由实际裁剪的块容器决定。文本常被包进匿名盒，
+    // 而这两个属性不继承，匿名盒自身是 clip/visible，直接用会让省略判定失效，故向上找块容器
+    let clipBox = box;
+    while (clipBox && clipBox.anonymous) clipBox = clipBox.parent;
+    const clipStyle = clipBox ? clipBox.style : style;
 
     const items = [];
     collectInlineItems(box, [], items, ctx, contentW);
@@ -1187,6 +1274,14 @@
       line.ascent = Math.max(line.ascent, ascent);
       line.height = Math.max(line.height, ascent + descent);
       lineX += w;
+    }
+
+    // text-overflow: ellipsis：仅单行（white-space:nowrap）且横向溢出被裁剪时生效
+    if (noWrap && clipStyle.textOverflow === 'ellipsis' && clipStyle.overflowX !== 'visible' &&
+        line && line.fragments.length && (lineX - contentX) > contentW + 0.5) {
+      truncateLineWithEllipsis(line, contentX, contentW, clipStyle, ctx);
+      lineX = contentX + line.width;
+      pendingSpace = null;
     }
 
     if (line && line.fragments.length) finishLine();

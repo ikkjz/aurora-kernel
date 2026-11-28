@@ -833,6 +833,95 @@
     return false;
   }
 
+  // 解析 top/right/bottom/left 为像素值，auto/无效返回 null
+  function resolveStickyInset(value, base, style, viewport) {
+    if (value == null) return null;
+    const v = String(value).trim();
+    if (!v || v === 'auto') return null;
+    if (v.slice(-2) === 'px') { const n = parseFloat(v); return isNaN(n) ? null : n; }
+    if (v.slice(-1) === '%') { const n = parseFloat(v); return isNaN(n) ? null : n / 100 * base; }
+    if (v.slice(-2) === 'em') { const n = parseFloat(v); return isNaN(n) ? null : n * (style.fontSize || 16); }
+    if (v.slice(-3) === 'rem') { const n = parseFloat(v); return isNaN(n) ? null : n * 16; }
+    if (v.slice(-2) === 'vh') { const n = parseFloat(v); return isNaN(n) ? null : n / 100 * viewport.height; }
+    if (v.slice(-2) === 'vw') { const n = parseFloat(v); return isNaN(n) ? null : n / 100 * viewport.width; }
+    const n = parseFloat(v);
+    return isNaN(n) ? null : n;
+  }
+
+  // 计算 position:sticky 的绘制偏移（纯视觉偏移，不改变布局坐标）
+  // 思路：在页面坐标系下，让元素贴住滚动视口的 inset 边，并用包含块钳制，最终差值即为屏幕偏移
+  function computeStickyOffset(box, engine) {
+    const s = box.style;
+    if (!s) return { dx: 0, dy: 0 };
+    let dx = 0, dy = 0;
+    // 包含块：最近的非匿名祖先盒（用于钳制，防止元素滚出其所在块）
+    let cb = box.parent;
+    while (cb && cb.anonymous) cb = cb.parent;
+    if (!cb) return { dx: 0, dy: 0 };
+    const vp = engine.viewport || { width: 0, height: 0 };
+
+    // 纵向吸附：找最近的可纵向滚动祖先，否则用文档视口
+    let vScroll = null;
+    let p = box.parent;
+    while (p) {
+      if ((p.style && (p.style.overflowY === 'auto' || p.style.overflowY === 'scroll')) &&
+          (p.scrollH || 0) > (p.contentH || 0) + 1) { vScroll = p; break; }
+      p = p.parent;
+    }
+    const topVal = resolveStickyInset(s.top, cb.h, s, vp);
+    const botVal = resolveStickyInset(s.bottom, cb.h, s, vp);
+    if (topVal != null || botVal != null) {
+      let visTop, visBot;
+      if (vScroll) { visTop = vScroll.contentY + (vScroll.scrollY || 0); visBot = visTop + vScroll.contentH; }
+      else { visTop = engine.scrollY || 0; visBot = visTop + vp.height; }
+      const natural = box.y;
+      const cbTop = cb.y, cbBot = cb.y + cb.h;
+      let stuck = natural;
+      if (topVal != null) {
+        stuck = Math.max(stuck, visTop + topVal);
+        stuck = Math.min(stuck, cbBot - box.h);
+        stuck = Math.max(stuck, cbTop);
+      }
+      if (botVal != null) {
+        stuck = Math.min(stuck, visBot - botVal - box.h);
+        stuck = Math.max(stuck, cbTop);
+        stuck = Math.min(stuck, cbBot - box.h);
+      }
+      dy = stuck - natural;
+    }
+
+    // 横向吸附：同理
+    let hScroll = null;
+    let q = box.parent;
+    while (q) {
+      if ((q.style && (q.style.overflowX === 'auto' || q.style.overflowX === 'scroll')) &&
+          (q.scrollW || 0) > (q.contentW || 0) + 1) { hScroll = q; break; }
+      q = q.parent;
+    }
+    const leftVal = resolveStickyInset(s.left, cb.w, s, vp);
+    const rightVal = resolveStickyInset(s.right, cb.w, s, vp);
+    if (leftVal != null || rightVal != null) {
+      let visL, visR;
+      if (hScroll) { visL = hScroll.contentX + (hScroll.scrollX || 0); visR = visL + hScroll.contentW; }
+      else { visL = engine.scrollX || 0; visR = visL + vp.width; }
+      const natural = box.x;
+      const cbL = cb.x, cbR = cb.x + cb.w;
+      let stuck = natural;
+      if (leftVal != null) {
+        stuck = Math.max(stuck, visL + leftVal);
+        stuck = Math.min(stuck, cbR - box.w);
+        stuck = Math.max(stuck, cbL);
+      }
+      if (rightVal != null) {
+        stuck = Math.min(stuck, visR - rightVal - box.w);
+        stuck = Math.max(stuck, cbL);
+        stuck = Math.min(stuck, cbR - box.w);
+      }
+      dx = stuck - natural;
+    }
+    return { dx: dx, dy: dy };
+  }
+
   function paintBox(ctx, box, offX, offY, engine, depth) {
     if (!box) return;
     if (box.type === 'br') return;
@@ -842,6 +931,13 @@
       // 固定定位：使用视口坐标
       offX = 0;
       offY = 0;
+    }
+
+    if (box.style && box.style.position === 'sticky') {
+      // 吸附：仅在绘制期施加偏移，子树随之整体移动，布局坐标保持不变
+      const so = computeStickyOffset(box, engine);
+      offX += so.dx;
+      offY += so.dy;
     }
 
     const tr = boxTranslate(box);
