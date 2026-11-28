@@ -1,4 +1,5 @@
 #include "aurora_layout_inline.h"
+#include "aurora_layout_inline_core.h"
 
 // P2b：行内格式化的 C++ 实现。
 //
@@ -81,6 +82,18 @@ struct CurLine {
   float top, height, ascent;
 };
 CurLine gCur;
+
+// 供整树布局读取的结果：内容底部与原子盒片段落点
+float gContentBottomOut = 0;
+
+const uint32_t MAX_ATOMIC_OUT = 2048;
+struct AtomicPlacement {
+  uint32_t itemIndex;
+  float x;
+  float y;
+};
+AtomicPlacement gAtomicOut[MAX_ATOMIC_OUT];
+uint32_t gAtomicOutN = 0;
 
 // 当前行的 ranges 累加器（按首次出现顺序）
 uint32_t gLineRangeIds[MAX_LINE_INLINE];
@@ -368,9 +381,11 @@ void truncateLine() {
 
 } // namespace
 
-uint32_t aurora_layout_inline(uint32_t inputPtr, uint32_t outPtr, uint32_t outCapacity) {
-  if (!inputPtr || !outPtr) return 0;
-  const uint8_t* in = (const uint8_t*)(uintptr_t)inputPtr;
+// 行内格式化核心：整树布局（aurora_layout_full）与独立导出共用。
+// writeOutput 为 false 时只计算、不写输出（整树布局只需要 contentBottom 与原子落点）。
+static uint32_t runInline(const uint8_t* in, uint8_t* out, uint32_t outCapacity, bool writeOutput,
+                          bool overrideGeom, float ox, float oy, float ow) {
+  if (!in || (writeOutput && !out)) return 0;
   const AuroraLtInlineHeader* h = (const AuroraLtInlineHeader*)in;
   if (h->itemCount > MAX_ITEMS) return 0;
   if (h->itemOff >= 0x10000000u || h->textOff >= 0x10000000u ||
@@ -401,9 +416,10 @@ uint32_t aurora_layout_inline(uint32_t inputPtr, uint32_t outPtr, uint32_t outCa
   gLineCount = 0;
   gRangeCount = 0;
   gFail = false;
-  gContentX = h->contentX;
-  gContentY = h->contentY;
-  gContentW = h->contentW;
+  gAtomicOutN = 0;
+  gContentX = overrideGeom ? ox : h->contentX;
+  gContentY = overrideGeom ? oy : h->contentY;
+  gContentW = overrideGeom ? ow : h->contentW;
   gNoWrap = (h->flags & AURORA_LT_INLINE_FLAG_NOWRAP) != 0;
   gAlign = h->textAlign;
 
@@ -501,6 +517,21 @@ uint32_t aurora_layout_inline(uint32_t inputPtr, uint32_t outPtr, uint32_t outCa
   for (uint32_t i = 0; i < gLineCount; i++) {
     bottom = gLines[i].top + gLines[i].height;
   }
+  gContentBottomOut = bottom;
+
+  // 记录原子盒片段落点：整树布局据此把已排版的原子盒子平移到行内位置
+  for (uint32_t i = 0; i < gFragCount; i++) {
+    const Frag& f = gFrags[i];
+    if (f.kind != AURORA_LT_FRAG_ATOMIC) continue;
+    if (gAtomicOutN >= MAX_ATOMIC_OUT) { gFail = true; break; }
+    AtomicPlacement& ap = gAtomicOut[gAtomicOutN++];
+    ap.itemIndex = f.itemIndex;
+    ap.x = f.x;
+    ap.y = f.y;
+  }
+  if (gFail) return 0;
+
+  if (!writeOutput) return 1;
 
   const uint32_t lineOff = (uint32_t)sizeof(AuroraLtInlineResultHeader);
   const uint32_t fragOff = lineOff + gLineCount * (uint32_t)sizeof(AuroraLtInlineLine);
@@ -508,7 +539,6 @@ uint32_t aurora_layout_inline(uint32_t inputPtr, uint32_t outPtr, uint32_t outCa
   const uint32_t need = rangeOff + gRangeCount * (uint32_t)sizeof(AuroraLtInlineRange);
   if (need > outCapacity) return 0;
 
-  uint8_t* out = (uint8_t*)(uintptr_t)outPtr;
   AuroraLtInlineResultHeader* rh = (AuroraLtInlineResultHeader*)out;
   rh->lineCount = gLineCount;
   rh->lineOff = lineOff;
@@ -563,7 +593,35 @@ uint32_t aurora_layout_inline(uint32_t inputPtr, uint32_t outPtr, uint32_t outCa
   return need;
 }
 
+uint32_t aurora_layout_inline(uint32_t inputPtr, uint32_t outPtr, uint32_t outCapacity) {
+  return runInline((const uint8_t*)(uintptr_t)inputPtr, (uint8_t*)(uintptr_t)outPtr,
+                   outCapacity, true, false, 0, 0, 0);
+}
+
 int aurora_layout_inline_ready(void) {
   // P2b-2a 行内布局可用；默认渲染仍走 JS，仅用于对照验证
   return 1;
 }
+
+namespace aurora_inline_core {
+
+uint32_t compute(const uint8_t* input, uint8_t* out, uint32_t outCapacity,
+                 bool writeOutput, bool overrideGeom,
+                 float contentX, float contentY, float contentW) {
+  return runInline(input, out, outCapacity, writeOutput, overrideGeom,
+                   contentX, contentY, contentW);
+}
+
+float lastContentBottom() { return gContentBottomOut; }
+
+uint32_t lastAtomicCount() { return gAtomicOutN; }
+
+bool lastAtomic(uint32_t index, uint32_t& itemIndex, float& x, float& y) {
+  if (index >= gAtomicOutN) return false;
+  itemIndex = gAtomicOut[index].itemIndex;
+  x = gAtomicOut[index].x;
+  y = gAtomicOut[index].y;
+  return true;
+}
+
+}  // namespace aurora_inline_core

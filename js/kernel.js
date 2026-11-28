@@ -24,6 +24,7 @@
     layoutTreeReady: false, // C++ 盒树 / 块级布局是否可用（P2a，仅用于对照）
     layoutInlineReady: false, // C++ 行内布局是否可用（P2b，仅用于对照）
     flexReady: false,     // C++ flex 布局是否可用（P2c-1，仅用于对照）
+    fullReady: false,     // C++ 整树（含行内）布局是否可用（P2b 集成，仅用于对照）
     error: '',
     instance: null,
     exports: null
@@ -725,6 +726,8 @@
             exports.aurora_layout_inline_ready() === 1;
           state.flexReady = typeof exports.aurora_layout_flex_ready === 'function' &&
             exports.aurora_layout_flex_ready() === 1;
+          state.fullReady = typeof exports.aurora_layout_full_ready === 'function' &&
+            exports.aurora_layout_full_ready() === 1;
           state.status = state.layoutReady ? 'ready' : 'js-fallback';
           notify();
           resolve(state);
@@ -742,6 +745,8 @@
   /* ---------------- 布局盒树桥（P2a） ---------------- */
 
   var LT_HEADER_SIZE = 32;
+  var LT_FULL_HEADER_SIZE = 48;
+  var LT_INLINE_ENTRY_SIZE = 16;
   var LT_NODE_SIZE = 148;
   var LEN_AUTO = 0;
   var LEN_PX = 1;
@@ -870,10 +875,12 @@
 
   // 把当前 DOM + 计算样式序列化为 ABI 输入；返回 null 表示无法序列化。
   // withFlex 为 true 时追加 AuroraFlexStyle 表（header.reserved2/3 挂接）。
-  function ltSerialize(doc, engine, withFlex) {
+  // withFull 为 true 时使用 AuroraLtFullHeader（40 字节头，末尾 8 字节放行内表偏移/条数）。
+  function ltSerialize(doc, engine, withFlex, withFull) {
     if (!doc || !engine || !engine.viewport) return null;
     var rootEl = doc.documentElement || (doc.children && doc.children[0]);
     if (!rootEl) return null;
+    var headerSize = withFull ? LT_FULL_HEADER_SIZE : LT_HEADER_SIZE;
     var viewport = { width: engine.viewport.width, height: engine.viewport.height };
     var ctx = {
       viewport: viewport,
@@ -931,7 +938,7 @@
     }
 
     var flexOff = 0;
-    var size = LT_HEADER_SIZE + count * LT_NODE_SIZE;
+    var size = headerSize + count * LT_NODE_SIZE;
     if (withFlex) {
       flexOff = (size + 7) & ~7;
       size = flexOff + count * FLEX_META_SIZE;
@@ -943,13 +950,19 @@
     var view = new DataView(mem.buffer);
 
     view.setUint32(addr + 0, count, true);
-    view.setUint32(addr + 4, LT_HEADER_SIZE, true);
+    view.setUint32(addr + 4, headerSize, true);
     view.setUint32(addr + 8, 0, true);      // rootId：下面固定为 0
     view.setUint32(addr + 12, 0, true);
     view.setFloat32(addr + 16, viewport.width, true);
     view.setFloat32(addr + 20, viewport.height, true);
     view.setUint32(addr + 24, flexOff, true);   // reserved2：flex 样式表偏移
     view.setUint32(addr + 28, withFlex ? count : 0, true); // reserved3：flex 样式表条数
+    if (withFull) {
+      view.setUint32(addr + 32, 0, true);      // inlineTableOff：由 layoutFull 回填
+      view.setUint32(addr + 36, 0, true);      // inlineTableCount
+      view.setUint32(addr + 40, 0, true);      // textWidthOff
+      view.setUint32(addr + 44, 0, true);      // textWidthCount
+    }
 
     function putLen(p, L) {
       view.setUint8(p, L.kind);
@@ -960,7 +973,7 @@
     }
 
     for (var n = 0; n < count; n++) {
-      var base = addr + LT_HEADER_SIZE + n * LT_NODE_SIZE;
+      var base = addr + headerSize + n * LT_NODE_SIZE;
       var m = meta[n];
       var st2 = m.st;
       var kidsN = list[n].kids;
@@ -1001,7 +1014,7 @@
     for (var p2 = 0; p2 < count; p2++) {
       var ks = list[p2].kids;
       for (var q = 0; q + 1 < ks.length; q++) {
-        view.setUint32(addr + LT_HEADER_SIZE + ks[q] * LT_NODE_SIZE + 8, ks[q + 1], true);
+        view.setUint32(addr + headerSize + ks[q] * LT_NODE_SIZE + 8, ks[q + 1], true);
       }
     }
     // flex 样式表：按节点 id 索引；文本节点保持全零
@@ -1028,7 +1041,7 @@
         putLen(fp + 32, ltLength(st3.columnGap, 'gap', st3, ctx));
       }
     }
-    return { addr: addr, count: count, list: list };
+    return { addr: addr, count: count, list: list, headerSize: headerSize };
   }
 
   // C++ 盒树 + 块级布局；返回 { boxes: [...] }，null 表示不可用（调用方回退 JS）
@@ -1091,6 +1104,117 @@
     return decodeBoxes(ex.memory, built.list, outAddr, written);
   }
 
+  /* ---------------- 整树布局桥（P2b 集成） ---------------- */
+
+  // C++ 整树布局：盒树 + flex + 行内格式化。
+  // 调用前需先执行 Aurora.Layout.layout 以生成行盒（inlineSnapshot 依赖 box.lines）。
+  // 返回 { count, boxes }；null 表示不可用（调用方回退 JS）。
+  function layoutFull(doc, engine) {
+    var ex = state.exports;
+    if (!ex || typeof ex.aurora_layout_full !== 'function') return null;
+    if (!state.fullReady) return null;
+    var Layout = global.Aurora && global.Aurora.Layout;
+    if (!Layout || typeof Layout.inlineSnapshot !== 'function') return null;
+
+    var rootEl = doc && (doc.documentElement || (doc.children && doc.children[0]));
+    var rootBox = rootEl && rootEl._box;
+    if (!rootBox) return null;   // 尚未执行 JS 布局
+
+    var built = ltSerialize(doc, engine, true, true);
+    if (!built) return null;
+
+    var idOf = new Map();
+    for (var i = 0; i < built.list.length; i++) idOf.set(built.list[i].el, i);
+
+    var ctx = {
+      engine: engine,
+      viewport: { width: engine.viewport.width, height: engine.viewport.height },
+      mctx: engine.measureCtx,
+      rootFontSize: (rootEl._style && rootEl._style.fontSize) || 16
+    };
+
+    // 收集行内容器：匿名行盒按「父节点 + 序号」，元素盒按自身节点（ordinal = NONE）
+    // 同时记录每个文本盒的单行固有宽度（与 JS maxContentWidth 同一测量口径）
+    var entries = [];
+    var textWidths = new Float32Array(built.count);
+    var fail = false;
+    (function walk(box) {
+      if (fail) return;
+      if (box.type === 'text' && box.node) {
+        var tid = idOf.get(box.node);
+        if (tid !== undefined) textWidths[tid] = Layout.maxContentWidth(box, ctx);
+      }
+      if (box.lines) {
+        var ownerId = -1;
+        var ordinal = NONE_ID;
+        if (box.anonymous) {
+          var parent = box.parent;
+          if (!parent || !parent.element) { fail = true; return; }
+          ownerId = idOf.get(parent.element);
+          if (ownerId === undefined) { fail = true; return; }
+          var seq = 0;
+          for (var k = 0; k < parent.children.length; k++) {
+            if (parent.children[k] === box) break;
+            if (parent.children[k].anonymous) seq++;
+          }
+          ordinal = seq;
+        } else {
+          if (!box.element) { fail = true; return; }
+          ownerId = idOf.get(box.element);
+          if (ownerId === undefined) { fail = true; return; }
+        }
+        var snap = Layout.inlineSnapshot(box, ctx);
+        if (!snap) { fail = true; return; }
+        entries.push({ ownerId: ownerId, ordinal: ordinal, snap: snap });
+      }
+      for (var j = 0; j < box.children.length; j++) walk(box.children[j]);
+    })(rootBox);
+    if (fail) return null;
+
+    // 条目表与行内负载单独分配；dataOff 均相对输入基址
+    var payloadBytes = 0;
+    for (var q = 0; q < entries.length; q++) {
+      var sz = ltInlinePayloadSize(entries[q].snap);
+      payloadBytes += (sz + 3) & ~3;
+    }
+    var cap = built.count * 2 + 16;
+
+    var entryAddr = entries.length ? arenaAlloc(entries.length * LT_INLINE_ENTRY_SIZE) : 0;
+    if (entries.length && !entryAddr) return null;
+    var payloadAddr = payloadBytes ? arenaAlloc(payloadBytes) : 0;
+    if (payloadBytes && !payloadAddr) return null;
+    var textWidthAddr = arenaAlloc(built.count * 4);
+    if (!textWidthAddr) return null;
+    var outAddr = arenaAlloc(cap * 40);
+    if (!outAddr) return null;
+
+    var mem = ex.memory;
+    var view = new DataView(mem.buffer);
+    var twf = new Float32Array(mem.buffer, textWidthAddr, built.count);
+    for (var tw = 0; tw < built.count; tw++) twf[tw] = textWidths[tw];
+    view.setUint32(built.addr + 40, textWidthAddr - built.addr, true);
+    view.setUint32(built.addr + 44, built.count, true);
+
+    var off = 0;
+    for (var e = 0; e < entries.length; e++) {
+      var ent = entries[e];
+      var len = ltInlinePayloadSize(ent.snap);
+      ltWriteInlinePayload(mem, payloadAddr + off, ent.snap);
+      var ep = entryAddr + e * LT_INLINE_ENTRY_SIZE;
+      view.setUint32(ep + 0, ent.ownerId, true);
+      view.setUint32(ep + 4, ent.ordinal, true);
+      view.setUint32(ep + 8, (payloadAddr + off) - built.addr, true);
+      view.setUint32(ep + 12, len, true);
+      off += (len + 3) & ~3;
+    }
+    view.setUint32(built.addr + 32, entries.length ? entryAddr - built.addr : 0, true);
+    view.setUint32(built.addr + 36, entries.length, true);
+
+    var written = ex.aurora_layout_full(built.addr, outAddr, cap) >>> 0;
+    if (!written || written > cap) return null;
+    return decodeBoxes(ex.memory, built.list, outAddr, written);
+  }
+
   /* ---------------- 行内布局桥（P2b-1） ---------------- */
 
   var LI_HEADER_SIZE = 80;
@@ -1099,16 +1223,22 @@
   var LI_FRAG_SIZE = 40;
   var LI_RANGE_SIZE = 20;
 
-  // C++ 行内布局：输入由 Aurora.Layout.inlineSnapshot 产出，
-  // 返回 { lines, contentBottom }；null 表示不可用（调用方回退 JS）。
-  function layoutInline(snap) {
-    var ex = state.exports;
-    if (!ex || typeof ex.aurora_layout_inline !== 'function') return null;
-    if (typeof ex.aurora_layout_inline_ready === 'function' && ex.aurora_layout_inline_ready() !== 1) return null;
-    if (!snap || !snap.items) return null;
-    var mem = ex.memory;
-    if (!mem) return null;
+  // 行内负载的字节数（与 ltWriteInlinePayload 的字段布局严格一致）
+  function ltInlinePayloadSize(snap) {
+    var count = snap.items.length;
+    var poolLen = (snap.pool || '').length;
+    var chainLen = (snap.chain || []).length;
+    var boxCount = (snap.inlineBoxes || []).length;
+    var ellipsisOn = !!(snap.ellipsis && snap.ellipsis.enabled);
+    var textOff = LI_HEADER_SIZE + count * LI_ITEM_SIZE;
+    var chainPoolOff = (textOff + poolLen * 2 + 3) & ~3;
+    var inlineBoxOff = (chainPoolOff + chainLen * 4 + 3) & ~3;
+    var charWidthOff = (inlineBoxOff + boxCount * 16 + 3) & ~3;
+    return charWidthOff + (ellipsisOn ? poolLen * 4 : 0);
+  }
 
+  // 把 Aurora.Layout.inlineSnapshot 的纯数据写入 base 起始的线性内存
+  function ltWriteInlinePayload(mem, base, snap) {
     var items = snap.items;
     var count = items.length;
     var pool = snap.pool || '';
@@ -1125,42 +1255,34 @@
     var chainPoolOff = (textOff + poolLen * 2 + 3) & ~3;
     var inlineBoxOff = (chainPoolOff + chainLen * 4 + 3) & ~3;
     var charWidthOff = (inlineBoxOff + boxCount * 16 + 3) & ~3;
-    var inSize = charWidthOff + (ellipsisOn ? poolLen * 4 : 0);
-    var inAddr = arenaAlloc(inSize);
-    if (!inAddr) return null;
-
-    var cap = 40 + (count + 1) * LI_LINE_SIZE + (count + 1) * LI_FRAG_SIZE +
-      (boxCount * (count + 1) + 8) * LI_RANGE_SIZE + 64;
-    var outAddr = arenaAlloc(cap);
-    if (!outAddr) return null;
 
     var view = new DataView(mem.buffer);
-    view.setUint32(inAddr + 0, NONE_ID, true);   // boxNodeId（诊断占位）
-    view.setUint32(inAddr + 4, count, true);
-    view.setUint32(inAddr + 8, itemOff, true);
-    view.setUint32(inAddr + 12, textOff, true);
-    view.setUint32(inAddr + 16, poolLen, true);
-    view.setFloat32(inAddr + 20, snap.contentX, true);
-    view.setFloat32(inAddr + 24, snap.contentY, true);
-    view.setFloat32(inAddr + 28, snap.contentW, true);
-    view.setUint16(inAddr + 32, snap.noWrap ? 1 : 0, true);
-    view.setUint8(inAddr + 34, snap.textAlign || 0);
-    view.setUint8(inAddr + 35, 0);
-    view.setUint32(inAddr + 36, chainPoolOff, true);
-    view.setUint32(inAddr + 40, chainLen, true);
-    view.setUint32(inAddr + 44, inlineBoxOff, true);
-    view.setUint32(inAddr + 48, boxCount, true);
-    view.setUint32(inAddr + 52, ellipsisOn ? 1 : 0, true);
-    view.setFloat32(inAddr + 56, ell.ellipsisWidth || 0, true);
-    view.setUint32(inAddr + 60, charWidthOff, true);
-    view.setFloat32(inAddr + 64, ell.boxFontSize || 0, true);
-    view.setFloat32(inAddr + 68, ell.boxLineHeight || 0, true);
-    view.setUint32(inAddr + 72, ell.boxVerticalAlign || 0, true);
-    view.setUint32(inAddr + 76, ell.ellipsisTextOff || 0, true);
+    view.setUint32(base + 0, NONE_ID, true);   // boxNodeId（诊断占位）
+    view.setUint32(base + 4, count, true);
+    view.setUint32(base + 8, itemOff, true);
+    view.setUint32(base + 12, textOff, true);
+    view.setUint32(base + 16, poolLen, true);
+    view.setFloat32(base + 20, snap.contentX, true);
+    view.setFloat32(base + 24, snap.contentY, true);
+    view.setFloat32(base + 28, snap.contentW, true);
+    view.setUint16(base + 32, snap.noWrap ? 1 : 0, true);
+    view.setUint8(base + 34, snap.textAlign || 0);
+    view.setUint8(base + 35, 0);
+    view.setUint32(base + 36, chainPoolOff, true);
+    view.setUint32(base + 40, chainLen, true);
+    view.setUint32(base + 44, inlineBoxOff, true);
+    view.setUint32(base + 48, boxCount, true);
+    view.setUint32(base + 52, ellipsisOn ? 1 : 0, true);
+    view.setFloat32(base + 56, ell.ellipsisWidth || 0, true);
+    view.setUint32(base + 60, charWidthOff, true);
+    view.setFloat32(base + 64, ell.boxFontSize || 0, true);
+    view.setFloat32(base + 68, ell.boxLineHeight || 0, true);
+    view.setUint32(base + 72, ell.boxVerticalAlign || 0, true);
+    view.setUint32(base + 76, ell.ellipsisTextOff || 0, true);
 
     for (var i = 0; i < count; i++) {
       var it = items[i];
-      var p = inAddr + itemOff + i * LI_ITEM_SIZE;
+      var p = base + itemOff + i * LI_ITEM_SIZE;
       view.setUint32(p + 0, it.nodeId < 0 ? NONE_ID : it.nodeId, true);
       view.setUint32(p + 4, it.textOffset, true);
       view.setUint32(p + 8, it.textLength, true);
@@ -1179,14 +1301,14 @@
       view.setUint32(p + 48, it.chainCount || 0, true);
     }
     // 文本池按 UTF-16 码元写入，偏移与 JS 字符串下标一致
-    var u16 = new Uint16Array(mem.buffer, inAddr + textOff, poolLen);
+    var u16 = new Uint16Array(mem.buffer, base + textOff, poolLen);
     for (var c = 0; c < poolLen; c++) u16[c] = pool.charCodeAt(c);
     // 行内链池与行内盒表
-    var u32 = new Uint32Array(mem.buffer, inAddr + chainPoolOff, chainLen);
+    var u32 = new Uint32Array(mem.buffer, base + chainPoolOff, chainLen);
     for (var q = 0; q < chainLen; q++) u32[q] = chain[q];
     for (var b = 0; b < boxCount; b++) {
       var ib = inlineBoxes[b];
-      var bp = inAddr + inlineBoxOff + b * 16;
+      var bp = base + inlineBoxOff + b * 16;
       view.setFloat32(bp + 0, ib.paddingTop || 0, true);
       view.setFloat32(bp + 4, ib.paddingBottom || 0, true);
       view.setFloat32(bp + 8, ib.borderTop || 0, true);
@@ -1194,14 +1316,43 @@
     }
     // 逐码元宽度表（仅在启用省略号时写入）
     if (ellipsisOn && ell.charWidths && poolLen > 0) {
-      var cwf = new Float32Array(mem.buffer, inAddr + charWidthOff, poolLen);
+      var cwf = new Float32Array(mem.buffer, base + charWidthOff, poolLen);
       for (var z = 0; z < poolLen; z++) cwf[z] = ell.charWidths[z] || 0;
     }
+    return charWidthOff + (ellipsisOn ? poolLen * 4 : 0);
+  }
+
+  // C++ 行内布局：输入由 Aurora.Layout.inlineSnapshot 产出，
+  // 返回 { lines, contentBottom }；null 表示不可用（调用方回退 JS）。
+  function layoutInline(snap) {
+    var ex = state.exports;
+    if (!ex || typeof ex.aurora_layout_inline !== 'function') return null;
+    if (typeof ex.aurora_layout_inline_ready === 'function' && ex.aurora_layout_inline_ready() !== 1) return null;
+    if (!snap || !snap.items) return null;
+    var mem = ex.memory;
+    if (!mem) return null;
+
+    var items = snap.items;
+    var count = items.length;
+    var pool = snap.pool || '';
+    var inlineBoxes = snap.inlineBoxes || [];
+    var boxCount = inlineBoxes.length;
+
+    var inSize = ltInlinePayloadSize(snap);
+    var inAddr = arenaAlloc(inSize);
+    if (!inAddr) return null;
+
+    var cap = 40 + (count + 1) * LI_LINE_SIZE + (count + 1) * LI_FRAG_SIZE +
+      (boxCount * (count + 1) + 8) * LI_RANGE_SIZE + 64;
+    var outAddr = arenaAlloc(cap);
+    if (!outAddr) return null;
+
+    ltWriteInlinePayload(mem, inAddr, snap);
 
     var written = ex.aurora_layout_inline(inAddr, outAddr, cap) >>> 0;
     if (!written) return null;
 
-    view = new DataView(mem.buffer);
+    var view = new DataView(mem.buffer);
     var lineCount = view.getUint32(outAddr + 0, true);
     var lineOff = view.getUint32(outAddr + 4, true);
     var fragCount = view.getUint32(outAddr + 8, true);
@@ -1282,6 +1433,7 @@
         layoutTreeReady: state.layoutTreeReady,
         layoutInlineReady: state.layoutInlineReady,
         flexReady: state.flexReady,
+        fullReady: state.fullReady,
         cssReady: state.cssReady,
         mediaReady: state.mediaReady,
         selectorReady: state.selectorReady,
@@ -1309,6 +1461,8 @@
     layoutInline: layoutInline,
     /** C++ flex 布局（P2c-1 对照用）；返回 null 表示不可用 */
     layoutFlex: layoutFlex,
+    /** C++ 整树布局（P2b 集成对照用）；需先执行 Aurora.Layout.layout */
+    layoutFull: layoutFull,
     /** 线性内存视图：后续迁移布局时，JS 直接写入节点表 */
     memory: function () {
       if (!state.exports || !state.exports.memory) return null;
