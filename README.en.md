@@ -52,7 +52,13 @@ Requirements: macOS 11+, Xcode Command Line Tools (provides `xcrun swiftc`).
 open dist/Aurora.app
 ```
 
-### Windows
+### Windows installer (recommended)
+
+Download `Aurora-Setup-x.y.z-x64.exe` from [Releases](https://github.com/ikkjz/aurora-kernel/releases). It installs to `%LOCALAPPDATA%\Programs\Aurora` without administrator rights, creates a Start Menu entry and optionally a desktop shortcut. Uninstall from Windows Settings → Apps.
+
+Microsoft Edge WebView2 Runtime is required. The installer runs its bundled bootstrapper when the runtime is missing; if that fails, install it from [Microsoft](https://developer.microsoft.com/edge/webview2/). A portable ZIP and `SHA256SUMS` are also attached.
+
+### Windows from source
 
 Requirements: Windows 10/11 x64, .NET 8 SDK, Microsoft Edge WebView2 Runtime.
 
@@ -62,6 +68,14 @@ dotnet publish winapp/Aurora.Windows.csproj -c Release -r win-x64 --self-contain
 ```
 
 Pushes to the `windows` branch run GitHub Actions on a Windows Runner and upload an `Aurora-Windows-x64` archive. The **Windows Build** workflow can also be started manually from the repository's **Actions** page.
+
+### Releases driven by CHANGELOG
+
+1. Include all release code and `CHANGELOG.md` in the **same push** to `windows`. Change the first heading to `## [1.2.0] - 2026-11-28`; the following section is the Release body.
+2. `Windows Release` parses the version and notes, runs tests, builds WPF and the Inno Setup installer, then creates `v<version>`. No manual Release notes are needed.
+3. An existing Release for that version is skipped, never overwritten. To build without publishing, run **Windows Release** manually with `dry_run` enabled.
+
+Do not split code and CHANGELOG across two pushes: the first push could publish the previous code. Installers can only be produced on Windows; Linux performs static checks and unit tests only.
 
 ## Self-test & Profiling Probes
 
@@ -90,6 +104,7 @@ AURORA_SNAPSHOT=/tmp/shot.png \
 - Sandboxed `localStorage` / `sessionStorage` / `document.cookie` are now partitioned per origin and persisted, but they are still not real HTTP cookies (never sent with requests) and cannot read a site's existing login state
 - Modern CSS is not fully covered (container queries, `@keyframes` animations, parts of Grid, …); `:has()`, `text-overflow: ellipsis`, `position: sticky` and `transition` are supported
 - No multi-process or per-tab isolation: all tabs share one Canvas and one main thread
+- Weather location sends requests to third-party IP services and only approximates the egress IP location; it may fail on domestic networks and fall back to Beijing
 - The Windows shell requires WebView2 Runtime; downloads, menu details and window effects may differ slightly between macOS and Windows
 
 ## Contributing
