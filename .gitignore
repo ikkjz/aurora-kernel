@@ -10,3 +10,6 @@ xcuserdata/
 bin/
 obj/
 TestResults/
+
+installer/Aurora-Setup.ps1
+installer/aurora.ico
