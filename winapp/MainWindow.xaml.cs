@@ -1,0 +1,420 @@
+using System.Collections.ObjectModel;
+using System.Diagnostics;
+using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Threading;
+using Microsoft.Web.WebView2.Core;
+using Uri = System.Uri;
+
+namespace Aurora.Windows;
+
+public partial class MainWindow : Window
+{
+    private readonly ObservableCollection<BrowserTab> tabs = [];
+    private readonly DispatcherTimer sessionTimer = new() { Interval = TimeSpan.FromMilliseconds(800) };
+    private readonly DispatcherTimer toastTimer = new() { Interval = TimeSpan.FromMilliseconds(2200) };
+    private CoreWebView2Environment? environment;
+    private BrowserTab? activeTab;
+    private bool restoringSession;
+    private int navigationGeneration;
+
+    public MainWindow()
+    {
+        InitializeComponent();
+        DataContext = this;
+        Title = "Aurora";
+        sessionTimer.Tick += (_, _) =>
+        {
+            sessionTimer.Stop();
+            SaveSession();
+        };
+        toastTimer.Tick += (_, _) => Toast.Opacity = 0;
+    }
+
+    public ObservableCollection<BrowserTab> Tabs => tabs;
+    public string WebDirectory => Path.Combine(AppContext.BaseDirectory, "web");
+
+    public RelayCommand NewTabCommand { get; private set; } = null!;
+    public RelayCommand CloseTabCommand { get; private set; } = null!;
+    public RelayCommand FocusAddressCommand { get; private set; } = null!;
+    public RelayCommand ReloadCommand { get; private set; } = null!;
+    public RelayCommand BackCommand { get; private set; } = null!;
+    public RelayCommand ForwardCommand { get; private set; } = null!;
+    public RelayCommand FindCommand { get; private set; } = null!;
+    public RelayCommand DevToolsCommand { get; private set; } = null!;
+    public RelayCommand ZoomInCommand { get; private set; } = null!;
+    public RelayCommand ZoomOutCommand { get; private set; } = null!;
+    public RelayCommand ZoomResetCommand { get; private set; } = null!;
+
+    private async void Window_Loaded(object sender, RoutedEventArgs e)
+    {
+        NewTabCommand = new RelayCommand(() => _ = CreateTabAsync());
+        CloseTabCommand = new RelayCommand(CloseActiveTab);
+        FocusAddressCommand = new RelayCommand(FocusAddress);
+        ReloadCommand = new RelayCommand(() => activeTab?.Reload());
+        BackCommand = new RelayCommand(() => activeTab?.GoBack());
+        ForwardCommand = new RelayCommand(() => activeTab?.GoForward());
+        FindCommand = new RelayCommand(FindInPage);
+        DevToolsCommand = new RelayCommand(() => activeTab?.OpenDevTools());
+        ZoomInCommand = new RelayCommand(() => _ = ZoomAsync(0.1));
+        ZoomOutCommand = new RelayCommand(() => _ = ZoomAsync(-0.1));
+        ZoomResetCommand = new RelayCommand(() => _ = activeTab?.ResetZoomAsync());
+
+        try
+        {
+            var userDataFolder = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Aurora", "WebView2");
+            environment = await CoreWebView2Environment.CreateAsync(null, userDataFolder);
+            restoringSession = true;
+            var snapshot = SessionStore.Load();
+            if (snapshot is not null)
+            {
+                RestoreWindowBounds(snapshot);
+                foreach (var text in snapshot.Urls.Take(50))
+                {
+                    var uri = UrlResolver.Resolve(text);
+                    if (uri is not null)
+                        await CreateTabAsync(uri, snapshot.Urls.IndexOf(text) == snapshot.ActiveIndex);
+                }
+                if (tabs.Count > 0)
+                {
+                    var index = Math.Clamp(snapshot.ActiveIndex, 0, tabs.Count - 1);
+                    ActivateTab(tabs[index]);
+                }
+            }
+            restoringSession = false;
+            if (tabs.Count == 0)
+                await CreateTabAsync();
+        }
+        catch (Exception ex)
+        {
+            restoringSession = false;
+            MessageBox.Show(this, "Aurora 初始化失败：\n" + ex.Message, "Aurora", MessageBoxButton.OK, MessageBoxImage.Error);
+            Close();
+        }
+    }
+
+    internal async Task<BrowserTab> CreateTabAsync(Uri? uri = null, bool activate = true)
+    {
+        if (environment is null)
+            throw new InvalidOperationException("WebView2 尚未初始化");
+        uri ??= new Uri("aurora://start/");
+        var kind = UrlResolver.KindFor(uri);
+        var tab = new BrowserTab(this, kind);
+        tab.Changed += Tab_Changed;
+        tab.Finished += (_, _) => ScheduleSessionSave();
+        ContentHost.Children.Add(tab.WebView);
+        tabs.Add(tab);
+        if (activate)
+            ActivateTab(tab);
+        try
+        {
+            await tab.InitializeAsync(environment);
+            tab.Navigate(uri);
+            return tab;
+        }
+        catch
+        {
+            tab.Changed -= Tab_Changed;
+            ContentHost.Children.Remove(tab.WebView);
+            tabs.Remove(tab);
+            tab.Dispose();
+            throw;
+        }
+    }
+
+    private async Task CreateTabAsync(Uri uri) => await CreateTabAsync(uri, true);
+
+    private void ActivateTab(BrowserTab tab)
+    {
+        activeTab = tab;
+        foreach (var item in tabs)
+        {
+            item.IsActive = ReferenceEquals(item, tab);
+            item.WebView.Visibility = ReferenceEquals(item, tab) ? Visibility.Visible : Visibility.Collapsed;
+        }
+        UpdateChrome();
+    }
+
+    private void CloseTab(BrowserTab tab)
+    {
+        var index = tabs.IndexOf(tab);
+        if (index < 0)
+            return;
+        var wasActive = ReferenceEquals(activeTab, tab);
+        tab.Changed -= Tab_Changed;
+        tab.Dispose();
+        ContentHost.Children.Remove(tab.WebView);
+        tabs.RemoveAt(index);
+
+        if (tabs.Count == 0)
+        {
+            activeTab = null;
+            _ = CreateTabAsync();
+        }
+        else if (wasActive)
+        {
+            ActivateTab(tabs[Math.Min(index, tabs.Count - 1)]);
+        }
+        ScheduleSessionSave();
+    }
+
+    public void CloseActiveTab()
+    {
+        if (activeTab is not null)
+            CloseTab(activeTab);
+    }
+
+    private void Tab_Changed(object? sender, EventArgs e)
+    {
+        if (sender is BrowserTab tab && ReferenceEquals(tab, activeTab))
+            UpdateChrome();
+        if (!restoringSession)
+            ScheduleSessionSave();
+    }
+
+    private void UpdateChrome()
+    {
+        if (activeTab is null)
+        {
+            BackButton.IsEnabled = false;
+            ForwardButton.IsEnabled = false;
+            AddressBox.Text = "";
+            ProgressTrack.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        BackButton.IsEnabled = activeTab.CanGoBack;
+        ForwardButton.IsEnabled = activeTab.CanGoForward;
+        if (!AddressBox.IsKeyboardFocusWithin)
+            AddressBox.Text = activeTab.DisplayUrl;
+        var secure = activeTab.DisplayUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+        SecurityIcon.Text = secure ? "\uE72E" : "\uE774";
+        SecurityIcon.Foreground = secure
+            ? new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x2A, 0x8A, 0x4B))
+            : new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x7C, 0x85, 0x94));
+        Title = string.IsNullOrWhiteSpace(activeTab.Title) ? "Aurora" : activeTab.Title + " - Aurora";
+        ProgressTrack.Visibility = activeTab.Progress > 0.001 && activeTab.Progress < 0.999
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        ProgressTrack.Width = Math.Max(0, ActualWidth - 2);
+        ProgressFill.Width = ProgressTrack.Width * Math.Clamp(activeTab.Progress, 0, 1);
+    }
+
+    internal void NavigateFromOmnibox(string input) => _ = NavigateFromOmniboxAsync(input);
+
+    private async Task NavigateFromOmniboxAsync(string input)
+    {
+        var generation = ++navigationGeneration;
+        var uri = UrlResolver.Resolve(input);
+        if (uri is null)
+            return;
+        var desiredKind = UrlResolver.KindFor(uri);
+        if (activeTab is null || activeTab.Kind != desiredKind)
+        {
+            var previous = activeTab;
+            BrowserTab? created = null;
+            try
+            {
+                created = await CreateTabAsync(uri, false);
+            }
+            catch (Exception ex)
+            {
+                ShowToast("无法打开标签页：" + ex.Message);
+                return;
+            }
+            if (generation != navigationGeneration)
+            {
+                CloseTab(created);
+                return;
+            }
+            ActivateTab(created);
+            if (previous is not null && tabs.Contains(previous))
+                CloseTab(previous);
+            FocusContent();
+            return;
+        }
+        activeTab.Navigate(uri);
+        FocusContent();
+    }
+
+    public async Task NewTabAndFocusAsync()
+    {
+        await CreateTabAsync();
+        FocusAddress();
+    }
+
+    public void FocusAddress()
+    {
+        AddressBox.Focus();
+        AddressBox.SelectAll();
+    }
+
+    private void FocusContent() => activeTab?.WebView.Focus();
+
+    private void RestoreWindowBounds(SessionSnapshot snapshot)
+    {
+        if (snapshot.Width >= MinWidth && snapshot.Height >= MinHeight)
+        {
+            Width = snapshot.Width;
+            Height = snapshot.Height;
+        }
+        var screenLeft = SystemParameters.VirtualScreenLeft;
+        var screenTop = SystemParameters.VirtualScreenTop;
+        var screenRight = screenLeft + SystemParameters.VirtualScreenWidth;
+        var screenBottom = screenTop + SystemParameters.VirtualScreenHeight;
+        var visible = snapshot.Left + Width > screenLeft + 40 && snapshot.Left < screenRight - 40
+                      && snapshot.Top + Height > screenTop + 40 && snapshot.Top < screenBottom - 40;
+        if (visible)
+        {
+            WindowStartupLocation = WindowStartupLocation.Manual;
+            Left = snapshot.Left;
+            Top = snapshot.Top;
+        }
+        if (snapshot.Maximized)
+            WindowState = WindowState.Maximized;
+    }
+
+    private void ScheduleSessionSave()
+    {
+        if (restoringSession)
+            return;
+        sessionTimer.Stop();
+        sessionTimer.Start();
+    }
+
+    private void SaveSession()
+    {
+        if (tabs.Count == 0)
+            return;
+        var index = activeTab is null ? 0 : tabs.IndexOf(activeTab);
+        var bounds = WindowState == WindowState.Normal ? new Rect(Left, Top, Width, Height) : RestoreBounds;
+        try
+        {
+            SessionStore.Save(new SessionSnapshot
+            {
+                Urls = tabs.Select(tab => tab.SessionUrl).Where(url => !string.IsNullOrWhiteSpace(url)).ToList(),
+                ActiveIndex = Math.Max(0, index),
+                Left = bounds.Left,
+                Top = bounds.Top,
+                Width = bounds.Width,
+                Height = bounds.Height,
+                Maximized = WindowState == WindowState.Maximized
+            });
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private void Window_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
+    {
+        sessionTimer.Stop();
+        SaveSession();
+    }
+
+    private void AddressBox_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter)
+        {
+            NavigateFromOmnibox(AddressBox.Text);
+            FocusContent();
+            e.Handled = true;
+        }
+        else if (e.Key == Key.Escape)
+        {
+            AddressBox.Text = activeTab?.DisplayUrl ?? "";
+            FocusContent();
+            e.Handled = true;
+        }
+    }
+
+    private void Tab_Click(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: BrowserTab tab })
+            ActivateTab(tab);
+    }
+
+    private void CloseTab_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: BrowserTab tab })
+        {
+            e.Handled = true;
+            CloseTab(tab);
+        }
+    }
+
+    private async void NewTab_Click(object sender, RoutedEventArgs e)
+    {
+        await CreateTabAsync();
+        FocusAddress();
+    }
+
+    private void Minimize_Click(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
+
+    private void Maximize_Click(object sender, RoutedEventArgs e) =>
+        WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+
+    private void CloseWindow_Click(object sender, RoutedEventArgs e) => Close();
+
+    private void Window_StateChanged(object? sender, EventArgs e)
+    {
+        if (MaximizeGlyph is null)
+            return;
+        MaximizeGlyph.Text = WindowState == WindowState.Maximized ? "\uE923" : "\uE922";
+    }
+
+    private void Back_Click(object sender, RoutedEventArgs e) => activeTab?.GoBack();
+    private void Forward_Click(object sender, RoutedEventArgs e) => activeTab?.GoForward();
+    private void Reload_Click(object sender, RoutedEventArgs e) => activeTab?.Reload();
+    private void Home_Click(object sender, RoutedEventArgs e) => NavigateFromOmnibox("aurora://start/");
+
+    private async void Kernel_Click(object sender, RoutedEventArgs e)
+    {
+        await CreateTabAsync(new Uri("aurora://kernel?page=typeset"));
+    }
+
+    private void Downloads_Click(object sender, RoutedEventArgs e)
+    {
+        Directory.CreateDirectory(DownloadManager.DownloadsDirectory);
+        Process.Start(new ProcessStartInfo(DownloadManager.DownloadsDirectory) { UseShellExecute = true });
+    }
+
+    private void DevTools_Click(object sender, RoutedEventArgs e) => activeTab?.OpenDevTools();
+
+    public void FindInPage()
+    {
+        if (activeTab is null)
+            return;
+        var dialog = new InputDialog("在页面中查找", "输入要查找的文字") { Owner = this };
+        if (dialog.ShowDialog() == true)
+            _ = activeTab.FindAsync(dialog.Query);
+    }
+
+    private async Task ZoomAsync(double delta)
+    {
+        if (activeTab is not null)
+            await activeTab.SetZoomAsync(Math.Clamp(activeTab.ZoomFactor + delta, 0.3, 3));
+    }
+
+    private void Menu_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button button || button.ContextMenu is not { } menu)
+            return;
+        menu.PlacementTarget = button;
+        menu.IsOpen = true;
+    }
+
+    public void ShowToast(string message)
+    {
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            ToastText.Text = message;
+            Toast.Opacity = 1;
+            toastTimer.Stop();
+            toastTimer.Start();
+        }));
+    }
+}

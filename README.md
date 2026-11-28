@@ -2,7 +2,7 @@
 
 # Aurora 内核
 
-一个用纯 JavaScript 从零实现的浏览器内核，外加一个 macOS 的 WKWebView 外壳。它不调用系统浏览器的排版引擎——HTML 解析、CSS 层叠、盒模型、布局、绘制全部自己实现，最终把页面逐帧画到一块 Canvas 上。
+一个用纯 JavaScript 从零实现的浏览器内核，外加 macOS（WKWebView）与 Windows（WPF + WebView2）原生外壳。它不调用系统浏览器的排版引擎——HTML 解析、CSS 层叠、盒模型、布局、绘制全部自己实现，最终把页面逐帧画到一块 Canvas 上。
 
 > 目标：把「浏览器内核」拆开、讲清楚、写明白。代码注释全部为中文，欢迎一起共建。
 
@@ -30,6 +30,8 @@ js/layout.js                 盒树构建与布局（块/行内/浮动/Flex/Grid
 js/paint.js                  Canvas 绘制
 macapp/main.swift            macOS 外壳（Cocoa + WebKit，原生 fetch/字体桥）
 macapp/build.sh              一键构建 .app
+winapp/MainWindow.xaml        Windows 外壳（WPF + WebView2，多标签与下载）
+winapp/BrowserTab.cs          标签页、本地协议映射与原生 fetch/字体桥
 ```
 
 页面加载流水：
@@ -41,12 +43,25 @@ macapp/build.sh              一键构建 .app
 
 ## 构建与运行
 
+### macOS
+
 要求：macOS 11+，安装 Xcode Command Line Tools（提供 `xcrun swiftc`）。
 
 ```bash
 ./macapp/build.sh          # 产出 dist/Aurora.app
 open dist/Aurora.app
 ```
+
+### Windows
+
+要求：Windows 10/11 x64、.NET 8 SDK、Microsoft Edge WebView2 Runtime。
+
+```powershell
+dotnet publish winapp/Aurora.Windows.csproj -c Release -r win-x64 --self-contained true -o dist/windows-x64
+.\dist\windows-x64\Aurora.exe
+```
+
+推送到 `feature/windows-app` 或 `main` 时，GitHub Actions 会在 Windows Runner 上自动构建并上传 `Aurora-Windows-x64` 压缩包；也可以在仓库的 **Actions** 页面手动运行 **Windows Build**。
 
 ## 自检与性能探针
 
@@ -75,7 +90,7 @@ AURORA_SNAPSHOT=/tmp/shot.png \
 - 沙箱里的 `localStorage` / `sessionStorage` / `document.cookie` 已按 origin 分区并持久化，但仍不是真实 HTTP Cookie（不随请求发送），也拿不到站点已有的登录态
 - 现代 CSS 尚未全覆盖（如 container queries、`@keyframes` 动画、部分 Grid 子特性）；`:has()`、`text-overflow: ellipsis`、`position: sticky`、`transition` 已支持
 - 没有多进程/多标签隔离，所有标签页共享同一个 Canvas 与主线程
-- 只支持 macOS 外壳；内核本身是纯 JS，理论上可以移植到其他宿主
+- Windows 外壳需要 WebView2 Runtime；macOS 与 Windows 的下载行为、菜单细节和窗口特效可能略有差异
 
 ## 参与共建
 
