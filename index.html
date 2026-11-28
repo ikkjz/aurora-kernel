@@ -80,6 +80,8 @@
       </div>
     </div>
 
+    <nav class="bookmarkbar" id="bookmarkbar" aria-label="书签栏" hidden></nav>
+
     <div class="progress" id="progress"></div>
   </header>
 
@@ -95,8 +97,8 @@
 
           <div class="dash">
             <section class="card fav">
-              <h2>收藏</h2>
-              <div class="fav-grid" id="fav-grid"></div>
+              <h2>快捷方式</h2>
+              <div class="shortcut-grid" id="shortcut-grid"></div>
             </section>
 
             <div class="col-mid">
@@ -115,8 +117,9 @@
               <div class="svc-grid" id="svc-grid"></div>
             </section>
 
-            <section class="card quick">
-              <div class="quick-list" id="quick-list"></div>
+            <section class="card note">
+              <div class="note-head"><h2>快记</h2><span id="note-status">已自动保存</span></div>
+              <textarea id="quicknote" placeholder="记下此刻的想法…" aria-label="快记便签"></textarea>
             </section>
           </div>
         </div>
@@ -158,6 +161,7 @@
 <script src="js/selectors.js"></script>
 <script src="js/style.js"></script>
 <script src="js/layout.js"></script>
+<script src="js/perf.js"></script>
 <script src="js/paint.js"></script>
 <script src="js/samples.js"></script>
 <script src="js/engine.js"></script>

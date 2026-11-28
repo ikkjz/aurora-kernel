@@ -10,6 +10,9 @@ on:
       - "js/**"
       - "assets/**"
       - ".github/workflows/windows-build.yml"
+      - "winapp.tests/**"
+      - "installer/**"
+      - "CHANGELOG.md"
   pull_request:
     branches: [windows]
     paths:
@@ -19,6 +22,9 @@ on:
       - "js/**"
       - "assets/**"
       - ".github/workflows/windows-build.yml"
+      - "winapp.tests/**"
+      - "installer/**"
+      - "CHANGELOG.md"
   workflow_dispatch:
 
 permissions:
@@ -44,6 +50,9 @@ jobs:
             node --check $_.FullName
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+
+      - name: Test window placement
+        run: dotnet test winapp.tests/Aurora.Windows.Tests.csproj -c Release
 
       - name: Restore packages
         run: dotnet restore winapp/Aurora.Windows.csproj -r win-x64 -p:SelfContained=true
