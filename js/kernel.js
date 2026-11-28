@@ -22,6 +22,7 @@
     selectorReady: false, // C++ 选择器解析是否可用（P1c）
     matchReady: false,    // C++ 选择器匹配是否可用（P1c-2）
     layoutTreeReady: false, // C++ 盒树 / 块级布局是否可用（P2a，仅用于对照）
+    layoutInlineReady: false, // C++ 行内布局是否可用（P2b，仅用于对照）
     error: '',
     instance: null,
     exports: null
@@ -719,6 +720,8 @@
             exports.aurora_match_ready() === 1;
           state.layoutTreeReady = typeof exports.aurora_layout_tree_ready === 'function' &&
             exports.aurora_layout_tree_ready() === 1;
+          state.layoutInlineReady = typeof exports.aurora_layout_inline_ready === 'function' &&
+            exports.aurora_layout_inline_ready() === 1;
           state.status = state.layoutReady ? 'ready' : 'js-fallback';
           notify();
           resolve(state);
@@ -995,6 +998,113 @@
     return { count: written, boxes: boxes };
   }
 
+  /* ---------------- 行内布局桥（P2b-1） ---------------- */
+
+  var LI_HEADER_SIZE = 36;
+  var LI_ITEM_SIZE = 28;
+  var LI_LINE_SIZE = 28;
+  var LI_FRAG_SIZE = 36;
+
+  // C++ 行内布局：输入由 Aurora.Layout.inlineSnapshot 产出（纯文本），
+  // 返回 { lines, contentBottom }；null 表示不可用（调用方回退 JS）。
+  function layoutInline(snap) {
+    var ex = state.exports;
+    if (!ex || typeof ex.aurora_layout_inline !== 'function') return null;
+    if (typeof ex.aurora_layout_inline_ready === 'function' && ex.aurora_layout_inline_ready() !== 1) return null;
+    if (!snap || !snap.items) return null;
+    var mem = ex.memory;
+    if (!mem) return null;
+
+    var items = snap.items;
+    var count = items.length;
+    var pool = snap.pool || '';
+    var poolLen = pool.length;
+
+    var itemOff = LI_HEADER_SIZE;
+    var textOff = itemOff + count * LI_ITEM_SIZE;
+    var inAddr = arenaAlloc(textOff + poolLen * 2);
+    if (!inAddr) return null;
+
+    var cap = 24 + (count + 1) * LI_LINE_SIZE + count * LI_FRAG_SIZE + 64;
+    var outAddr = arenaAlloc(cap);
+    if (!outAddr) return null;
+
+    var view = new DataView(mem.buffer);
+    view.setUint32(inAddr + 0, NONE_ID, true);   // boxNodeId（诊断占位）
+    view.setUint32(inAddr + 4, count, true);
+    view.setUint32(inAddr + 8, itemOff, true);
+    view.setUint32(inAddr + 12, textOff, true);
+    view.setUint32(inAddr + 16, poolLen, true);
+    view.setFloat32(inAddr + 20, snap.contentX, true);
+    view.setFloat32(inAddr + 24, snap.contentY, true);
+    view.setFloat32(inAddr + 28, snap.contentW, true);
+    view.setUint16(inAddr + 32, snap.noWrap ? 1 : 0, true);
+    view.setUint8(inAddr + 34, snap.textAlign || 0);
+    view.setUint8(inAddr + 35, 0);
+
+    for (var i = 0; i < count; i++) {
+      var it = items[i];
+      var p = inAddr + itemOff + i * LI_ITEM_SIZE;
+      view.setUint32(p + 0, it.nodeId < 0 ? NONE_ID : it.nodeId, true);
+      view.setUint32(p + 4, it.textOffset, true);
+      view.setUint32(p + 8, it.textLength, true);
+      view.setUint8(p + 12, it.kind);
+      view.setUint8(p + 13, it.verticalAlign);
+      view.setUint8(p + 14, it.flags);
+      view.setUint8(p + 15, 0);
+      view.setFloat32(p + 16, it.width, true);
+      view.setFloat32(p + 20, it.lineHeight, true);
+      view.setFloat32(p + 24, it.fontSize, true);
+    }
+    // 文本池按 UTF-16 码元写入，偏移与 JS 字符串下标一致
+    var u16 = new Uint16Array(mem.buffer, inAddr + textOff, poolLen);
+    for (var c = 0; c < poolLen; c++) u16[c] = pool.charCodeAt(c);
+
+    var written = ex.aurora_layout_inline(inAddr, outAddr, cap) >>> 0;
+    if (!written) return null;
+
+    view = new DataView(mem.buffer);
+    var lineCount = view.getUint32(outAddr + 0, true);
+    var lineOff = view.getUint32(outAddr + 4, true);
+    var fragCount = view.getUint32(outAddr + 8, true);
+    var fragOff = view.getUint32(outAddr + 12, true);
+    var contentBottom = view.getFloat32(outAddr + 16, true);
+
+    var lines = [];
+    for (var l = 0; l < lineCount; l++) {
+      var lp = outAddr + lineOff + l * LI_LINE_SIZE;
+      var line = {
+        top: view.getFloat32(lp + 0, true),
+        height: view.getFloat32(lp + 4, true),
+        ascent: view.getFloat32(lp + 8, true),
+        width: view.getFloat32(lp + 12, true),
+        baseline: view.getFloat32(lp + 16, true),
+        fragments: []
+      };
+      var first = view.getUint32(lp + 20, true);
+      var fc = view.getUint32(lp + 24, true);
+      for (var k = 0; k < fc; k++) {
+        var fp = outAddr + fragOff + (first + k) * LI_FRAG_SIZE;
+        var nid = view.getUint32(fp + 0, true);
+        var toff = view.getUint32(fp + 4, true);
+        var tlen = view.getUint32(fp + 8, true);
+        line.fragments.push({
+          kind: view.getUint8(fp + 12),
+          verticalAlign: view.getUint8(fp + 13),
+          node: nid === NONE_ID ? null : (snap.nodes[nid] || null),
+          text: pool.substr(toff, tlen),
+          x: view.getFloat32(fp + 16, true),
+          y: view.getFloat32(fp + 20, true),
+          w: view.getFloat32(fp + 24, true),
+          ascent: view.getFloat32(fp + 28, true),
+          descent: view.getFloat32(fp + 32, true)
+        });
+      }
+      lines.push(line);
+    }
+    return { lineCount: lineCount, fragCount: fragCount, contentBottom: contentBottom, lines: lines };
+  }
+
   global.AuroraKernel = {
     load: load,
     /** 供引擎同步读取的当前状态快照 */
@@ -1004,6 +1114,7 @@
         version: state.version,
         layoutReady: state.layoutReady,
         layoutTreeReady: state.layoutTreeReady,
+        layoutInlineReady: state.layoutInlineReady,
         cssReady: state.cssReady,
         mediaReady: state.mediaReady,
         selectorReady: state.selectorReady,
@@ -1027,6 +1138,8 @@
     selectorMatches: selectorMatches,
     /** C++ 盒树 + 块级布局（P2a 对照用）；返回 null 表示不可用 */
     layoutTree: layoutTree,
+    /** C++ 行内布局（P2b 对照用）；输入为 Aurora.Layout.inlineSnapshot 的结果 */
+    layoutInline: layoutInline,
     /** 线性内存视图：后续迁移布局时，JS 直接写入节点表 */
     memory: function () {
       if (!state.exports || !state.exports.memory) return null;

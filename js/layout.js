@@ -1316,6 +1316,94 @@
     box._contentBottom = bottom;
   }
 
+  /* ---------------- P2b：行内布局快照（供 C++ 对照验证） ---------------- */
+
+  // 把行内容器序列化为纯数据，交给 C++ 行内布局做对照。
+  // 只支持纯文本 + <br>；遇到行内链 / 原子盒 / 省略号时返回 null，由调用方回退。
+  function inlineSnapshot(box, ctx) {
+    if (!box || !box.children || !box.lines) return null;
+    const style = box.style;
+    const noWrap = style.whiteSpace === 'nowrap';
+    const ta = style.textAlign;
+    const textAlign = ta === 'center' ? 1 : (ta === 'right' || ta === 'end') ? 2 : 0;
+
+    // text-overflow: ellipsis 会改写最后一行，C++ 侧尚未实现，直接回退
+    let clipBox = box;
+    while (clipBox && clipBox.anonymous) clipBox = clipBox.parent;
+    const clipStyle = clipBox ? clipBox.style : style;
+    if (noWrap && clipStyle.textOverflow === 'ellipsis' && clipStyle.overflowX !== 'visible') return null;
+
+    const items = [];
+    const nodes = [];
+    const nodeIds = new Map();
+    let pool = '';
+
+    function nodeId(node) {
+      if (!node) return -1;
+      let id = nodeIds.get(node);
+      if (id === undefined) { id = nodes.length; nodes.push(node); nodeIds.set(node, id); }
+      return id;
+    }
+
+    function push(kind, st, text, node) {
+      const off = pool.length;
+      pool += text;
+      items.push({
+        kind: kind,
+        nodeId: nodeId(node),
+        textOffset: off,
+        textLength: text.length,
+        width: kind === 1 ? measureText(' ', st, ctx.mctx)
+          : (kind === 0 ? measureText(text, st, ctx.mctx) : 0),
+        lineHeight: st.lineHeight,
+        fontSize: st.fontSize,
+        verticalAlign: st.verticalAlign === 'sub' ? 1 : st.verticalAlign === 'super' ? 2 : 0,
+        flags: st.whiteSpace === 'nowrap' ? 1 : 0
+      });
+    }
+
+    // 递归收集：行内元素只有在左右间隙为 0 时才等价于纯文本（背景/边框只影响 ranges），
+    // 有 padding/border/margin 时交给调用方回退
+    function walk(container) {
+      for (let i = 0; i < container.children.length; i++) {
+        const child = container.children[i];
+        if (child.type === 'text') {
+          const tokens = tokenize(child.text, child.style);
+          for (let k = 0; k < tokens.length; k++) {
+            const tk = tokens[k];
+            if (tk.type === 'br') push(2, child.style, '', null);
+            else if (tk.type === 'space') push(1, child.style, ' ', child.node);
+            else push(0, child.style, tk.text, child.node);
+          }
+        } else if (child.type === 'br') {
+          push(2, child.style, '', null);
+        } else if (child.type === 'inline') {
+          prepareInlineBox(child, ctx);
+          const leftGap = child.inlineMargin.left + child.inlinePadding.left + child.inlineBorder.left;
+          const rightGap = child.inlineMargin.right + child.inlinePadding.right + child.inlineBorder.right;
+          if (leftGap > 0 || rightGap > 0) return false;
+          if (!walk(child)) return false;
+        } else {
+          return false;   // 原子盒等暂不支持
+        }
+      }
+      return true;
+    }
+
+    if (!walk(box)) return null;
+
+    return {
+      contentX: box.contentX,
+      contentY: box.contentY,
+      contentW: box.contentW,
+      noWrap: noWrap,
+      textAlign: textAlign,
+      items: items,
+      nodes: nodes,
+      pool: pool
+    };
+  }
+
   /* ---------------- Grid 布局（基础版：按行填充，支持 repeat/fr/auto/内容宽） ---------------- */
 
   /** 解析轨道模板，同时记录命名网格线位置：lines[k] 是第 k 条边界上的线名 */
@@ -2534,6 +2622,7 @@
     measureText: measureText,
     maxContentWidth: maxContentWidth,
     isInlineLevel: isInlineLevel,
-    shiftBox: shiftBox
+    shiftBox: shiftBox,
+    inlineSnapshot: inlineSnapshot
   };
 })(window);
