@@ -36,6 +36,7 @@ final class BrowserViewController: UIViewController {
     private let forwardButton = UIButton(type: .system)
     private let reloadButton = UIButton(type: .system)
     private let homeButton = UIButton(type: .system)
+    private let translateButton = UIButton(type: .system)
     private let newTabButton = UIButton(type: .system)
     private let tabsButton = UIButton(type: .system)
     private var downloadNames: [ObjectIdentifier: String] = [:]
@@ -91,6 +92,7 @@ final class BrowserViewController: UIViewController {
             makeToolButton(forwardButton, symbol: "chevron.right", action: #selector(goForward)),
             makeToolButton(reloadButton, symbol: "arrow.clockwise", action: #selector(reloadPage)),
             makeToolButton(homeButton, symbol: "house", action: #selector(goHome)),
+            makeToolButton(translateButton, symbol: "character.book.closed", action: #selector(showTranslationMenu)),
             makeToolButton(newTabButton, symbol: "plus", action: #selector(newTab)),
             makeToolButton(tabsButton, symbol: "square.on.square", action: #selector(showTabs))
         ])
@@ -229,6 +231,8 @@ final class BrowserViewController: UIViewController {
 
     private func load(_ url: URL?, in tab: BrowserTab) {
         guard let url = url else { return }
+        tab.translation = nil
+        tab.translationNavigation = nil
         if LocalStartPage.isLocal(url) {
             let root = LocalStartPage.directory ?? url.deletingLastPathComponent()
             tab.webView.loadFileURL(url, allowingReadAccessTo: root)
@@ -275,6 +279,52 @@ final class BrowserViewController: UIViewController {
     @objc private func goBack() { activeTab?.webView.goBack() }
     @objc private func goForward() { activeTab?.webView.goForward() }
     @objc private func reloadPage() { activeTab?.webView.reload() }
+
+    @objc private func showTranslationMenu() {
+        guard let tab = activeTab else { return }
+        let sheet = UIAlertController(title: "翻译当前网页",
+                                      message: "原网页地址将发送给第三方翻译服务",
+                                      preferredStyle: .actionSheet)
+        if tab.translation != nil {
+            sheet.addAction(UIAlertAction(title: "恢复原网页", style: .default) { [weak self, weak tab] _ in
+                guard let self = self, let tab = tab, let originalURL = tab.translation?.originalURL else { return }
+                self.load(originalURL, in: tab)
+            })
+        }
+        for provider in WebTranslationProvider.allCases {
+            for target in WebTranslationTarget.allCases {
+                let choice = WebTranslationChoice(provider: provider, target: target)
+                let title = "\(provider.displayName)：\(target.displayName)"
+                sheet.addAction(UIAlertAction(title: title, style: .default) { [weak self, weak tab] _ in
+                    guard let self = self, let tab = tab else { return }
+                    self.startTranslation(choice: choice, in: tab)
+                })
+            }
+        }
+        sheet.addAction(UIAlertAction(title: "取消", style: .cancel))
+        if let popover = sheet.popoverPresentationController {
+            popover.sourceView = translateButton
+            popover.sourceRect = translateButton.bounds
+        }
+        present(sheet, animated: true)
+    }
+
+    private func startTranslation(choice: WebTranslationChoice, in tab: BrowserTab) {
+        guard let source = tab.translation?.originalURL ?? tab.webView.url else {
+            showAlert("无法翻译", WebTranslationError.unsupportedPage.localizedDescription)
+            return
+        }
+        do {
+            let translatedURL = try WebTranslationURLBuilder.makeURL(source: source, choice: choice)
+            tab.translation = WebTranslationSession(originalURL: source,
+                                                    provider: choice.provider,
+                                                    target: choice.target)
+            tab.translationNavigation = tab.webView.load(URLRequest(url: translatedURL))
+            refreshChrome()
+        } catch {
+            showAlert("无法翻译", error.localizedDescription)
+        }
+    }
 
     @objc private func goHome() {
         guard let tab = activeTab else { return }
@@ -332,12 +382,16 @@ final class BrowserViewController: UIViewController {
         guard let tab = activeTab else { return }
         let isAurora = LocalStartPage.isLocal(tab.webView.url)
         if addressField.isFirstResponder == false {
-            if isAurora || tab.webView.url == nil {
+            if let originalURL = tab.translation?.originalURL {
+                addressField.text = originalURL.absoluteString
+            } else if isAurora || tab.webView.url == nil {
                 addressField.text = ""
             } else {
                 addressField.text = tab.webView.url?.absoluteString
             }
         }
+        translateButton.tintColor = tab.translation == nil ? .label : .systemBlue
+        translateButton.accessibilityLabel = tab.translation == nil ? "翻译当前网页" : "已翻译，点击可恢复原网页"
         backButton.isEnabled = tab.webView.canGoBack
         forwardButton.isEnabled = tab.webView.canGoForward
         tabsButton.accessibilityLabel = "标签页 \(tabs.count)"
@@ -370,6 +424,40 @@ extension BrowserViewController: UITextFieldDelegate {
 // MARK: - 导航代理
 
 extension BrowserViewController: WKNavigationDelegate {
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard let tab = tabs.first(where: { $0.webView === webView }) else { return }
+        if tab.translationNavigation === navigation {
+            tab.translationNavigation = nil
+        } else if tab.translationNavigation == nil,
+                  let originalURL = tab.translation?.originalURL, webView.url == originalURL {
+            tab.translation = nil
+        }
+        if tab === activeTab { refreshChrome() }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        handleNavigationFailure(error, navigation: navigation, webView: webView)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        handleNavigationFailure(error, navigation: navigation, webView: webView)
+    }
+
+    private func handleNavigationFailure(_ error: Error, navigation: WKNavigation?, webView: WKWebView) {
+        if (error as NSError).code == NSURLErrorCancelled { return }
+        guard let tab = tabs.first(where: { $0.webView === webView }),
+              let session = tab.translation, tab.translationNavigation === navigation else { return }
+        tab.translation = nil
+        tab.translationNavigation = nil
+        if webView.url != session.originalURL {
+            load(session.originalURL, in: tab)
+        }
+        if tab === activeTab {
+            showAlert("翻译失败", "已保留或恢复原网页，请稍后重试")
+        }
+        refreshChrome()
+    }
+
     func webView(_ webView: WKWebView,
                  decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {

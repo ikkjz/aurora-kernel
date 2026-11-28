@@ -17,6 +17,7 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
     private let homeButton = NSButton()
     private let kernelButton = NSButton()
     private let downloadsButton = NSButton()
+    private let translateButton = NSButton()
     private let toastLabel = NSTextField(labelWithString: "")
     private var toastTimer: Timer?
 
@@ -163,6 +164,10 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
                             tooltip: "打开下载目录", action: #selector(openDownloadsFolder))
         toolbar.addSubview(downloadsButton)
 
+        configureToolButton(translateButton, symbol: "character.book.closed",
+                            tooltip: "翻译当前网页", action: #selector(showTranslationMenu))
+        toolbar.addSubview(translateButton)
+
         NSLayoutConstraint.activate([
             navStack.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 12),
             navStack.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
@@ -170,7 +175,7 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
             omniboxContainer.leadingAnchor.constraint(equalTo: navStack.trailingAnchor, constant: 10),
             omniboxContainer.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
             omniboxContainer.heightAnchor.constraint(equalToConstant: 30),
-            omniboxContainer.trailingAnchor.constraint(equalTo: downloadsButton.leadingAnchor, constant: -10),
+            omniboxContainer.trailingAnchor.constraint(equalTo: translateButton.leadingAnchor, constant: -10),
 
             securityIcon.leadingAnchor.constraint(equalTo: omniboxContainer.leadingAnchor, constant: 9),
             securityIcon.centerYAnchor.constraint(equalTo: omniboxContainer.centerYAnchor),
@@ -181,6 +186,9 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
             omnibox.trailingAnchor.constraint(equalTo: omniboxContainer.trailingAnchor, constant: -10),
             omnibox.centerYAnchor.constraint(equalTo: omniboxContainer.centerYAnchor),
             omnibox.heightAnchor.constraint(equalToConstant: 20),
+
+            translateButton.trailingAnchor.constraint(equalTo: downloadsButton.leadingAnchor, constant: -6),
+            translateButton.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
 
             downloadsButton.trailingAnchor.constraint(equalTo: kernelButton.leadingAnchor, constant: -6),
             downloadsButton.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
@@ -465,6 +473,46 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
         NSWorkspace.shared.open(DownloadManager.downloadsDirectory)
     }
 
+    @objc private func showTranslationMenu() {
+        guard activeTab != nil else { return }
+        let menu = NSMenu()
+        if activeTab?.translation != nil {
+            let restore = NSMenuItem(title: "恢复原网页", action: #selector(restoreOriginalPage), keyEquivalent: "")
+            restore.target = self
+            menu.addItem(restore)
+            menu.addItem(.separator())
+        }
+        for provider in WebTranslationProvider.allCases {
+            for target in WebTranslationTarget.allCases {
+                let title = "\(provider.displayName)：\(target.displayName)"
+                let item = NSMenuItem(title: title, action: #selector(performTranslation(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = WebTranslationChoice(provider: provider, target: target)
+                menu.addItem(item)
+            }
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: translateButton)
+    }
+
+    @objc private func performTranslation(_ sender: NSMenuItem) {
+        guard let tab = activeTab,
+              let choice = sender.representedObject as? WebTranslationChoice else { return }
+        do {
+            try tab.translate(choice: choice)
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
+    @objc private func restoreOriginalPage() {
+        activeTab?.restoreOriginalPage()
+    }
+
+    func translationDidFail(_ tab: BrowserTab) {
+        guard tab === activeTab else { return }
+        showToast("翻译失败，已保留或恢复原网页，请稍后重试")
+    }
+
     @objc private func downloadFinished(_ note: Notification) {
         if let url = note.object as? URL {
             showToast("已下载：\(url.lastPathComponent)")
@@ -523,6 +571,10 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
         securityIcon.contentTintColor = secure
             ? NSColor(calibratedRed: 0.16, green: 0.52, blue: 0.30, alpha: 1)
             : NSColor(calibratedWhite: 0.55, alpha: 1)
+        translateButton.contentTintColor = tab.translation == nil
+            ? NSColor(calibratedWhite: 0.28, alpha: 1)
+            : NSColor(calibratedRed: 0.18, green: 0.43, blue: 0.93, alpha: 1)
+        translateButton.toolTip = tab.translation == nil ? "翻译当前网页" : "已翻译，点击可恢复原网页"
         progressBar.setProgress(tab.isLoading ? tab.progress : 0)
         if !tab.title.isEmpty {
             window?.title = tab.title

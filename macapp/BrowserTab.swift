@@ -1,6 +1,77 @@
 import Cocoa
 import WebKit
 
+enum WebTranslationProvider: CaseIterable {
+    case baidu
+
+    var displayName: String { "百度翻译" }
+}
+
+enum WebTranslationTarget: CaseIterable {
+    case simplifiedChinese
+    case english
+
+    var displayName: String {
+        switch self {
+        case .simplifiedChinese: return "简体中文"
+        case .english: return "English"
+        }
+    }
+}
+
+struct WebTranslationChoice {
+    let provider: WebTranslationProvider
+    let target: WebTranslationTarget
+}
+
+struct WebTranslationSession {
+    let originalURL: URL
+    let provider: WebTranslationProvider
+    let target: WebTranslationTarget
+}
+
+enum WebTranslationError: LocalizedError {
+    case unsupportedPage
+    case privatePage
+    case baiduRequiresHTTPS
+
+    var errorDescription: String? {
+        switch self {
+        case .unsupportedPage: return "仅支持翻译公开 HTTP(S) 网页"
+        case .privatePage: return "翻译服务无法访问本机或局域网页面"
+        case .baiduRequiresHTTPS: return "百度网页翻译仅支持 HTTPS，请打开网页的 HTTPS 版本"
+        }
+    }
+}
+
+enum WebTranslationURLBuilder {
+    static func makeURL(source: URL, choice: WebTranslationChoice) throws -> URL {
+        guard let scheme = source.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = source.host, !host.isEmpty else {
+            throw WebTranslationError.unsupportedPage
+        }
+        let normalizedHost = host.lowercased()
+        if normalizedHost == "localhost" || normalizedHost == "127.0.0.1" || normalizedHost == "::1"
+            || normalizedHost.hasSuffix(".local") {
+            throw WebTranslationError.privatePage
+        }
+        if choice.provider == .baidu && scheme == "http" {
+            throw WebTranslationError.baiduRequiresHTTPS
+        }
+
+        var components = URLComponents(string: "https://fanyi.baidu.com/transpage")!
+        components.queryItems = [
+            URLQueryItem(name: "query", value: source.absoluteString),
+            URLQueryItem(name: "source", value: "url"),
+            URLQueryItem(name: "ie", value: "utf8"),
+            URLQueryItem(name: "from", value: "auto"),
+            URLQueryItem(name: "to", value: choice.target == .simplifiedChinese ? "zh" : "en"),
+            URLQueryItem(name: "render", value: "1")
+        ]
+        return components.url!
+    }
+}
+
 /// 单个标签：持有一个真实 WKWebView，并负责把状态同步给原生外壳
 final class BrowserTab: NSObject {
     let id = UUID()
@@ -15,6 +86,8 @@ final class BrowserTab: NSObject {
     var isLoading: Bool = false
     var progress: Double = 0
     var lastRequestedURL: String?
+    private(set) var translation: WebTranslationSession?
+    private var translationNavigation: WKNavigation?
     private var showingErrorPage = false
     private var observations: [NSKeyValueObservation] = []
 
@@ -48,6 +121,7 @@ final class BrowserTab: NSObject {
 
     /// 地址栏展示用的 URL：起始页留空，错误页保留失败前的地址
     var displayURL: String {
+        if let originalURL = translation?.originalURL { return originalURL.absoluteString }
         if isStartPage { return "" }
         if showingErrorPage { return lastRequestedURL ?? "" }
         let current = webView.url?.absoluteString ?? ""
@@ -57,6 +131,7 @@ final class BrowserTab: NSObject {
 
     /// 会话恢复用的 URL：跳过错误页的 about:blank
     var sessionURL: String {
+        if let originalURL = translation?.originalURL { return originalURL.absoluteString }
         if isStartPage { return "aurora://start/" }
         let current = webView.url?.absoluteString ?? ""
         if current.isEmpty || current == "about:blank" { return lastRequestedURL ?? "" }
@@ -64,6 +139,7 @@ final class BrowserTab: NSObject {
     }
 
     func load(_ url: URL) {
+        clearTranslation()
         // 直接输入/粘贴的二进制地址：WebKit 不会发起主框架导航，改用 WebKit 下载接口
         if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
            DownloadManager.isLikelyDownload(url) {
@@ -91,10 +167,33 @@ final class BrowserTab: NSObject {
     }
 
     func load(_ request: URLRequest) {
+        clearTranslation()
         showingErrorPage = false
         lastRequestedURL = request.url?.absoluteString
         webView.load(request)
         notifyChange()
+    }
+
+    func translate(choice: WebTranslationChoice) throws {
+        guard let source = translation?.originalURL ?? webView.url else {
+            throw WebTranslationError.unsupportedPage
+        }
+        let translatedURL = try WebTranslationURLBuilder.makeURL(source: source, choice: choice)
+        showingErrorPage = false
+        lastRequestedURL = source.absoluteString
+        translation = WebTranslationSession(originalURL: source, provider: choice.provider, target: choice.target)
+        translationNavigation = webView.load(URLRequest(url: translatedURL))
+        notifyChange()
+    }
+
+    func restoreOriginalPage() {
+        guard let originalURL = translation?.originalURL else { return }
+        load(originalURL)
+    }
+
+    private func clearTranslation() {
+        translation = nil
+        translationNavigation = nil
     }
 
     func reload() {
@@ -194,6 +293,12 @@ extension BrowserTab: WKNavigationDelegate {
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         isLoading = false
         progress = 1
+        if translationNavigation === navigation {
+            translationNavigation = nil
+        } else if translationNavigation == nil,
+                  let originalURL = translation?.originalURL, webView.url == originalURL {
+            translation = nil
+        }
         if showingErrorPage {
             // 错误页也是本地加载完成，保持地址栏与标签状态即可
             notifyChange()
@@ -205,20 +310,31 @@ extension BrowserTab: WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        handleFailure(error)
+        handleFailure(error, navigation: navigation)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        handleFailure(error)
+        handleFailure(error, navigation: navigation)
     }
 
-    private func handleFailure(_ error: Error) {
+    private func handleFailure(_ error: Error, navigation: WKNavigation?) {
         let nsError = error as NSError
         auroraDebugLog("FAIL \(nsError.code) \(nsError.localizedDescription)")
         // 用户主动取消/新导航打断不算失败
         if nsError.code == NSURLErrorCancelled { return }
         isLoading = false
         progress = 0
+        if let session = translation, translationNavigation === navigation {
+            clearTranslation()
+            // 导航尚未提交时原页面仍在；已提交译文导航则重新加载原地址
+            if webView.url != session.originalURL {
+                load(session.originalURL)
+            } else {
+                notifyChange()
+            }
+            windowController?.translationDidFail(self)
+            return
+        }
         showErrorPage(message: nsError.localizedDescription)
         notifyChange()
     }

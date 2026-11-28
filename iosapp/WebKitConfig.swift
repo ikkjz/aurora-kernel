@@ -1,11 +1,84 @@
 import UIKit
 import WebKit
 
+enum WebTranslationProvider: CaseIterable {
+    case baidu
+
+    var displayName: String { "百度翻译" }
+}
+
+enum WebTranslationTarget: CaseIterable {
+    case simplifiedChinese
+    case english
+
+    var displayName: String {
+        switch self {
+        case .simplifiedChinese: return "简体中文"
+        case .english: return "English"
+        }
+    }
+}
+
+struct WebTranslationChoice {
+    let provider: WebTranslationProvider
+    let target: WebTranslationTarget
+}
+
+struct WebTranslationSession {
+    let originalURL: URL
+    let provider: WebTranslationProvider
+    let target: WebTranslationTarget
+}
+
+enum WebTranslationError: LocalizedError {
+    case unsupportedPage
+    case privatePage
+    case baiduRequiresHTTPS
+
+    var errorDescription: String? {
+        switch self {
+        case .unsupportedPage: return "仅支持翻译公开 HTTP(S) 网页"
+        case .privatePage: return "翻译服务无法访问本机或局域网页面"
+        case .baiduRequiresHTTPS: return "百度网页翻译仅支持 HTTPS，请打开网页的 HTTPS 版本"
+        }
+    }
+}
+
+enum WebTranslationURLBuilder {
+    static func makeURL(source: URL, choice: WebTranslationChoice) throws -> URL {
+        guard let scheme = source.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = source.host, !host.isEmpty else {
+            throw WebTranslationError.unsupportedPage
+        }
+        let normalizedHost = host.lowercased()
+        if normalizedHost == "localhost" || normalizedHost == "127.0.0.1" || normalizedHost == "::1"
+            || normalizedHost.hasSuffix(".local") {
+            throw WebTranslationError.privatePage
+        }
+        if choice.provider == .baidu && scheme == "http" {
+            throw WebTranslationError.baiduRequiresHTTPS
+        }
+
+        var components = URLComponents(string: "https://fanyi.baidu.com/transpage")!
+        components.queryItems = [
+            URLQueryItem(name: "query", value: source.absoluteString),
+            URLQueryItem(name: "source", value: "url"),
+            URLQueryItem(name: "ie", value: "utf8"),
+            URLQueryItem(name: "from", value: "auto"),
+            URLQueryItem(name: "to", value: choice.target == .simplifiedChinese ? "zh" : "en"),
+            URLQueryItem(name: "render", value: "1")
+        ]
+        return components.url!
+    }
+}
+
 /// 单个标签：持有独立的 WKWebView
 final class BrowserTab {
     let id = UUID()
     let webView: WKWebView
     var title: String = "新标签页"
+    var translation: WebTranslationSession?
+    var translationNavigation: WKNavigation?
     var observations: [NSKeyValueObservation] = []
 
     init(webView: WKWebView) {
