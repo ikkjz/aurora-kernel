@@ -40,7 +40,7 @@ typedef struct AuroraBox {
   float contentX, contentY;               // 内容盒原点
   float contentWidth, contentHeight;      // 内容盒尺寸
   float scrollHeight;                     // 内容滚动高度
-} AuroraBox;                              // 44 字节
+} AuroraBox;                              // 40 字节
 
 // ---- 绘制指令：JS 侧执行到 Canvas，C++ 只负责生成 ----
 enum AuroraOpKind {
@@ -59,7 +59,7 @@ typedef struct AuroraDisplayOp {
   uint32_t arg1;          // 文本长度 / 图片高度等
   float x, y, width, height;
   float a, b, c, d;       // 颜色或变换分量
-} AuroraDisplayOp;        // 40 字节
+} AuroraDisplayOp;        // 44 字节
 #pragma pack(pop)
 
 // 布局输入：节点表 + 文本池 + 视口尺寸

@@ -9,8 +9,8 @@
 
   var WASM_URL = 'assets/kernel.wasm';
   var EXPECTED_NODE_SIZE = 28;
-  var EXPECTED_BOX_SIZE = 44;
-  var EXPECTED_OP_SIZE = 40;
+  var EXPECTED_BOX_SIZE = 40;
+  var EXPECTED_OP_SIZE = 44;
   var EXPECTED_ABI = 1;
 
   var state = {
