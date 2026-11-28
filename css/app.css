@@ -325,6 +325,15 @@ html, body {
 
 .home-inner { max-width: 960px; margin: 0 auto; padding: 50px 36px 72px; }
 
+/* 起始页品牌图标：与应用图标同源 */
+.brand-logo {
+  display: block;
+  width: 64px;
+  height: 64px;
+  margin: 0 auto 14px;
+  box-shadow: 0 10px 28px rgba(79, 107, 237, .28);
+}
+
 .greeting {
   margin: 0 0 18px;
   text-align: center;

@@ -613,6 +613,11 @@
   function navigate(value) {
     const text = String(value || '').trim();
     if (!text) return;
+    // 原生外壳模式：起始页的搜索/收藏交给原生打开真实标签，不再走 canvas 内核
+    if (global.AuroraShell && !global.__auroraKernelMode && global.AuroraShell.navigate) {
+      global.AuroraShell.navigate(text);
+      return;
+    }
     if (!isLikelyUrl(text)) {
       searchWith(text);
       return;

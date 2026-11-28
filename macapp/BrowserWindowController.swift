@@ -1,0 +1,630 @@
+import Cocoa
+import WebKit
+
+/// 原生浏览器窗口：标签条 + 工具栏 + 内容宿主，真实页面由每个标签的 WKWebView 承载
+final class BrowserWindowController: NSWindowController, WKScriptMessageHandler {
+    private(set) var tabs: [BrowserTab] = []
+    private(set) var activeTab: BrowserTab?
+
+    private let tabStrip = TabStripView()
+    private let toolbar = NSView()
+    private let contentHost = NSView()
+    private let progressBar = ProgressBarView()
+
+    private let backButton = NSButton()
+    private let forwardButton = NSButton()
+    private let reloadButton = NSButton()
+    private let homeButton = NSButton()
+    private let kernelButton = NSButton()
+    private let downloadsButton = NSButton()
+    private let toastLabel = NSTextField(labelWithString: "")
+    private var toastTimer: Timer?
+
+    private let omniboxContainer = NSView()
+    private let omnibox = OmniboxField()
+    private let securityIcon = NSImageView()
+
+    private var tabSignature = ""
+    private var sessionSaveWorkItem: DispatchWorkItem?
+    var selfTestRunner: SelfTestRunner?
+
+    init() {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1380, height: 920),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                              backing: .buffered,
+                              defer: false)
+        window.title = "Aurora"
+        window.minSize = NSSize(width: 900, height: 600)
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.isReleasedWhenClosed = false
+        window.backgroundColor = NSColor(calibratedRed: 0.925, green: 0.937, blue: 0.953, alpha: 1)
+        super.init(window: window)
+        setupUI()
+        restoreOrCreateTabs()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    // MARK: - 界面搭建
+
+    private func setupUI() {
+        guard let content = window?.contentView else { return }
+        content.wantsLayer = true
+        content.layer?.backgroundColor = NSColor(calibratedRed: 0.973, green: 0.976, blue: 0.98, alpha: 1).cgColor
+
+        tabStrip.delegate = self
+        tabStrip.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(tabStrip)
+
+        toolbar.translatesAutoresizingMaskIntoConstraints = false
+        toolbar.wantsLayer = true
+        toolbar.layer?.backgroundColor = NSColor(calibratedRed: 0.945, green: 0.953, blue: 0.965, alpha: 1).cgColor
+        content.addSubview(toolbar)
+
+        progressBar.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(progressBar)
+
+        contentHost.translatesAutoresizingMaskIntoConstraints = false
+        contentHost.wantsLayer = true
+        contentHost.layer?.masksToBounds = true
+        contentHost.layer?.backgroundColor = NSColor.white.cgColor
+        content.addSubview(contentHost)
+
+        toastLabel.isHidden = true
+        toastLabel.alignment = .center
+        toastLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        toastLabel.textColor = NSColor.white
+        toastLabel.drawsBackground = true
+        toastLabel.backgroundColor = NSColor(calibratedWhite: 0.12, alpha: 0.92)
+        toastLabel.wantsLayer = true
+        toastLabel.layer?.cornerRadius = 8
+        toastLabel.layer?.masksToBounds = true
+        toastLabel.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(toastLabel)
+
+        NSLayoutConstraint.activate([
+            tabStrip.topAnchor.constraint(equalTo: content.topAnchor),
+            tabStrip.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            tabStrip.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            tabStrip.heightAnchor.constraint(equalToConstant: 38),
+
+            toolbar.topAnchor.constraint(equalTo: tabStrip.bottomAnchor),
+            toolbar.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            toolbar.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            toolbar.heightAnchor.constraint(equalToConstant: 46),
+
+            progressBar.topAnchor.constraint(equalTo: toolbar.bottomAnchor),
+            progressBar.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            progressBar.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            progressBar.heightAnchor.constraint(equalToConstant: 2),
+
+            contentHost.topAnchor.constraint(equalTo: progressBar.bottomAnchor),
+            contentHost.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            contentHost.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            contentHost.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+
+            toastLabel.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+            toastLabel.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -28),
+            toastLabel.heightAnchor.constraint(equalToConstant: 30),
+            toastLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 200)
+        ])
+
+        NotificationCenter.default.addObserver(self, selector: #selector(downloadFinished(_:)),
+                                               name: .auroraDownloadFinished, object: nil)
+
+        setupToolbar()
+    }
+
+    private func setupToolbar() {
+        configureToolButton(backButton, symbol: "chevron.left", tooltip: "后退", action: #selector(goBackAction))
+        configureToolButton(forwardButton, symbol: "chevron.right", tooltip: "前进", action: #selector(goForwardAction))
+        configureToolButton(reloadButton, symbol: "arrow.clockwise", tooltip: "重新加载", action: #selector(reloadAction))
+        configureToolButton(homeButton, symbol: "house", tooltip: "主页", action: #selector(goHomeAction))
+
+        let navStack = NSStackView(views: [backButton, forwardButton, reloadButton, homeButton])
+        navStack.orientation = .horizontal
+        navStack.spacing = 4
+        navStack.alignment = .centerY
+        navStack.translatesAutoresizingMaskIntoConstraints = false
+        toolbar.addSubview(navStack)
+
+        omniboxContainer.translatesAutoresizingMaskIntoConstraints = false
+        omniboxContainer.wantsLayer = true
+        omniboxContainer.layer?.cornerRadius = 8
+        omniboxContainer.layer?.backgroundColor = NSColor.white.cgColor
+        omniboxContainer.layer?.borderWidth = 1
+        omniboxContainer.layer?.borderColor = NSColor(calibratedWhite: 0.87, alpha: 1).cgColor
+        toolbar.addSubview(omniboxContainer)
+
+        securityIcon.image = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: "安全连接")
+        securityIcon.contentTintColor = NSColor(calibratedWhite: 0.55, alpha: 1)
+        securityIcon.translatesAutoresizingMaskIntoConstraints = false
+        omniboxContainer.addSubview(securityIcon)
+
+        omnibox.translatesAutoresizingMaskIntoConstraints = false
+        omnibox.onSubmit = { [weak self] text in self?.navigate(to: text) }
+        omnibox.onCancel = { [weak self] in self?.cancelEditing() }
+        omniboxContainer.addSubview(omnibox)
+
+        kernelButton.title = "内核"
+        kernelButton.isBordered = false
+        kernelButton.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        kernelButton.contentTintColor = NSColor(calibratedRed: 0.18, green: 0.43, blue: 0.93, alpha: 1)
+        kernelButton.target = self
+        kernelButton.action = #selector(openKernelDemo)
+        kernelButton.toolTip = "打开 Aurora 自研内核演示"
+        kernelButton.translatesAutoresizingMaskIntoConstraints = false
+        toolbar.addSubview(kernelButton)
+
+        configureToolButton(downloadsButton, symbol: "arrow.down.circle",
+                            tooltip: "打开下载目录", action: #selector(openDownloadsFolder))
+        toolbar.addSubview(downloadsButton)
+
+        NSLayoutConstraint.activate([
+            navStack.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 12),
+            navStack.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
+
+            omniboxContainer.leadingAnchor.constraint(equalTo: navStack.trailingAnchor, constant: 10),
+            omniboxContainer.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
+            omniboxContainer.heightAnchor.constraint(equalToConstant: 30),
+            omniboxContainer.trailingAnchor.constraint(equalTo: downloadsButton.leadingAnchor, constant: -10),
+
+            securityIcon.leadingAnchor.constraint(equalTo: omniboxContainer.leadingAnchor, constant: 9),
+            securityIcon.centerYAnchor.constraint(equalTo: omniboxContainer.centerYAnchor),
+            securityIcon.widthAnchor.constraint(equalToConstant: 12),
+            securityIcon.heightAnchor.constraint(equalToConstant: 12),
+
+            omnibox.leadingAnchor.constraint(equalTo: securityIcon.trailingAnchor, constant: 6),
+            omnibox.trailingAnchor.constraint(equalTo: omniboxContainer.trailingAnchor, constant: -10),
+            omnibox.centerYAnchor.constraint(equalTo: omniboxContainer.centerYAnchor),
+            omnibox.heightAnchor.constraint(equalToConstant: 20),
+
+            downloadsButton.trailingAnchor.constraint(equalTo: kernelButton.leadingAnchor, constant: -6),
+            downloadsButton.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
+
+            kernelButton.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -14),
+            kernelButton.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
+            kernelButton.widthAnchor.constraint(equalToConstant: 34)
+        ])
+    }
+
+    private func configureToolButton(_ button: NSButton, symbol: String, tooltip: String, action: Selector) {
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
+        button.imagePosition = .imageOnly
+        button.isBordered = false
+        button.contentTintColor = NSColor(calibratedWhite: 0.28, alpha: 1)
+        button.target = self
+        button.action = action
+        button.toolTip = tooltip
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.widthAnchor.constraint(equalToConstant: 28).isActive = true
+        button.heightAnchor.constraint(equalToConstant: 28).isActive = true
+    }
+
+    // MARK: - 标签管理
+
+    private func restoreOrCreateTabs() {
+        // 自检模式由 SelfTestRunner 创建唯一的被测标签，避免与恢复的会话冲突
+        if WebViewFactory.isSelfTest { return }
+
+        if let snapshot = SessionStore.load() {
+            let frame = NSRect(x: snapshot.frameX, y: snapshot.frameY,
+                               width: snapshot.width, height: snapshot.height)
+            window?.setFrame(frame, display: false)
+            for (index, text) in snapshot.urls.enumerated() {
+                guard let url = URL(string: text) else { continue }
+                createTab(url: url, activate: index == snapshot.activeIndex)
+            }
+            if !tabs.isEmpty {
+                let index = min(max(0, snapshot.activeIndex), tabs.count - 1)
+                activate(tabs[index])
+                return
+            }
+        }
+        createTab()
+    }
+
+    @discardableResult
+    func createTab(url: URL? = nil,
+                   configuration: WKWebViewConfiguration? = nil,
+                   activate shouldActivate: Bool = true) -> BrowserTab {
+        var bridge: AuroraKernelBridge?
+        var kind: AuroraPageKind = .web
+        let config: WKWebViewConfiguration
+        if let configuration = configuration {
+            config = configuration
+        } else {
+            // 新标签页没有 URL，按起始页配置创建（需要隐藏网页自带 chrome 与外壳桥）
+            kind = url == nil ? .start : WebViewFactory.kind(for: url)
+            let made = WebViewFactory.make(kind: kind, shellHandler: self)
+            config = made.0
+            bridge = made.1
+        }
+
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.customUserAgent = WebViewFactory.userAgent
+        webView.allowsBackForwardNavigationGestures = true
+        if #available(macOS 13.3, *) {
+            webView.isInspectable = true
+        }
+
+        let tab = BrowserTab(webView: webView, bridge: bridge, kind: kind)
+        bridge?.webView = webView
+        tab.windowController = self
+        tabs.append(tab)
+
+        contentHost.addSubview(webView)
+        webView.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            webView.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor),
+            webView.topAnchor.constraint(equalTo: contentHost.topAnchor),
+            webView.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor)
+        ])
+        webView.isHidden = true
+
+        if shouldActivate {
+            activate(tab)
+        }
+        renderTabsIfNeeded()
+
+        if let url = url {
+            tab.load(url)
+        } else if configuration == nil {
+            // 新标签页：加载本地起始页
+            tab.load(URL(string: "aurora://start/")!)
+        }
+        return tab
+    }
+
+    func activate(_ tab: BrowserTab) {
+        guard tabs.contains(where: { $0 === tab }) else { return }
+        activeTab = tab
+        for item in tabs {
+            item.webView.isHidden = (item !== tab)
+        }
+        renderTabsIfNeeded()
+        updateChrome()
+        if window?.firstResponder is NSTextView { return }
+        window?.makeFirstResponder(tab.webView)
+    }
+
+    func closeTab(_ tab: BrowserTab) {
+        guard let index = tabs.firstIndex(where: { $0 === tab }) else { return }
+        let wasActive = tab === activeTab
+        tab.cleanup()
+        tab.webView.removeFromSuperview()
+        tabs.remove(at: index)
+
+        if tabs.isEmpty {
+            activeTab = nil
+            createTab()
+            saveSession()
+            return
+        }
+        if wasActive {
+            let next = tabs[min(index, tabs.count - 1)]
+            activate(next)
+        }
+        renderTabsIfNeeded()
+        saveSession()
+    }
+
+    @discardableResult
+    func openSelfTestURL(_ text: String) -> BrowserTab? {
+        let urlText = text.contains("://") ? text : "https://" + text
+        guard let url = URL(string: urlText) else { return nil }
+        return createTab(url: url)
+    }
+
+    /// 自检模式：由 SelfTestRunner 创建唯一的被测标签
+    func startSelfTestIfNeeded() {
+        guard WebViewFactory.isSelfTest else { return }
+        let runner = SelfTestRunner(controller: self)
+        selfTestRunner = runner
+        runner.start()
+    }
+
+    // MARK: - 导航
+
+    func navigate(to input: String) {
+        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, let url = Self.resolveURL(text) else { return }
+        // 直接输入的下载地址：留在当前标签，交给 WebKit 下载，不新建空白页
+        if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+           DownloadManager.isLikelyDownload(url) {
+            if let tab = activeTab {
+                tab.startDownload(url)
+            } else {
+                createTab(url: url)
+            }
+            showToast("已开始下载：\(url.lastPathComponent)")
+            updateChrome()
+            return
+        }
+        // 页面配置必须匹配：起始页/内核页带注入脚本，真实网页必须使用干净配置
+        let desiredKind: AuroraPageKind = url.scheme?.lowercased() == "aurora"
+            ? WebViewFactory.kind(for: url)
+            : .web
+        if let tab = activeTab, tab.kind != desiredKind {
+            let old = tab
+            createTab(url: url)
+            closeTab(old)
+            return
+        }
+        if let tab = activeTab {
+            tab.load(url)
+        } else {
+            createTab(url: url)
+        }
+        updateChrome()
+    }
+
+    static func resolveURL(_ text: String) -> URL? {
+        let lower = text.lowercased()
+        let explicit = ["http://", "https://", "file://", "aurora://", "about:", "data:"]
+        if explicit.contains(where: { lower.hasPrefix($0) }) {
+            return URL(string: text)
+        }
+        let hostPart = text.split(separator: "/").first.map(String.init) ?? text
+        let looksLikeHost = hostPart.contains(".") || hostPart.lowercased().hasPrefix("localhost")
+            || hostPart.contains(":")
+        if looksLikeHost, !text.contains(" ") {
+            return URL(string: "https://" + text)
+        }
+        let encoded = text.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? text
+        return URL(string: "https://www.baidu.com/s?wd=" + encoded)
+    }
+
+    @objc func newTab(_ sender: Any? = nil) {
+        createTab()
+        focusOmnibox()
+    }
+
+    @objc func closeActiveTab() {
+        guard let tab = activeTab else { return }
+        closeTab(tab)
+    }
+
+    @objc func reloadActiveTab() {
+        activeTab?.reload()
+    }
+
+    @objc func goBack() {
+        activeTab?.webView.goBack()
+    }
+
+    @objc func goForward() {
+        activeTab?.webView.goForward()
+    }
+
+    @objc func goHome() {
+        // 起始页需要专属配置，统一走 navigate 以便必要时替换页面引擎
+        navigate(to: "aurora://start/")
+    }
+
+    func focusOmnibox() {
+        window?.makeFirstResponder(omnibox)
+    }
+
+    private func cancelEditing() {
+        window?.makeFirstResponder(activeTab?.webView)
+        updateChrome()
+    }
+
+    @objc func openKernelDemo() {
+        createTab(url: URL(string: "aurora://kernel?page=typeset")!)
+    }
+
+    @objc func zoomIn() {
+        guard let webView = activeTab?.webView else { return }
+        webView.pageZoom = min(3.0, webView.pageZoom + 0.1)
+    }
+
+    @objc func zoomOut() {
+        guard let webView = activeTab?.webView else { return }
+        webView.pageZoom = max(0.3, webView.pageZoom - 0.1)
+    }
+
+    @objc func zoomReset() {
+        activeTab?.webView.pageZoom = 1.0
+    }
+
+    @objc func findInPage() {
+        guard let tab = activeTab, let window = window else { return }
+        let alert = NSAlert()
+        alert.messageText = "在页面中查找"
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        field.placeholderString = "输入要查找的文字"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "查找")
+        alert.addButton(withTitle: "取消")
+        alert.beginSheetModal(for: window) { response in
+            guard response == .alertFirstButtonReturn, !field.stringValue.isEmpty else { return }
+            tab.webView.find(field.stringValue, configuration: WKFindConfiguration()) { result in
+                if !result.matchFound {
+                    NSSound.beep()
+                }
+            }
+        }
+    }
+
+    @objc func toggleDevToolsHint() {
+        guard let window = window else { return }
+        let alert = NSAlert()
+        alert.messageText = "开发者工具"
+        alert.informativeText = "已对页面启用 Web Inspector。可在 Safari 的“开发”菜单中找到本应用的页面；macOS 13.3 以下会回退到右键“检查元素”。"
+        alert.addButton(withTitle: "好")
+        alert.beginSheetModal(for: window, completionHandler: nil)
+    }
+
+    @objc private func openDownloadsFolder() {
+        NSWorkspace.shared.open(DownloadManager.downloadsDirectory)
+    }
+
+    @objc private func downloadFinished(_ note: Notification) {
+        if let url = note.object as? URL {
+            showToast("已下载：\(url.lastPathComponent)")
+        } else {
+            showToast("下载失败")
+        }
+    }
+
+    private func showToast(_ text: String) {
+        toastTimer?.invalidate()
+        toastLabel.stringValue = "  \(text)  "
+        toastLabel.isHidden = false
+        toastLabel.alphaValue = 1
+        toastTimer = Timer.scheduledTimer(withTimeInterval: 2.2, repeats: false) { [weak self] _ in
+            guard let self = self else { return }
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.25
+                self.toastLabel.animator().alphaValue = 0
+            } completionHandler: {
+                self.toastLabel.isHidden = true
+            }
+        }
+    }
+
+    // MARK: - 状态同步
+
+    private func renderTabsIfNeeded() {
+        var parts: [String] = []
+        for tab in tabs {
+            parts.append(tab.id.uuidString + "|" + tab.title)
+        }
+        parts.append("#" + (activeTab?.id.uuidString ?? ""))
+        let signature = parts.joined(separator: "||")
+        if signature != tabSignature {
+            tabSignature = signature
+            tabStrip.reload(tabs: tabs, active: activeTab)
+        }
+    }
+
+    private func updateChrome() {
+        guard let tab = activeTab else {
+            backButton.isEnabled = false
+            forwardButton.isEnabled = false
+            omnibox.stringValue = ""
+            progressBar.setProgress(0)
+            return
+        }
+        backButton.isEnabled = tab.webView.canGoBack
+        forwardButton.isEnabled = tab.webView.canGoForward
+        if omnibox.currentEditor() == nil {
+            omnibox.stringValue = tab.displayURL
+        }
+        let secure = tab.displayURL.hasPrefix("https://")
+        securityIcon.image = NSImage(systemSymbolName: secure ? "lock.fill" : "globe",
+                                     accessibilityDescription: secure ? "安全连接" : "普通连接")
+        securityIcon.contentTintColor = secure
+            ? NSColor(calibratedRed: 0.16, green: 0.52, blue: 0.30, alpha: 1)
+            : NSColor(calibratedWhite: 0.55, alpha: 1)
+        progressBar.setProgress(tab.isLoading ? tab.progress : 0)
+        if !tab.title.isEmpty {
+            window?.title = tab.title
+        }
+    }
+
+    func tabDidChange(_ tab: BrowserTab) {
+        if tab === activeTab {
+            updateChrome()
+        }
+        renderTabsIfNeeded()
+        scheduleSessionSave()
+    }
+
+    func tabDidFinish(_ tab: BrowserTab) {
+        scheduleSessionSave()
+        selfTestRunner?.tabDidFinish(tab)
+    }
+
+    // MARK: - 会话
+
+    private func scheduleSessionSave() {
+        guard !WebViewFactory.isSelfTest else { return }
+        sessionSaveWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in self?.saveSession() }
+        sessionSaveWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: item)
+    }
+
+    func saveSession() {
+        guard !WebViewFactory.isSelfTest else { return }
+        let urls = tabs.map { $0.sessionURL }.filter { !$0.isEmpty }
+        guard !urls.isEmpty else { return }
+        let index = tabs.firstIndex(where: { $0 === activeTab }) ?? 0
+        SessionStore.save(urls: urls, activeIndex: index, window: window)
+    }
+
+    // MARK: - 按钮动作
+
+    @objc private func goBackAction() { goBack() }
+    @objc private func goForwardAction() { goForward() }
+    @objc private func reloadAction() { reloadActiveTab() }
+    @objc private func goHomeAction() { goHome() }
+
+    // MARK: - 起始页消息桥
+
+    func userContentController(_ userContentController: WKUserContentController,
+                               didReceive message: WKScriptMessage) {
+        guard message.name == "auroraShell",
+              let body = message.body as? [String: Any],
+              let text = body["text"] as? String else { return }
+        navigate(to: text)
+    }
+}
+
+// MARK: - 标签条代理
+
+extension BrowserWindowController: TabStripViewDelegate {
+    func tabStrip(_ strip: TabStripView, didSelect tab: BrowserTab) {
+        activate(tab)
+    }
+
+    func tabStrip(_ strip: TabStripView, didClose tab: BrowserTab) {
+        closeTab(tab)
+    }
+
+    func tabStripDidRequestNewTab(_ strip: TabStripView) {
+        newTab(nil)
+    }
+}
+
+/// 细进度条
+final class ProgressBarView: NSView {
+    private let fillLayer = CALayer()
+    private var progress: Double = 0
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+        fillLayer.backgroundColor = NSColor(calibratedRed: 0.18, green: 0.43, blue: 0.93, alpha: 1).cgColor
+        layer?.addSublayer(fillLayer)
+        isHidden = true
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func setProgress(_ value: Double) {
+        progress = min(1, max(0, value))
+        isHidden = progress <= 0.001 || progress >= 0.999
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        fillLayer.frame = CGRect(x: 0, y: 0,
+                                 width: bounds.width * CGFloat(progress),
+                                 height: bounds.height)
+        CATransaction.commit()
+    }
+}

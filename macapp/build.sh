@@ -14,9 +14,12 @@ fi
 
 cp "$ROOT/index.html" "$APP/Contents/Resources/web/"
 cp -R "$ROOT/css" "$ROOT/js" "$APP/Contents/Resources/web/"
+if [ -d "$ROOT/assets" ]; then
+  cp -R "$ROOT/assets" "$APP/Contents/Resources/web/"
+fi
 
 xcrun swiftc -O -framework Cocoa -framework WebKit \
-  -o "$APP/Contents/MacOS/Aurora" "$ROOT/macapp/main.swift"
+  -o "$APP/Contents/MacOS/Aurora" "$ROOT"/macapp/*.swift
 
 codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
 
