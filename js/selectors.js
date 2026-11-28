@@ -284,7 +284,7 @@
       (c.pseudoElement ? '::' + c.pseudoElement : '');
   }
 
-  function parseList(text) {
+  function parseListJs(text) {
     const parts = splitList(text);
     const out = [];
     for (let i = 0; i < parts.length; i++) {
@@ -292,6 +292,27 @@
       if (sel) out.push(sel);
     }
     return out;
+  }
+
+  /* C++ 解析结果与 JS 结构一致，只补 key 字段 */
+  function hydrateSelector(sel) {
+    sel.key = sel.parts.map(function (p) {
+      return (p.combinator || '') + compoundKey(p.compound);
+    }).join('') + (sel.pseudoElement ? '::' + sel.pseudoElement : '');
+    return sel;
+  }
+
+  /* 优先走 C++/WASM，不可用或失败时回退纯 JS */
+  function parseList(text) {
+    const kernel = global.AuroraKernel;
+    if (kernel && kernel.selectorParse) {
+      const list = kernel.selectorParse(String(text == null ? '' : text));
+      if (list) {
+        for (let i = 0; i < list.length; i++) hydrateSelector(list[i]);
+        return list;
+      }
+    }
+    return parseListJs(text);
   }
 
   /* ---------- 匹配 ---------- */

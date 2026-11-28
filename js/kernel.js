@@ -19,6 +19,7 @@
     layoutReady: false,  // C++ 布局是否已实现（P0 为 false）
     cssReady: false,     // C++ CSS 解析是否可用（P1a）
     mediaReady: false,   // C++ 媒体查询求值是否可用（P1b）
+    selectorReady: false, // C++ 选择器解析是否可用（P1c）
     error: '',
     instance: null,
     exports: null
@@ -239,6 +240,132 @@
     return null;
   }
 
+  /* ---------------- 选择器解析桥（P1c-1） ---------------- */
+
+  var PSEUDO_NAMES = [null,
+    'hover', 'focus', 'active', 'link', 'visited', 'first-child', 'last-child', 'only-child',
+    'first-of-type', 'last-of-type', 'nth-child', 'nth-of-type', 'not', 'is', 'where', 'has',
+    'root', 'empty', 'checked', 'disabled', 'enabled', 'required', 'optional', 'any-link',
+    'focus-visible', 'focus-within'];
+  var ATTR_OPS = [null, '=', '~=', '|=', '^=', '$=', '*='];
+  var COMBINATORS = [null, ' ', '>', '+', '~'];
+  var PSEUDO_ELEMENT_NAMES = [null, 'before', 'after'];
+
+  function s32At(buf, p) {
+    return (buf[p] | (buf[p + 1] << 8) | (buf[p + 2] << 16) | (buf[p + 3] << 24)) | 0;
+  }
+
+  function decodeSelector(buf, pos) {
+    var p = pos;
+    var textLen = u32At(buf, p); p += 4;
+    var text = utf8Decode(buf, p, textLen); p += textLen;
+
+    var partCount = u32At(buf, p); p += 4;
+    var parts = [];
+    for (var i = 0; i < partCount; i++) {
+      var comb = buf[p]; p += 1;
+
+      var tagLen = u32At(buf, p); p += 4;
+      var tag = tagLen ? utf8Decode(buf, p, tagLen) : null; p += tagLen;
+
+      var idLen = u32At(buf, p); p += 4;
+      var id = idLen ? utf8Decode(buf, p, idLen) : null; p += idLen;
+
+      var classCount = u32At(buf, p); p += 4;
+      var classes = [];
+      for (var c = 0; c < classCount; c++) {
+        var cl = u32At(buf, p); p += 4;
+        classes.push(utf8Decode(buf, p, cl)); p += cl;
+      }
+
+      var attrCount = u32At(buf, p); p += 4;
+      var attrs = [];
+      for (var a = 0; a < attrCount; a++) {
+        var nl = u32At(buf, p); p += 4;
+        var name = utf8Decode(buf, p, nl); p += nl;
+        var op = ATTR_OPS[buf[p]] || null; p += 1;
+        var ci = buf[p] !== 0; p += 1;
+        var vl = u32At(buf, p); p += 4;
+        var value = vl ? utf8Decode(buf, p, vl) : ''; p += vl;
+        attrs.push({ name: name, op: op, value: value, caseInsensitive: ci });
+      }
+
+      var pseudoCount = u32At(buf, p); p += 4;
+      var pseudos = [];
+      for (var q = 0; q < pseudoCount; q++) {
+        var code = buf[p]; p += 1;
+        var hasNth = buf[p] !== 0; p += 1;
+        var na = s32At(buf, p); p += 4;
+        var nb = s32At(buf, p); p += 4;
+        var hasArg = buf[p] !== 0; p += 1;
+        var al = u32At(buf, p); p += 4;
+        var arg = hasArg ? utf8Decode(buf, p, al) : null; p += al;
+        var ps = { name: PSEUDO_NAMES[code] };
+        if (hasNth) ps.nth = { a: na, b: nb };
+        else ps.arg = arg;
+        pseudos.push(ps);
+      }
+
+      var pe = PSEUDO_ELEMENT_NAMES[buf[p]] || null; p += 1;
+
+      parts.push({
+        combinator: COMBINATORS[comb] || null,
+        compound: {
+          tag: tag, id: id, classes: classes, attrs: attrs,
+          pseudos: pseudos, pseudoElement: pe
+        }
+      });
+    }
+
+    var selPE = PSEUDO_ELEMENT_NAMES[buf[p]] || null; p += 1;
+    var specA = u32At(buf, p); p += 4;
+    var specB = u32At(buf, p); p += 4;
+    var specC = u32At(buf, p); p += 4;
+
+    return {
+      sel: { text: text, parts: parts, pseudoElement: selPE, specificity: [specA, specB, specC] },
+      next: p
+    };
+  }
+
+  // 返回选择器数组；null 表示 C++ 不可用（调用方回退 JS）
+  function selectorParse(text) {
+    var ex = state.exports;
+    if (!ex || typeof ex.aurora_selector_parse !== 'function') return null;
+    if (typeof ex.aurora_selector_ready === 'function' && ex.aurora_selector_ready() !== 1) return null;
+    var mem = ex.memory;
+    if (!mem) return null;
+
+    var bytes = utf8Encode(String(text == null ? '' : text));
+    var base = cssBasePtr();
+    var outPtr = (base + bytes.length + 7) & ~7;
+    var cap = bytes.length * 8 + 65536;
+
+    for (var attempt = 0; attempt < 4; attempt++) {
+      var need = outPtr + cap;
+      if (mem.buffer.byteLength < need) {
+        var pages = Math.ceil((need - mem.buffer.byteLength) / 65536);
+        try { mem.grow(pages); } catch (e) { return null; }
+      }
+      var heap = new Uint8Array(mem.buffer);
+      if (bytes.length) heap.set(bytes, base);
+      var written = ex.aurora_selector_parse(base, bytes.length, outPtr, cap);
+      if (written > 0) {
+        var p = outPtr;
+        var count = u32At(heap, p); p += 4;
+        var list = [];
+        for (var i = 0; i < count; i++) {
+          var r = decodeSelector(heap, p);
+          p = r.next;
+          list.push(r.sel);
+        }
+        return list;
+      }
+      cap *= 2;
+    }
+    return null;
+  }
+
   // 读取包内 wasm：自定义协议下 XHR 的 status 恒为 0，因此只校验数据本身
   function readWasm(url) {
     return new Promise(function (resolve, reject) {
@@ -295,6 +422,8 @@
             exports.aurora_css_ready() === 1;
           state.mediaReady = typeof exports.aurora_media_ready === 'function' &&
             exports.aurora_media_ready() === 1;
+          state.selectorReady = typeof exports.aurora_selector_ready === 'function' &&
+            exports.aurora_selector_ready() === 1;
           state.status = state.layoutReady ? 'ready' : 'js-fallback';
           notify();
           resolve(state);
@@ -319,6 +448,7 @@
         layoutReady: state.layoutReady,
         cssReady: state.cssReady,
         mediaReady: state.mediaReady,
+        selectorReady: state.selectorReady,
         error: state.error
       };
     },
@@ -328,6 +458,8 @@
     cssParseDeclarations: cssParseDeclarations,
     /** C++ 媒体查询求值；返回 null 表示不可用 */
     mediaMatches: mediaMatches,
+    /** C++ 解析选择器列表；返回 null 表示不可用 */
+    selectorParse: selectorParse,
     /** 线性内存视图：后续迁移布局时，JS 直接写入节点表 */
     memory: function () {
       if (!state.exports || !state.exports.memory) return null;

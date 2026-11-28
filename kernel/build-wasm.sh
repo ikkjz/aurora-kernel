@@ -58,6 +58,8 @@ EXPORTS=(
   --export=aurora_mem_base
   --export=aurora_media_ready
   --export=aurora_media_matches
+  --export=aurora_selector_ready
+  --export=aurora_selector_parse
 )
 
 if ZIG_BIN="$(find_zig)"; then
