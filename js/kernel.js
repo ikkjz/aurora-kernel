@@ -17,10 +17,30 @@
     status: 'idle',      // idle | loading | ready | js-fallback | unsupported
     version: 0,
     layoutReady: false,  // C++ 布局是否已实现（P0 为 false）
+    cssReady: false,     // C++ CSS 解析是否可用（P1a）
     error: '',
     instance: null,
     exports: null
   };
+
+  // CSS 解析的输入 / 临时 / 输出区从 wasm 堆起点开始，避开静态数据与栈；
+  // 老版本模块没有 aurora_mem_base 时退回到 4MB 处（远高于栈）。
+  var cssBase = 0;
+
+  function cssBasePtr() {
+    if (cssBase) return cssBase;
+    var ex = state.exports;
+    var base = 0;
+    if (ex && typeof ex.aurora_mem_base === 'function') base = ex.aurora_mem_base() >>> 0;
+    // 栈固定在初始内存顶部向下增长，缓冲区放在初始内存之外才绝对安全
+    var mem = ex && ex.memory;
+    if (mem && mem.buffer.byteLength > base) base = mem.buffer.byteLength;
+    if (!base) base = 4194304;
+    cssBase = (base + 15) & ~15;
+    return cssBase;
+  }
+
+  var decoder = (typeof TextDecoder === 'function') ? new TextDecoder('utf-8') : null;
 
   var loading = null;
   var listeners = [];
@@ -44,9 +64,152 @@
     return '';
   }
 
+  /* ---------------- CSS 解析桥（P1a） ---------------- */
+
+  function u32At(buf, p) {
+    return (buf[p] | (buf[p + 1] << 8) | (buf[p + 2] << 16) | (buf[p + 3] << 24)) >>> 0;
+  }
+
+  function utf8Encode(str) {
+    if (typeof TextEncoder === 'function') return new TextEncoder().encode(str);
+    var out = [];
+    for (var i = 0; i < str.length; i++) {
+      var c = str.charCodeAt(i);
+      if (c < 0x80) out.push(c);
+      else if (c < 0x800) out.push(0xC0 | (c >> 6), 0x80 | (c & 63));
+      else if (c >= 0xD800 && c <= 0xDBFF) {
+        var d = str.charCodeAt(++i) || 0;
+        c = 0x10000 + ((c - 0xD800) << 10) + (d - 0xDC00);
+        out.push(0xF0 | (c >> 18), 0x80 | ((c >> 12) & 63),
+                 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+      } else {
+        out.push(0xE0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+      }
+    }
+    return new Uint8Array(out);
+  }
+
+  function utf8Decode(buf, start, len) {
+    var slice = buf.subarray(start, start + len);
+    if (decoder) return decoder.decode(slice);
+    var s = '';
+    for (var i = 0; i < slice.length; i++) s += String.fromCharCode(slice[i]);
+    return s;
+  }
+
+  function decodeDecls(buf, pos) {
+    var p = pos;
+    var count = u32At(buf, p); p += 4;
+    var decls = [];
+    for (var i = 0; i < count; i++) {
+      var pl = u32At(buf, p); p += 4;
+      var prop = utf8Decode(buf, p, pl); p += pl;
+      var vl = u32At(buf, p); p += 4;
+      var val = utf8Decode(buf, p, vl); p += vl;
+      var important = buf[p] !== 0; p += 1;
+      decls.push({ property: prop, value: val, important: important });
+    }
+    return { decls: decls, next: p };
+  }
+
+  function decodeRule(buf, pos) {
+    var p = pos;
+    var type = buf[p]; p += 4;                 // u8 + flags + u16 保留位
+    var order = u32At(buf, p); p += 4;
+    var aLen = u32At(buf, p); p += 4;
+    var a = utf8Decode(buf, p, aLen); p += aLen;
+    var d = decodeDecls(buf, p); p = d.next;
+    var childCount = u32At(buf, p); p += 4;
+
+    var rule;
+    if (type === 0) {
+      rule = { type: 'style', selectorText: a, selectors: null, declarations: d.decls, order: order };
+    } else if (type === 1) {
+      var children = [];
+      for (var i = 0; i < childCount; i++) {
+        var c = decodeRule(buf, p);
+        p = c.next;
+        children.push(c.rule);
+      }
+      rule = { type: 'media', query: a, rules: children, order: order };
+    } else {
+      rule = { type: 'font-face', declarations: d.decls, order: order };
+    }
+    return { rule: rule, next: p };
+  }
+
+  function cssParse(text) {
+    var ex = state.exports;
+    if (!ex || typeof ex.aurora_css_parse !== 'function') return null;
+    if (typeof ex.aurora_css_ready !== 'function' || ex.aurora_css_ready() !== 1) return null;
+    var mem = ex.memory;
+    if (!mem) return null;
+
+    var bytes = utf8Encode(String(text == null ? '' : text));
+    if (bytes.length === 0) return [];
+    var inLen = bytes.length;
+    // 布局：输入 cssLen + 去注释临时区 cssLen + 输出区
+    var base = cssBasePtr();
+    var outPtr = (base + inLen * 2 + 7) & ~7;
+    var cap = inLen * 8 + 65536;
+
+    for (var attempt = 0; attempt < 4; attempt++) {
+      var need = outPtr + cap;
+      if (mem.buffer.byteLength < need) {
+        var pages = Math.ceil((need - mem.buffer.byteLength) / 65536);
+        try { mem.grow(pages); } catch (e) { return null; }
+      }
+      var heap = new Uint8Array(mem.buffer);
+      heap.set(bytes, base);
+      var written = ex.aurora_css_parse(base, inLen, outPtr, cap);
+      if (written > 0) {
+        // 逐条解码，保持原有嵌套结构
+        var p = outPtr;
+        var count = u32At(heap, p); p += 4;
+        var rules = [];
+        for (var i = 0; i < count; i++) {
+          var r = decodeRule(heap, p);
+          p = r.next;
+          rules.push(r.rule);
+        }
+        return rules;
+      }
+      cap *= 2;
+    }
+    return null;
+  }
+
+  function cssParseDeclarations(text) {
+    var ex = state.exports;
+    if (!ex || typeof ex.aurora_css_parse_declarations !== 'function') return null;
+    if (typeof ex.aurora_css_ready !== 'function' || ex.aurora_css_ready() !== 1) return null;
+    var mem = ex.memory;
+    if (!mem) return null;
+
+    var bytes = utf8Encode(String(text == null ? '' : text));
+    if (bytes.length === 0) return [];
+    var inLen = bytes.length;
+    var base = cssBasePtr();
+    var outPtr = (base + inLen * 2 + 7) & ~7;
+    var cap = inLen * 4 + 4096;
+
+    for (var attempt = 0; attempt < 4; attempt++) {
+      var need = outPtr + cap;
+      if (mem.buffer.byteLength < need) {
+        var pages = Math.ceil((need - mem.buffer.byteLength) / 65536);
+        try { mem.grow(pages); } catch (e) { return null; }
+      }
+      var heap = new Uint8Array(mem.buffer);
+      heap.set(bytes, base);
+      var written = ex.aurora_css_parse_declarations(base, inLen, outPtr, cap);
+      if (written > 0) return decodeDecls(heap, outPtr).decls;
+      cap *= 2;
+    }
+    return null;
+  }
+
   // 读取包内 wasm：自定义协议下 XHR 的 status 恒为 0，因此只校验数据本身
-  function readWasm(url) {
-    return new Promise(function (resolve, reject) {
+  function readWasm(url) {    return new Promise(function (resolve, reject) {
       var xhr = new XMLHttpRequest();
       xhr.open('GET', url, true);
       xhr.responseType = 'arraybuffer';
@@ -96,6 +259,8 @@
           // 仅当 C++ 侧显式报告布局就绪（P0 返回 0）才切换后端
           state.layoutReady = typeof exports.aurora_layout_ready === 'function' &&
             exports.aurora_layout_ready() === 1;
+          state.cssReady = typeof exports.aurora_css_ready === 'function' &&
+            exports.aurora_css_ready() === 1;
           state.status = state.layoutReady ? 'ready' : 'js-fallback';
           notify();
           resolve(state);
@@ -118,9 +283,14 @@
         status: state.status,
         version: state.version,
         layoutReady: state.layoutReady,
+        cssReady: state.cssReady,
         error: state.error
       };
     },
+    /** C++ 解析 CSS 规则；返回 null 表示不可用（调用方回退 JS） */
+    cssParse: cssParse,
+    /** C++ 解析声明列表；返回 null 表示不可用 */
+    cssParseDeclarations: cssParseDeclarations,
     /** 线性内存视图：后续迁移布局时，JS 直接写入节点表 */
     memory: function () {
       if (!state.exports || !state.exports.memory) return null;

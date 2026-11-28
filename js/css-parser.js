@@ -78,7 +78,7 @@
     return out;
   }
 
-  function parseDeclarations(text) {
+  function parseDeclarationsJs(text) {
     const decls = [];
     const parts = splitTopLevel(text, ';');
     for (let i = 0; i < parts.length; i++) {
@@ -271,7 +271,7 @@
     });
   }
 
-  function parse(css, options) {
+  function parseJs(css, options) {
     const opts = options || {};
     const text = removeComments(String(css || ''));
     const rules = [];
@@ -299,16 +299,16 @@
           rules.push({
             type: 'media',
             query: prelude.replace(/^@media\s*/i, '').trim(),
-            rules: parse(block.content, { orderOffset: order }),
+            rules: parseJs(block.content, { orderOffset: order }),
             order: order++
           });
         } else if (atName === 'supports' || atName === 'layer') {
           // 近似处理：条件 / 图层视为成立，继续解析内部规则
-          const inner = parse(block.content, { orderOffset: order });
+          const inner = parseJs(block.content, { orderOffset: order });
           Array.prototype.push.apply(rules, inner);
           order += inner.length;
         } else if (atName === 'font-face') {
-          const declarations = parseDeclarations(block.content);
+          const declarations = parseDeclarationsJs(block.content);
           if (declarations.length) {
             rules.push({ type: 'font-face', declarations: declarations, order: order++ });
           }
@@ -327,7 +327,7 @@
 
       if (!selectorText) continue;
       const selectors = global.Aurora.Selector ? global.Aurora.Selector.parseList(selectorText) : null;
-      const declarations = parseDeclarations(block.content);
+      const declarations = parseDeclarationsJs(block.content);
       if (!selectors || !selectors.length || !declarations.length) {
         order++;
         continue;
@@ -342,6 +342,48 @@
     }
 
     return rules;
+  }
+
+  /* C++ 只负责规则 / 声明切分，选择器仍由 JS 解析，这里补齐并丢弃空规则 */
+  function hydrateRules(rules) {
+    const out = [];
+    const parseList = global.Aurora.Selector ? global.Aurora.Selector.parseList : null;
+    for (let i = 0; i < rules.length; i++) {
+      const rule = rules[i];
+      if (rule.type === 'style') {
+        const selectors = parseList ? parseList(rule.selectorText) : null;
+        if (!selectors || !selectors.length || !rule.declarations.length) continue;
+        rule.selectors = selectors;
+        out.push(rule);
+      } else if (rule.type === 'media') {
+        rule.rules = hydrateRules(rule.rules || []);
+        out.push(rule);
+      } else {
+        out.push(rule);
+      }
+    }
+    return out;
+  }
+
+  /* 优先走 C++/WASM，不可用或失败时回退纯 JS */
+  function parse(css, options) {
+    if (!(options && options.orderOffset)) {
+      const kernel = global.AuroraKernel;
+      if (kernel && kernel.cssParse) {
+        const rules = kernel.cssParse(String(css || ''));
+        if (rules) return hydrateRules(rules);
+      }
+    }
+    return parseJs(css, options);
+  }
+
+  function parseDeclarations(text) {
+    const kernel = global.AuroraKernel;
+    if (kernel && kernel.cssParseDeclarations) {
+      const decls = kernel.cssParseDeclarations(String(text == null ? '' : text));
+      if (decls) return decls;
+    }
+    return parseDeclarationsJs(text);
   }
 
   global.Aurora.CSS = {

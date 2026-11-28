@@ -52,15 +52,20 @@ EXPORTS=(
   --export=aurora_layout
   --export=aurora_layout_ready
   --export=aurora_record_display_list
+  --export=aurora_css_ready
+  --export=aurora_css_parse
+  --export=aurora_css_parse_declarations
+  --export=aurora_mem_base
 )
 
 if ZIG_BIN="$(find_zig)"; then
   mkdir -p "$OUT_DIR"
   "$ZIG_BIN" c++ -target wasm32-freestanding -O3 -std=c++17 \
     -fno-exceptions -fno-rtti -nostdlib \
-    -Wl,--no-entry -Wl,--strip-all "${EXPORTS[@]/#/-Wl,}" \
+    -Wl,--no-entry -Wl,--strip-all \
+    "${EXPORTS[@]/#/-Wl,}" \
     -I"$ROOT/kernel/include" \
-    -o "$OUT" "$ROOT/kernel/src/kernel.cpp"
+    -o "$OUT" "$ROOT"/kernel/src/*.cpp
   echo "built wasm (zig): $OUT ($(wc -c < "$OUT" | tr -d ' ') bytes)"
   exit 0
 fi
@@ -74,11 +79,14 @@ CC="$EMSDK_DIR/upstream/bin/clang++"
 LD="$EMSDK_DIR/upstream/bin/wasm-ld"
 mkdir -p "$BUILD" "$OUT_DIR"
 
-# 无 libc / 无异常 / 无 RTTI：P0 只有纯计算，产物最小
-"$CC" --target=wasm32 -O3 -std=c++17 -fno-exceptions -fno-rtti \
-  -I"$ROOT/kernel/include" -c "$ROOT/kernel/src/kernel.cpp" -o "$BUILD/kernel.o"
+# 无 libc / 无异常 / 无 RTTI：纯计算，产物最小
+for src in "$ROOT"/kernel/src/*.cpp; do
+  obj="$BUILD/$(basename "$src" .cpp).o"
+  "$CC" --target=wasm32 -O3 -std=c++17 -fno-exceptions -fno-rtti \
+    -I"$ROOT/kernel/include" -c "$src" -o "$obj"
+done
 
-"$LD" -O3 --no-entry --strip-all "${EXPORTS[@]}" \
-  "$BUILD/kernel.o" -o "$OUT"
+"$LD" -O3 --no-entry --strip-all \
+  "${EXPORTS[@]}" "$BUILD"/*.o -o "$OUT"
 
 echo "built wasm: $OUT ($(wc -c < "$OUT" | tr -d ' ') bytes)"
