@@ -734,6 +734,7 @@
       listStylePosition: 'outside',
       cursor: 'auto',
       boxShadow: null,
+      transitions: [],
       objectFit: 'fill',
       aspectRatio: null,
       clip: null,
@@ -1124,6 +1125,12 @@
     style.borderCollapse = (raw['border-collapse'] || 'separate').toLowerCase();
     style.borderSpacing = raw['border-spacing'] || '2px';
 
+    // 过渡：只保留时长大于 0 的条目（0s 等于没有过渡）
+    const trans = parseTransitions(raw);
+    if (trans.length) {
+      style.transitions = trans.filter(function (t) { return t.duration > 0; });
+    }
+
     return style;
   }
 
@@ -1145,6 +1152,75 @@
     const v = String(value || '').toLowerCase();
     if (v === 'pre' || v === 'pre-wrap' || v === 'pre-line' || v === 'nowrap') return v;
     return 'normal';
+  }
+
+  /* ---------------- 过渡（transition）解析 ---------------- */
+
+  const TRANSITION_TIME_RE = /^-?(?:\d+|\d*\.\d+)(ms|s)?$/i;
+
+  function parseTransitionTime(value) {
+    const raw = String(value == null ? '' : value).trim();
+    if (!TRANSITION_TIME_RE.test(raw)) return null;
+    const n = parseFloat(raw);
+    if (!isFinite(n)) return null;
+    return /ms$/i.test(raw) ? n : n * 1000;
+  }
+
+  function isEasingToken(t) {
+    return /^(linear|ease|ease-in|ease-out|ease-in-out|step-start|step-end)$/i.test(t) ||
+      /^(cubic-bezier|steps|linear)\s*\(/i.test(t);
+  }
+
+  /**
+   * 把 transition 简写与长属性归一化成 [{property, duration, delay, easing}]。
+   * 简写里的时间按 CSS 规则：第一个是 duration，第二个是 delay；属性缺省为 all。
+   * 优先级：长属性覆盖简写（同一索引）。
+   */
+  function parseTransitions(raw) {
+    const hasAny = raw['transition'] != null || raw['transition-property'] != null ||
+      raw['transition-duration'] != null || raw['transition-delay'] != null ||
+      raw['transition-timing-function'] != null;
+    if (!hasAny) return [];
+    const sh = raw['transition'] != null ? CSS.splitTopLevel(String(raw['transition']), ',') : null;
+    const props = raw['transition-property'] != null ? CSS.splitTopLevel(String(raw['transition-property']), ',') : null;
+    const durs = raw['transition-duration'] != null ? CSS.splitTopLevel(String(raw['transition-duration']), ',') : null;
+    const delays = raw['transition-delay'] != null ? CSS.splitTopLevel(String(raw['transition-delay']), ',') : null;
+    const eases = raw['transition-timing-function'] != null ? CSS.splitTopLevel(String(raw['transition-timing-function']), ',') : null;
+    const count = Math.max(
+      sh ? sh.length : 0, props ? props.length : 0, durs ? durs.length : 0,
+      delays ? delays.length : 0, eases ? eases.length : 0
+    );
+    const list = [];
+    for (let i = 0; i < count; i++) {
+      let property = 'all';
+      let duration = 0;
+      let delay = 0;
+      let easing = 'ease';
+      if (sh) {
+        const parts = CSS.splitTopLevel(String(sh[i % sh.length]).trim(), ' ').filter(Boolean);
+        let timeSeen = 0;
+        for (let k = 0; k < parts.length; k++) {
+          const p = parts[k];
+          const t = parseTransitionTime(p);
+          if (t != null) {
+            if (timeSeen === 0) duration = t;
+            else if (timeSeen === 1) delay = t;
+            timeSeen++;
+          } else if (isEasingToken(p)) {
+            easing = p;
+          } else {
+            property = p.toLowerCase();
+          }
+        }
+      }
+      if (props) property = String(props[i % props.length]).trim().toLowerCase();
+      if (durs) { const d = parseTransitionTime(durs[i % durs.length]); if (d != null) duration = d; }
+      if (delays) { const d = parseTransitionTime(delays[i % delays.length]); if (d != null) delay = d; }
+      if (eases) easing = String(eases[i % eases.length]).trim();
+      if (property === 'none') continue;
+      list.push({ property: property, duration: Math.max(0, duration), delay: delay, easing: easing });
+    }
+    return list;
   }
 
   function normalizeOverflow(value) {
@@ -1238,6 +1314,9 @@
 
     let nodeCount = 0;
     let ruleCount = rules.length;
+    // 记录带过渡的元素，供引擎在样式重算后做过渡动画（避免动画期全量遍历 DOM）
+    const transitionElements = [];
+    let transitionCount = 0;
 
     function pseudoVisible(style) {
       if (!style) return false;
@@ -1258,6 +1337,10 @@
       const pseudoSink = ctx.hasPseudo ? {} : null;
       const style = computeStyle(el, parentStyle, ctx, null, pseudoSink);
       el._style = style;
+      if (style.transitions && style.transitions.length) {
+        transitionElements.push(el);
+        transitionCount += style.transitions.length;
+      }
       el._before = null;
       el._after = null;
       if (pseudoSink) {
@@ -1291,6 +1374,8 @@
       root: root,
       ruleCount: ruleCount,
       nodeCount: nodeCount,
+      transitionElements: transitionElements,
+      transitionCount: transitionCount,
       time: t1 - t0,
       getStyle: function (el) { return el._style; }
     };

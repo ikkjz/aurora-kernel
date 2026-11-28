@@ -11,6 +11,163 @@
     return same;
   }
 
+  /* ---------------- CSS 过渡运行时 ---------------- */
+
+  const TRANSITION_SIDES = ['top', 'right', 'bottom', 'left'];
+
+  // transition: all 时参与过渡的可插值属性（与 paint/layout 实际使用的字段对齐）
+  const TRANSITION_ALL_KEYS = [
+    'opacity', 'backgroundColor', 'color', 'width', 'height', 'fontSize',
+    'top', 'right', 'bottom', 'left', 'translate.x', 'translate.y',
+    'margin.top', 'margin.right', 'margin.bottom', 'margin.left',
+    'padding.top', 'padding.right', 'padding.bottom', 'padding.left'
+  ];
+
+  // 影响布局的属性：动画过程中需要重排，其余只重绘
+  const TRANSITION_LAYOUT_KEYS = {
+    width: 1, height: 1, fontSize: 1, top: 1, right: 1, bottom: 1, left: 1,
+    'margin.top': 1, 'margin.right': 1, 'margin.bottom': 1, 'margin.left': 1,
+    'padding.top': 1, 'padding.right': 1, 'padding.bottom': 1, 'padding.left': 1
+  };
+
+  const TRANSITION_PROP_KEYS = {
+    'opacity': ['opacity'],
+    'color': ['color'],
+    'background-color': ['backgroundColor'],
+    'background': ['backgroundColor'],
+    'width': ['width'],
+    'height': ['height'],
+    'font-size': ['fontSize'],
+    'top': ['top'], 'right': ['right'], 'bottom': ['bottom'], 'left': ['left'],
+    'transform': ['translate.x', 'translate.y'],
+    'translate': ['translate.x', 'translate.y']
+  };
+
+  function transitionKeysFor(property) {
+    const p = String(property || '').trim().toLowerCase();
+    if (p === 'all' || p === '*') return TRANSITION_ALL_KEYS;
+    if (p === 'margin' || p === 'padding') {
+      return TRANSITION_SIDES.map(function (s) { return p + '.' + s; });
+    }
+    return TRANSITION_PROP_KEYS[p] || null;
+  }
+
+  // 支持 a.b 形式的嵌套取值（如 margin.top）
+  function transitionGet(style, key) {
+    if (key.indexOf('.') === -1) return style[key];
+    const parts = key.split('.');
+    let v = style;
+    for (let i = 0; i < parts.length; i++) {
+      if (v == null) return undefined;
+      v = v[parts[i]];
+    }
+    return v;
+  }
+
+  function transitionSet(style, key, value) {
+    if (key.indexOf('.') === -1) { style[key] = value; return; }
+    const parts = key.split('.');
+    let v = style;
+    for (let i = 0; i < parts.length - 1; i++) {
+      if (v[parts[i]] == null) v[parts[i]] = {};
+      v = v[parts[i]];
+    }
+    v[parts[parts.length - 1]] = value;
+  }
+
+  const TRANSITION_EASING = {
+    'ease': [0.25, 0.1, 0.25, 1],
+    'ease-in': [0.42, 0, 1, 1],
+    'ease-out': [0, 0, 0.58, 1],
+    'ease-in-out': [0.42, 0, 0.58, 1]
+  };
+
+  // 三次贝塞尔缓动：牛顿迭代解 x(u)=t，再取 y(u)
+  function transitionEase(name, t) {
+    if (t <= 0) return 0;
+    if (t >= 1) return 1;
+    const key = String(name || 'ease').trim().toLowerCase();
+    if (key === 'linear' || key === 'step-start' || key === 'step-end') return t;
+    let pts = TRANSITION_EASING[key];
+    if (pts === undefined) {
+      const m = key.match(/^cubic-bezier\(([^)]+)\)$/);
+      if (m) {
+        const arr = m[1].split(',').map(parseFloat);
+        if (arr.length === 4 && arr.every(isFinite)) pts = arr;
+      }
+    }
+    if (!pts) return t;
+    const x1 = pts[0], y1 = pts[1], x2 = pts[2], y2 = pts[3];
+    function bez(a, b, u) { return 3 * a * u * (1 - u) * (1 - u) + 3 * b * u * u * (1 - u) + u * u * u; }
+    function dBez(a, b, u) { return 3 * a * (1 - 4 * u + 3 * u * u) + 3 * b * (2 * u - 3 * u * u) + 3 * u * u; }
+    let u = t;
+    for (let i = 0; i < 8; i++) {
+      const x = bez(x1, x2, u) - t;
+      const d = dBez(x1, x2, u);
+      if (Math.abs(x) < 1e-5 || Math.abs(d) < 1e-6) break;
+      u -= x / d;
+      if (u < 0) u = 0;
+      if (u > 1) u = 1;
+    }
+    return bez(y1, y2, u);
+  }
+
+  function transitionColor(value) {
+    if (typeof value !== 'string') return null;
+    const v = value.trim().toLowerCase();
+    if (v === 'transparent') return [0, 0, 0, 0];
+    const m = v.match(/^rgba?\(([^)]+)\)$/);
+    if (!m) return null;
+    const parts = m[1].split(/[\s,\/]+/).filter(Boolean);
+    if (parts.length < 3) return null;
+    const n = parts.map(parseFloat);
+    if (n.some(function (x) { return !isFinite(x); })) return null;
+    return [n[0], n[1], n[2], parts[3] != null ? n[3] : 1];
+  }
+
+  function transitionColorCss(c) {
+    return 'rgba(' + Math.round(c[0]) + ',' + Math.round(c[1]) + ',' + Math.round(c[2]) + ',' +
+      (Math.round(c[3] * 1000) / 1000) + ')';
+  }
+
+  // 仅支持 px 数值与纯数字；百分比/auto 等无法安全插值
+  function transitionLength(value) {
+    const m = String(value == null ? '' : value).trim().match(/^(-?(?:\d+|\d*\.\d+))(px)?$/);
+    if (!m) return null;
+    return parseFloat(m[1]);
+  }
+
+  function transitionInterpolable(a, b) {
+    if (typeof a === 'number' || typeof b === 'number') {
+      return typeof a === 'number' && typeof b === 'number';
+    }
+    const ca = transitionColor(a);
+    const cb = transitionColor(b);
+    if (ca && cb) return true;
+    return transitionLength(a) != null && transitionLength(b) != null;
+  }
+
+  function transitionMix(a, b, p) {
+    if (typeof a === 'number' && typeof b === 'number') return a + (b - a) * p;
+    const ca = transitionColor(a);
+    const cb = transitionColor(b);
+    if (ca && cb) {
+      return transitionColorCss([0, 1, 2, 3].map(function (i) { return ca[i] + (cb[i] - ca[i]) * p; }));
+    }
+    const la = transitionLength(a);
+    const lb = transitionLength(b);
+    if (la != null && lb != null) {
+      return (Math.round((la + (lb - la) * p) * 100) / 100) + 'px';
+    }
+    return p < 0.5 ? a : b;
+  }
+
+  function transitionValueAt(anim, now) {
+    if (now <= anim.start) return anim.from;
+    const p = Math.min(1, (now - anim.start) / anim.dur);
+    return transitionMix(anim.from, anim.to, transitionEase(anim.easing, p));
+  }
+
   class Engine {
     constructor(canvas, overlay, options) {
       this.canvas = canvas;
@@ -51,6 +208,10 @@
       this._fonts = new Set();
       this._fontKeys = new Set();
       this._sandboxBusy = false;
+      // 过渡运行时状态：presented 记录当前视觉值（动画中的值），anims 记录进行中的动画
+      this._transitionPresented = new Map();
+      this._transitionAnims = new Map();
+      this._transitionRAF = null;
       this.jsEnabled = true;
 
       this.onUpdate = options && options.onUpdate || function () {};
@@ -202,6 +363,7 @@
       this.focusElement = null;
       this.selectedElement = null;
       this.stopCaretBlink();
+      this.resetTransitions();
 
       const docStylesT0 = performance.now();
       this.collectDocumentStyles();
@@ -1070,6 +1232,8 @@
       try {
         const t0 = performance.now();
         this.styleResult = global.Aurora.Style.computeAll(this.doc, this.sheets, this.viewport, this.state);
+        // 样式重算会覆盖 el._style：立刻把进行中/新触发的过渡值写回，再交给布局
+        this.syncTransitions();
         const t1 = performance.now();
         this.layoutResult = global.Aurora.Layout.layout(this.doc, this);
         // 部分站点用 body{display:none} + 脚本再显示；无脚本时这里兜底强制显示
@@ -1124,6 +1288,117 @@
         if (self._suppressRefresh) return;
         self.refresh();
       });
+    }
+
+    /* ---------------- 过渡动画 ---------------- */
+
+    resetTransitions() {
+      this._transitionPresented = new Map();
+      this._transitionAnims = new Map();
+      if (this._transitionRAF) {
+        cancelAnimationFrame(this._transitionRAF);
+        this._transitionRAF = null;
+      }
+    }
+
+    /**
+     * 样式重算后调用：对每个带 transition 的元素，比较「上次呈现值」与「新计算值」，
+     * 有差异且可插值就建立动画；已有动画则重定向目标（保持当前视觉值连续）。
+     * 然后把当前时刻的过渡值写回 el._style，使本次布局/绘制立即生效。
+     */
+    syncTransitions(now) {
+      const els = (this.styleResult && this.styleResult.transitionElements) || [];
+      if (!els.length) return;
+      const t = now != null ? now : performance.now();
+      let started = false;
+      for (let i = 0; i < els.length; i++) {
+        const el = els[i];
+        const style = el._style;
+        if (!style || !style.transitions || !style.transitions.length) continue;
+        const prev = this._transitionPresented.get(el);
+        let anims = this._transitionAnims.get(el);
+        const next = {};
+        for (let k = 0; k < style.transitions.length; k++) {
+          const tr = style.transitions[k];
+          const keys = transitionKeysFor(tr.property);
+          if (!keys) continue;
+          for (let j = 0; j < keys.length; j++) {
+            const key = keys[j];
+            const target = transitionGet(style, key);
+            if (target == null) continue;
+            let anim = anims ? anims.get(key) : null;
+            if (anim) {
+              anim.to = target;
+            } else {
+              let from = prev ? prev[key] : undefined;
+              // translate 首次出现时以 0px 为起点（transform 从 none 变为具体值）
+              if (from === undefined && key.indexOf('translate.') === 0) from = '0px';
+              if (from !== undefined && from !== target && transitionInterpolable(from, target)) {
+                if (!anims) { anims = new Map(); this._transitionAnims.set(el, anims); }
+                anim = {
+                  from: from, to: target,
+                  start: t + tr.delay, dur: tr.duration, easing: tr.easing
+                };
+                anims.set(key, anim);
+                started = true;
+              }
+            }
+            if (anim) {
+              let v = transitionValueAt(anim, t);
+              if (t >= anim.start + anim.dur) v = anim.to;
+              transitionSet(style, key, v);
+              next[key] = v;
+            } else {
+              next[key] = target;
+            }
+          }
+        }
+        this._transitionPresented.set(el, next);
+      }
+      if (started) this.scheduleTransitionTick();
+    }
+
+    scheduleTransitionTick() {
+      if (this._transitionRAF) return;
+      const self = this;
+      this._transitionRAF = requestAnimationFrame(function (ts) {
+        self._transitionRAF = null;
+        self.tickTransitions(ts || performance.now());
+      });
+    }
+
+    /** 推进一帧：更新所有进行中的过渡；有布局属性变化就重排，否则只重绘 */
+    tickTransitions(now) {
+      if (!this._transitionAnims.size) return;
+      const t = now != null ? now : performance.now();
+      let needLayout = false;
+      let active = false;
+      const finishedEls = [];
+      const self = this;
+      this._transitionAnims.forEach(function (anims, el) {
+        const style = el._style;
+        if (!style) { finishedEls.push(el); return; }
+        const presented = self._transitionPresented.get(el) || (self._transitionPresented.set(el, {}), {});
+        anims.forEach(function (anim, key) {
+          const end = anim.start + anim.dur;
+          if (t >= end) {
+            transitionSet(style, key, anim.to);
+            presented[key] = anim.to;
+            anims.delete(key);
+          } else {
+            const v = transitionValueAt(anim, t);
+            transitionSet(style, key, v);
+            presented[key] = v;
+            active = true;
+            if (TRANSITION_LAYOUT_KEYS[key]) needLayout = true;
+          }
+        });
+        if (!anims.size) finishedEls.push(el);
+      });
+      for (let i = 0; i < finishedEls.length; i++) this._transitionAnims.delete(finishedEls[i]);
+      if (needLayout) this.relayout();
+      else this.paint();
+      if (active) this.scheduleTransitionTick();
     }
 
     /** 只重排重绘、不重算样式：图片尺寸到位等场景走这里，省去整页样式计算 */
