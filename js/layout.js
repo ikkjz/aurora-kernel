@@ -1328,11 +1328,11 @@
     const ta = style.textAlign;
     const textAlign = ta === 'center' ? 1 : (ta === 'right' || ta === 'end') ? 2 : 0;
 
-    // text-overflow: ellipsis 会改写最后一行，C++ 侧尚未实现，直接回退
+    // text-overflow: ellipsis：单行溢出时截断，逐字宽度随快照一并传入 C++
     let clipBox = box;
     while (clipBox && clipBox.anonymous) clipBox = clipBox.parent;
     const clipStyle = clipBox ? clipBox.style : style;
-    if (noWrap && clipStyle.textOverflow === 'ellipsis' && clipStyle.overflowX !== 'visible') return null;
+    const ellipsisOn = noWrap && clipStyle.textOverflow === 'ellipsis' && clipStyle.overflowX !== 'visible';
 
     const items = [];
     const nodes = [];
@@ -1340,6 +1340,7 @@
     const inlineIds = new Map();
     const inlineBoxes = [];
     const chainFlat = [];
+    const itemStyles = [];
     let pool = '';
 
     function nodeId(node) {
@@ -1382,6 +1383,7 @@
       const off = pool.length;
       pool += text;
       const ch = pushChain(chainBoxes);
+      itemStyles.push(st);
       items.push({
         kind: kind,
         nodeId: nodeId(node),
@@ -1405,6 +1407,7 @@
 
     function pushGap(st, width, chainBoxes) {
       const ch = pushChain(chainBoxes);
+      itemStyles.push(null);
       items.push({
         kind: 3,
         nodeId: -1,
@@ -1433,6 +1436,7 @@
           : (va === 'bottom' || va === 'text-bottom') ? 5 : 0;
       const ch = pushChain(chainBoxes);
       const baseValid = child._baselineFromTop != null;
+      itemStyles.push(null);
       items.push({
         kind: 4,
         nodeId: -1,
@@ -1488,6 +1492,45 @@
 
     if (!walk(box, [])) return null;
 
+    // 省略号样式：优先取最后一行最后一个文本/间隙片段的样式（与 layoutInline 一致），
+    // 找不到则回退到剪辑盒样式
+    let ellipsis = null;
+    if (ellipsisOn) {
+      let eStyle = clipStyle;
+      if (box.lines && box.lines.length) {
+        const lf = box.lines[box.lines.length - 1].fragments;
+        for (let i = lf.length - 1; i >= 0; i--) {
+          const f = lf[i];
+          if ((f.kind === 'text' || f.kind === 'inline-space') && f.style) {
+            eStyle = f.style;
+            break;
+          }
+        }
+      }
+      const ellipsisWidth = measureText('\u2026', eStyle, ctx.mctx);
+      const ellipsisTextOff = pool.length;
+      pool += '\u2026';
+      const charWidths = new Float32Array(pool.length);
+      for (let i = 0; i < items.length; i++) {
+        const st = itemStyles[i];
+        if (!st) continue;
+        const it = items[i];
+        for (let k = 0; k < it.textLength; k++) {
+          charWidths[it.textOffset + k] = measureText(pool[it.textOffset + k], st, ctx.mctx);
+        }
+      }
+      charWidths[ellipsisTextOff] = ellipsisWidth;
+      ellipsis = {
+        enabled: true,
+        ellipsisWidth: ellipsisWidth,
+        ellipsisTextOff: ellipsisTextOff,
+        boxFontSize: clipStyle.fontSize,
+        boxLineHeight: clipStyle.lineHeight,
+        boxVerticalAlign: clipStyle.verticalAlign === 'sub' ? 1 : clipStyle.verticalAlign === 'super' ? 2 : 0,
+        charWidths: charWidths
+      };
+    }
+
     return {
       contentX: box.contentX,
       contentY: box.contentY,
@@ -1498,7 +1541,8 @@
       nodes: nodes,
       pool: pool,
       inlineBoxes: inlineBoxes,
-      chain: chainFlat
+      chain: chainFlat,
+      ellipsis: ellipsis
     };
   }
 

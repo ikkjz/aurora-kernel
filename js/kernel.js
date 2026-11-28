@@ -1000,7 +1000,7 @@
 
   /* ---------------- 行内布局桥（P2b-1） ---------------- */
 
-  var LI_HEADER_SIZE = 52;
+  var LI_HEADER_SIZE = 80;
   var LI_ITEM_SIZE = 52;
   var LI_LINE_SIZE = 36;
   var LI_FRAG_SIZE = 40;
@@ -1024,12 +1024,16 @@
     var chainLen = chain.length;
     var inlineBoxes = snap.inlineBoxes || [];
     var boxCount = inlineBoxes.length;
+    var ell = snap.ellipsis || {};
+    var ellipsisOn = !!ell.enabled;
 
     var itemOff = LI_HEADER_SIZE;
     var textOff = itemOff + count * LI_ITEM_SIZE;
     var chainPoolOff = (textOff + poolLen * 2 + 3) & ~3;
     var inlineBoxOff = (chainPoolOff + chainLen * 4 + 3) & ~3;
-    var inAddr = arenaAlloc(inlineBoxOff + boxCount * 16);
+    var charWidthOff = (inlineBoxOff + boxCount * 16 + 3) & ~3;
+    var inSize = charWidthOff + (ellipsisOn ? poolLen * 4 : 0);
+    var inAddr = arenaAlloc(inSize);
     if (!inAddr) return null;
 
     var cap = 40 + (count + 1) * LI_LINE_SIZE + (count + 1) * LI_FRAG_SIZE +
@@ -1053,6 +1057,13 @@
     view.setUint32(inAddr + 40, chainLen, true);
     view.setUint32(inAddr + 44, inlineBoxOff, true);
     view.setUint32(inAddr + 48, boxCount, true);
+    view.setUint32(inAddr + 52, ellipsisOn ? 1 : 0, true);
+    view.setFloat32(inAddr + 56, ell.ellipsisWidth || 0, true);
+    view.setUint32(inAddr + 60, charWidthOff, true);
+    view.setFloat32(inAddr + 64, ell.boxFontSize || 0, true);
+    view.setFloat32(inAddr + 68, ell.boxLineHeight || 0, true);
+    view.setUint32(inAddr + 72, ell.boxVerticalAlign || 0, true);
+    view.setUint32(inAddr + 76, ell.ellipsisTextOff || 0, true);
 
     for (var i = 0; i < count; i++) {
       var it = items[i];
@@ -1087,6 +1098,11 @@
       view.setFloat32(bp + 4, ib.paddingBottom || 0, true);
       view.setFloat32(bp + 8, ib.borderTop || 0, true);
       view.setFloat32(bp + 12, ib.borderBottom || 0, true);
+    }
+    // 逐码元宽度表（仅在启用省略号时写入）
+    if (ellipsisOn && ell.charWidths && poolLen > 0) {
+      var cwf = new Float32Array(mem.buffer, inAddr + charWidthOff, poolLen);
+      for (var z = 0; z < poolLen; z++) cwf[z] = ell.charWidths[z] || 0;
     }
 
     var written = ex.aurora_layout_inline(inAddr, outAddr, cap) >>> 0;
@@ -1127,6 +1143,8 @@
           kind: view.getUint8(fp + 16),
           verticalAlign: view.getUint8(fp + 17),
           itemIndex: itemIndex,
+          textOffset: toff,
+          textLength: tlen,
           item: items[itemIndex] || null,
           node: nid === NONE_ID ? null : (snap.nodes[nid] || null),
           text: pool.substr(toff, tlen),

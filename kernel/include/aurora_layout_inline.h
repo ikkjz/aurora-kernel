@@ -58,6 +58,9 @@ enum AuroraLtInlineTextAlign {
 // 行内容器标记
 #define AURORA_LT_INLINE_FLAG_NOWRAP 0x0001u  // 容器 white-space:nowrap
 
+// 省略号标记（ellipsisFlags）
+#define AURORA_LT_INLINE_ELLIPSIS 0x0001u     // 启用 text-overflow:ellipsis 截断
+
 // item 标记
 #define AURORA_LT_INLINE_ITEM_NOWRAP   0x0001u  // 该 item 自身 white-space:nowrap
 #define AURORA_LT_INLINE_ITEM_BASELINE 0x0002u  // 原子盒带有效 baselineFromTop
@@ -88,7 +91,14 @@ typedef struct AuroraLtInlineHeader {
   uint32_t chainPoolCount;
   uint32_t inlineBoxOff;   // 相对 inputPtr
   uint32_t inlineBoxCount;
-} AuroraLtInlineHeader;    // 52 字节
+  uint32_t ellipsisFlags;  // AURORA_LT_INLINE_ELLIPSIS
+  float ellipsisWidth;     // 「…」预量宽度
+  uint32_t charWidthOff;   // 逐码元宽度表（float[textLength]），相对 inputPtr
+  float boxFontSize;       // 缺省省略号样式（剪辑盒）字号
+  float boxLineHeight;     // 缺省省略号样式行高
+  uint32_t boxVerticalAlign; // 缺省省略号样式 vertical-align
+  uint32_t ellipsisTextOff;  // 「…」在 text 池中的码元偏移
+} AuroraLtInlineHeader;    // 80 字节
 
 typedef struct AuroraLtInlineItem {
   uint32_t nodeId;         // 文本节点 id（0xFFFFFFFF 表示无）

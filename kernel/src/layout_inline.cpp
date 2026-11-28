@@ -34,6 +34,7 @@ struct Frag {
   float x, y, w;
   float ascent, descent;
   float fontSize;
+  float lineHeight;
   float height, marginTop, marginBottom, baselineFromTop;
   bool baselineValid;
 };
@@ -65,6 +66,15 @@ uint32_t gChainCount = 0;
 const AuroraLtInlineBox* gInlineBoxes = 0;
 uint32_t gInlineBoxCount = 0;
 
+// 省略号相关输入
+bool gEllipsisEnabled = false;
+float gEllipsisWidth = 0;
+const float* gCharWidths = 0;
+uint32_t gEllipsisTextOff = 0;
+float gBoxFontSize = 0;
+float gBoxLineHeight = 0;
+uint8_t gBoxVa = 0;
+
 struct CurLine {
   uint32_t firstFrag;
   uint32_t fragCount;
@@ -89,7 +99,7 @@ void startLine(float top) {
 
 // 返回 false 表示片段表溢出
 bool addFrag(uint32_t itemIndex, const AuroraLtInlineItem& it, uint8_t kind, uint8_t va,
-             float x, float w, float ascent, float descent, float fontSize,
+             float x, float w, float ascent, float descent, float fontSize, float lineHeight,
              float height, float mTop, float mBottom, float baseFromTop, bool baseValid) {
   if (gFragCount >= MAX_FRAGS) return false;
   Frag& f = gFrags[gFragCount++];
@@ -107,6 +117,7 @@ bool addFrag(uint32_t itemIndex, const AuroraLtInlineItem& it, uint8_t kind, uin
   f.ascent = ascent;
   f.descent = descent;
   f.fontSize = fontSize;
+  f.lineHeight = lineHeight;
   f.height = height;
   f.marginTop = mTop;
   f.marginBottom = mBottom;
@@ -230,13 +241,129 @@ bool addSpace(uint32_t itemIndex, const AuroraLtInlineItem& it) {
   const float lh = it.lineHeight;
   const float ascent = (lh - it.fontSize) / 2 + it.fontSize * 0.8f;
   if (!addFrag(itemIndex, it, AURORA_LT_FRAG_SPACE, it.verticalAlign,
-               gLineX, it.width, ascent, lh - ascent, it.fontSize, 0, 0, 0, 0, false)) {
+               gLineX, it.width, ascent, lh - ascent, it.fontSize, lh, 0, 0, 0, 0, false)) {
     return false;
   }
   if (ascent > gCur.ascent) gCur.ascent = ascent;
   if (lh > gCur.height) gCur.height = lh;
   gLineX += it.width;
   return true;
+}
+
+// 单行省略号：镜像 JS 的 truncateLineWithEllipsis。
+// 逐码元宽度由 JS 预量后传入，C++ 只做「按宽度截断 + 追加省略号」。
+void truncateLine() {
+  // 省略号样式取当前行最后一个文本/空白/间隙片段，找不到则用剪辑盒样式
+  float eFont = gBoxFontSize;
+  float eLh = gBoxLineHeight;
+  uint8_t eVa = gBoxVa;
+  for (uint32_t r = gCur.firstFrag + gCur.fragCount; r > gCur.firstFrag; r--) {
+    const Frag& f = gFrags[r - 1];
+    if (f.kind == AURORA_LT_FRAG_TEXT || f.kind == AURORA_LT_FRAG_SPACE ||
+        f.kind == AURORA_LT_FRAG_GAP) {
+      eFont = f.fontSize;
+      eLh = f.lineHeight;
+      eVa = f.va;
+      break;
+    }
+  }
+  const float eAscent = (eLh - eFont) / 2 + eFont * 0.8f;
+  const float eDescent = eLh - eAscent;
+  const float avail = gContentW - gEllipsisWidth;
+
+  uint32_t w = gCur.firstFrag;
+  float used = 0, ascent = 0, height = 0;
+
+  if (avail >= 0) {
+    const uint32_t end = gCur.firstFrag + gCur.fragCount;
+    for (uint32_t r = gCur.firstFrag; r < end; r++) {
+      Frag f = gFrags[r];
+      const float fw = f.w;
+      if (used + fw <= avail + 0.5f) {
+        f.x = gContentX + used;
+        gFrags[w++] = f;
+        used += fw;
+        if (f.ascent > ascent) ascent = f.ascent;
+        float fh = f.kind == AURORA_LT_FRAG_ATOMIC ? f.height : (f.ascent + f.descent);
+        if (fh > height) height = fh;
+        continue;
+      }
+      // 仅文本/空白片段可被截断以填充剩余空间
+      if ((f.kind == AURORA_LT_FRAG_TEXT || f.kind == AURORA_LT_FRAG_SPACE) &&
+          f.textLength > 0 && used < avail - 0.5f && gCharWidths) {
+        uint32_t take = 0;
+        float tw = 0;
+        for (uint32_t k = 0; k < f.textLength; k++) {
+          float cw = gCharWidths[f.textOffset + k];
+          if (used + tw + cw > avail + 0.5f) break;
+          tw += cw;
+          take++;
+        }
+        if (take > 0) {
+          f.x = gContentX + used;
+          f.textLength = take;
+          f.w = tw;
+          gFrags[w++] = f;
+          used += tw;
+          if (f.ascent > ascent) ascent = f.ascent;
+          float fh = f.ascent + f.descent;
+          if (fh > height) height = fh;
+        }
+      }
+      break;
+    }
+    // 去掉省略号前的尾随空白 / 间隙
+    while (w > gCur.firstFrag) {
+      const Frag& last = gFrags[w - 1];
+      if (last.kind == AURORA_LT_FRAG_GAP || last.kind == AURORA_LT_FRAG_SPACE) {
+        used -= last.w;
+        w--;
+      } else {
+        break;
+      }
+    }
+    // JS 的 keep() 重建片段时会丢掉空白标记，保留下来的空白片段按普通文本处理
+    for (uint32_t r = gCur.firstFrag; r < w; r++) {
+      if (gFrags[r].kind == AURORA_LT_FRAG_SPACE) gFrags[r].kind = AURORA_LT_FRAG_TEXT;
+    }
+  }
+
+  // 追加省略号片段
+  if (w < MAX_FRAGS) {
+    Frag& ef = gFrags[w++];
+    ef.nodeId = NONE;
+    ef.textOffset = gEllipsisTextOff;
+    ef.textLength = 1;
+    ef.itemIndex = NONE;
+    ef.chainOff = 0;
+    ef.chainCount = 0;
+    ef.kind = AURORA_LT_FRAG_TEXT;
+    ef.va = eVa;
+    ef.x = gContentX + used;
+    ef.y = 0;
+    ef.w = gEllipsisWidth;
+    ef.ascent = eAscent;
+    ef.descent = eDescent;
+    ef.fontSize = eFont;
+    ef.lineHeight = eLh;
+    ef.height = 0;
+    ef.marginTop = 0;
+    ef.marginBottom = 0;
+    ef.baselineFromTop = 0;
+    ef.baselineValid = false;
+    used += gEllipsisWidth;
+    if (eAscent > ascent) ascent = eAscent;
+    if (eLh > height) height = eLh;
+  } else {
+    gFail = true;
+  }
+
+  gCur.fragCount = w - gCur.firstFrag;
+  // 截断会收缩/追加当前行片段，必须同步全局片段计数（当前行是最后一行）
+  gFragCount = gCur.firstFrag + gCur.fragCount;
+  gLineX = gContentX + used;
+  if (ascent > gCur.ascent) gCur.ascent = ascent;
+  if (height > gCur.height) gCur.height = height;
 }
 
 } // namespace
@@ -255,6 +382,20 @@ uint32_t aurora_layout_inline(uint32_t inputPtr, uint32_t outPtr, uint32_t outCa
   gChainCount = h->chainPoolCount;
   gInlineBoxes = (const AuroraLtInlineBox*)(in + h->inlineBoxOff);
   gInlineBoxCount = h->inlineBoxCount;
+
+  gEllipsisEnabled = (h->ellipsisFlags & AURORA_LT_INLINE_ELLIPSIS) != 0;
+  gEllipsisWidth = h->ellipsisWidth;
+  gEllipsisTextOff = h->ellipsisTextOff;
+  gBoxFontSize = h->boxFontSize;
+  gBoxLineHeight = h->boxLineHeight;
+  gBoxVa = (uint8_t)h->boxVerticalAlign;
+  if (gEllipsisEnabled) {
+    if (h->charWidthOff >= 0x10000000u) return 0;
+    if (h->textLength > 0 && h->ellipsisTextOff >= h->textLength) return 0;
+    gCharWidths = (const float*)(in + h->charWidthOff);
+  } else {
+    gCharWidths = 0;
+  }
 
   gFragCount = 0;
   gLineCount = 0;
@@ -276,7 +417,7 @@ uint32_t aurora_layout_inline(uint32_t inputPtr, uint32_t outPtr, uint32_t outCa
       const float lh = it.lineHeight > 0 ? it.lineHeight : 16.f;
       const float ascent = lh * 0.8f;
       if (!addFrag(i, it, AURORA_LT_FRAG_BREAK, AURORA_LT_VA_BASELINE,
-                   gLineX, 0, ascent, lh * 0.2f, 0, 0, 0, 0, 0, false)) return 0;
+                   gLineX, 0, ascent, lh * 0.2f, 0, lh, 0, 0, 0, 0, false)) return 0;
       if (ascent > gCur.ascent) gCur.ascent = ascent;
       if (lh > gCur.height) gCur.height = lh;
       finishLine();
@@ -294,7 +435,7 @@ uint32_t aurora_layout_inline(uint32_t inputPtr, uint32_t outPtr, uint32_t outCa
 
     if (it.kind == AURORA_LT_INLINE_GAP) {
       if (!addFrag(i, it, AURORA_LT_FRAG_GAP, it.verticalAlign,
-                   gLineX, it.width, 0, 0, it.fontSize, 0, 0, 0, 0, false)) return 0;
+                   gLineX, it.width, 0, 0, it.fontSize, it.lineHeight, 0, 0, 0, 0, false)) return 0;
       gLineX += it.width;
       continue;
     }
@@ -312,7 +453,7 @@ uint32_t aurora_layout_inline(uint32_t inputPtr, uint32_t outPtr, uint32_t outCa
       }
       pendingSpace = -1;
       if (!addFrag(i, it, AURORA_LT_FRAG_ATOMIC, it.verticalAlign,
-                   gLineX, it.width, it.height, 0, 0,
+                   gLineX, it.width, it.height, 0, 0, 0,
                    it.height, it.marginTop, it.marginBottom, it.baselineFromTop,
                    (it.flags & AURORA_LT_INLINE_ITEM_BASELINE) != 0)) return 0;
       if (it.height > gCur.ascent) gCur.ascent = it.height;
@@ -338,12 +479,19 @@ uint32_t aurora_layout_inline(uint32_t inputPtr, uint32_t outPtr, uint32_t outCa
     const float ascent = (lh - it.fontSize) / 2 + it.fontSize * 0.8f;
     const float descent = lh - ascent;
     if (!addFrag(i, it, AURORA_LT_FRAG_TEXT, it.verticalAlign,
-                 gLineX, it.width, ascent, descent, it.fontSize, 0, 0, 0, 0, false)) {
+                 gLineX, it.width, ascent, descent, it.fontSize, lh, 0, 0, 0, 0, false)) {
       return 0;
     }
     if (ascent > gCur.ascent) gCur.ascent = ascent;
     if (ascent + descent > gCur.height) gCur.height = ascent + descent;
     gLineX += it.width;
+  }
+
+  // text-overflow:ellipsis：仅单行溢出时截断当前（最后）行
+  if (gEllipsisEnabled && gCur.fragCount > 0 &&
+      (gLineX - gContentX) > gContentW + 0.5f) {
+    truncateLine();
+    if (gFail) return 0;
   }
 
   if (gCur.fragCount) finishLine();
