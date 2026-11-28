@@ -20,7 +20,8 @@ private final class WeakScriptHandler: NSObject, WKScriptMessageHandler {
 final class BrowserViewController: UIViewController {
 
     private static let processPool = WKProcessPool()
-    private static let startURL = URL(string: "aurora://start/")!
+    /// 包内起始页（file:// 读取）
+    private static var startURL: URL? { LocalStartPage.indexURL }
 
     private var tabs: [BrowserTab] = []
     private var activeIndex = 0
@@ -136,12 +137,11 @@ final class BrowserViewController: UIViewController {
     // MARK: - 标签管理
 
     private func makeTab(url: URL?) -> BrowserTab {
-        let aurora = url?.scheme?.lowercased() == "aurora"
+        let aurora = LocalStartPage.isLocal(url)
         let config = WKWebViewConfiguration()
         config.processPool = Self.processPool
         config.websiteDataStore = .default()
         config.allowsInlineMediaPlayback = true
-        config.setURLSchemeHandler(AuroraSchemeHandler(), forURLScheme: "aurora")
 
         if aurora {
             config.userContentController.add(WeakScriptHandler(self), name: "auroraShell")
@@ -183,7 +183,9 @@ final class BrowserViewController: UIViewController {
     }
 
     private func addTab(url: URL?, activate shouldActivate: Bool) {
-        let tab = makeTab(url: url)
+        // 先把 nil 归一成起始页地址，保证注入脚本与页面配置一致
+        let target = url ?? Self.startURL
+        let tab = makeTab(url: target)
         container.addSubview(tab.webView)
         tab.webView.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
@@ -197,7 +199,7 @@ final class BrowserViewController: UIViewController {
         if shouldActivate {
             activate(tab)
         }
-        load(url ?? Self.startURL, in: tab)
+        load(target, in: tab)
         refreshChrome()
     }
 
@@ -225,8 +227,14 @@ final class BrowserViewController: UIViewController {
         activate(tabs[activeIndex])
     }
 
-    private func load(_ url: URL, in tab: BrowserTab) {
-        tab.webView.load(URLRequest(url: url))
+    private func load(_ url: URL?, in tab: BrowserTab) {
+        guard let url = url else { return }
+        if LocalStartPage.isLocal(url) {
+            let root = LocalStartPage.directory ?? url.deletingLastPathComponent()
+            tab.webView.loadFileURL(url, allowingReadAccessTo: root)
+        } else {
+            tab.webView.load(URLRequest(url: url))
+        }
     }
 
     // MARK: - 导航
@@ -234,8 +242,8 @@ final class BrowserViewController: UIViewController {
     private func navigate(to input: String) {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, let url = Self.resolveURL(text) else { return }
-        let desiredAurora = url.scheme?.lowercased() == "aurora"
-        let currentAurora = activeTab?.webView.url?.scheme?.lowercased() == "aurora"
+        let desiredAurora = LocalStartPage.isLocal(url)
+        let currentAurora = LocalStartPage.isLocal(activeTab?.webView.url)
         // 起始页/内核页需要专属配置，类型不匹配时新建标签
         if activeTab == nil || desiredAurora != currentAurora {
             addTab(url: url, activate: true)
@@ -247,7 +255,11 @@ final class BrowserViewController: UIViewController {
 
     static func resolveURL(_ text: String) -> URL? {
         let lower = text.lowercased()
-        let explicit = ["http://", "https://", "file://", "aurora://", "about:", "data:"]
+        // 兼容旧地址：aurora://start 指向包内起始页
+        if lower.hasPrefix("aurora://") {
+            return LocalStartPage.indexURL
+        }
+        let explicit = ["http://", "https://", "file://", "about:", "data:"]
         if explicit.contains(where: { lower.hasPrefix($0) }) {
             return URL(string: text)
         }
@@ -266,7 +278,7 @@ final class BrowserViewController: UIViewController {
 
     @objc private func goHome() {
         guard let tab = activeTab else { return }
-        if tab.webView.url?.scheme?.lowercased() == "aurora" {
+        if LocalStartPage.isLocal(tab.webView.url) {
             load(Self.startURL, in: tab)
         } else {
             addTab(url: Self.startURL, activate: true)
@@ -306,7 +318,7 @@ final class BrowserViewController: UIViewController {
 
     private func syncTitle() {
         guard let tab = activeTab else { return }
-        if let url = tab.webView.url, url.scheme?.lowercased() == "aurora" {
+        if LocalStartPage.isLocal(tab.webView.url) {
             tab.title = "新标签页"
         } else if let raw = tab.webView.title, !raw.isEmpty {
             tab.title = raw
@@ -318,7 +330,7 @@ final class BrowserViewController: UIViewController {
 
     private func refreshChrome() {
         guard let tab = activeTab else { return }
-        let isAurora = tab.webView.url?.scheme?.lowercased() == "aurora"
+        let isAurora = LocalStartPage.isLocal(tab.webView.url)
         if addressField.isFirstResponder == false {
             if isAurora || tab.webView.url == nil {
                 addressField.text = ""
