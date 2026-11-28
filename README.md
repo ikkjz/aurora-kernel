@@ -61,7 +61,7 @@ dotnet publish winapp/Aurora.Windows.csproj -c Release -r win-x64 --self-contain
 .\dist\windows-x64\Aurora.exe
 ```
 
-推送到 `feature/windows-app` 或 `main` 时，GitHub Actions 会在 Windows Runner 上自动构建并上传 `Aurora-Windows-x64` 压缩包；也可以在仓库的 **Actions** 页面手动运行 **Windows Build**。
+推送到 `windows` 分支时，GitHub Actions 会在 Windows Runner 上自动构建并上传 `Aurora-Windows-x64` 压缩包；也可以在仓库的 **Actions** 页面手动运行 **Windows Build**。
 
 ## 自检与性能探针
 

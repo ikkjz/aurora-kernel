@@ -61,7 +61,7 @@ dotnet publish winapp/Aurora.Windows.csproj -c Release -r win-x64 --self-contain
 .\dist\windows-x64\Aurora.exe
 ```
 
-Pushes to `feature/windows-app` or `main` run GitHub Actions on a Windows Runner and upload an `Aurora-Windows-x64` archive. The **Windows Build** workflow can also be started manually from the repository's **Actions** page.
+Pushes to the `windows` branch run GitHub Actions on a Windows Runner and upload an `Aurora-Windows-x64` archive. The **Windows Build** workflow can also be started manually from the repository's **Actions** page.
 
 ## Self-test & Profiling Probes
 

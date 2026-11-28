@@ -2,7 +2,7 @@ name: Windows Build
 
 on:
   push:
-    branches: [main, feature/windows-app]
+    branches: [windows]
     paths:
       - "winapp/**"
       - "index.html"
@@ -11,6 +11,7 @@ on:
       - "assets/**"
       - ".github/workflows/windows-build.yml"
   pull_request:
+    branches: [windows]
     paths:
       - "winapp/**"
       - "index.html"
