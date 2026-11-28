@@ -12,6 +12,7 @@ public sealed class SessionSnapshot
     public double Width { get; set; } = 1380;
     public double Height { get; set; } = 920;
     public bool Maximized { get; set; }
+    public bool DarkMode { get; set; }
 }
 
 public static class SessionStore

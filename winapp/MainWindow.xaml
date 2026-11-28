@@ -6,8 +6,8 @@
         xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
         mc:Ignorable="d"
         Title="Aurora" Icon="/Assets/Aurora.ico" Width="1380" Height="920" MinWidth="900" MinHeight="600"
-        WindowStartupLocation="CenterScreen" Background="#F8F9FB"
-        FontFamily="Segoe UI" Foreground="#242A35"
+        WindowStartupLocation="CenterScreen" Background="{DynamicResource WindowBackgroundBrush}"
+        FontFamily="Segoe UI" Foreground="{DynamicResource TextBrush}"
         Loaded="Window_Loaded" Closing="Window_Closing" StateChanged="Window_StateChanged">
     <WindowChrome.WindowChrome>
         <shell:WindowChrome CaptionHeight="38" ResizeBorderThickness="6" GlassFrameThickness="0"
@@ -38,7 +38,7 @@
             <Setter Property="Background" Value="Transparent" />
             <Setter Property="BorderThickness" Value="0" />
             <Setter Property="Cursor" Value="Hand" />
-            <Setter Property="Foreground" Value="#47505F" />
+            <Setter Property="Foreground" Value="{DynamicResource IconBrush}" />
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
@@ -47,10 +47,10 @@
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="Root" Property="Background" Value="#E2E6ED" />
+                                <Setter TargetName="Root" Property="Background" Value="{DynamicResource HoverBrush}" />
                             </Trigger>
                             <Trigger Property="IsPressed" Value="True">
-                                <Setter TargetName="Root" Property="Background" Value="#D5DBE5" />
+                                <Setter TargetName="Root" Property="Background" Value="{DynamicResource PressedBrush}" />
                             </Trigger>
                             <Trigger Property="IsEnabled" Value="False">
                                 <Setter Property="Opacity" Value="0.35" />
@@ -66,16 +66,16 @@
             <Setter Property="Height" Value="30" />
             <Setter Property="Margin" Value="0,0,6,0" />
             <Setter Property="CornerRadius" Value="8" />
-            <Setter Property="Background" Value="#66FFFFFF" />
+            <Setter Property="Background" Value="{DynamicResource TabIdleBrush}" />
             <Setter Property="Cursor" Value="Hand" />
             <Setter Property="shell:WindowChrome.IsHitTestVisibleInChrome" Value="True" />
             <EventSetter Event="MouseLeftButtonDown" Handler="Tab_Click" />
             <Style.Triggers>
                 <DataTrigger Binding="{Binding IsActive}" Value="True">
-                    <Setter Property="Background" Value="White" />
+                    <Setter Property="Background" Value="{DynamicResource TabActiveBrush}" />
                 </DataTrigger>
                 <Trigger Property="IsMouseOver" Value="True">
-                    <Setter Property="Background" Value="#B3FFFFFF" />
+                    <Setter Property="Background" Value="{DynamicResource HoverBrush}" />
                 </Trigger>
             </Style.Triggers>
         </Style>
@@ -89,7 +89,7 @@
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <Grid Grid.Row="0" Background="{StaticResource ChromeBrush}">
+        <Grid Grid.Row="0" Background="{DynamicResource ChromeBrush}">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
@@ -107,18 +107,45 @@
                             <Border Style="{StaticResource TabItemStyle}">
                                 <Grid>
                                     <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="26" />
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock Text="{Binding Title}" Margin="10,0,4,0" VerticalAlignment="Center"
+                                    <Image Source="{Binding Favicon}" Width="16" Height="16" Margin="10,0,0,0"
+                                           VerticalAlignment="Center" IsHitTestVisible="False">
+                                        <Image.Style>
+                                            <Style TargetType="Image">
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding Favicon}" Value="{x:Null}">
+                                                        <Setter Property="Visibility" Value="Collapsed" />
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Image.Style>
+                                    </Image>
+                                    <TextBlock Margin="10,0,0,0" Text="&#xE774;" FontFamily="Segoe MDL2 Assets"
+                                               FontSize="12" VerticalAlignment="Center" IsHitTestVisible="False"
+                                               Foreground="{DynamicResource MutedBrush}">
+                                        <TextBlock.Style>
+                                            <Style TargetType="TextBlock">
+                                                <Setter Property="Visibility" Value="Collapsed" />
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding Favicon}" Value="{x:Null}">
+                                                        <Setter Property="Visibility" Value="Visible" />
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </TextBlock.Style>
+                                    </TextBlock>
+                                    <TextBlock Grid.Column="1" Text="{Binding Title}" Margin="6,0,4,0" VerticalAlignment="Center"
                                                TextTrimming="CharacterEllipsis" FontSize="12" IsHitTestVisible="False" />
-                                    <Button Grid.Column="1" Width="22" Height="22" Margin="0,0,3,0"
+                                    <Button Grid.Column="2" Width="22" Height="22" Margin="0,0,3,0"
                                             Background="Transparent" BorderThickness="0" Cursor="Hand"
                                             Click="CloseTab_Click" Tag="{Binding}"
                                             ToolTip="关闭标签页"
                                             shell:WindowChrome.IsHitTestVisibleInChrome="True">
                                         <TextBlock Text="&#xE711;" FontFamily="Segoe MDL2 Assets" FontSize="11"
-                                                   Foreground="#7C8594" />
+                                                   Foreground="{DynamicResource MutedBrush}" />
                                     </Button>
                                 </Grid>
                             </Border>
@@ -131,27 +158,27 @@
                         Background="Transparent" BorderThickness="0" Cursor="Hand"
                         Click="NewTab_Click" ToolTip="新建标签页 (Ctrl+T)"
                         shell:WindowChrome.IsHitTestVisibleInChrome="True">
-                    <TextBlock Text="&#xE710;" FontFamily="Segoe MDL2 Assets" FontSize="14" Foreground="#525B69" />
+                    <TextBlock Text="&#xE710;" FontFamily="Segoe MDL2 Assets" FontSize="14" Foreground="{DynamicResource IconBrush}" />
                 </Button>
                 <Button Width="46" Height="30" Background="Transparent" BorderThickness="0" Cursor="Hand"
                         Click="Minimize_Click" ToolTip="最小化"
                         shell:WindowChrome.IsHitTestVisibleInChrome="True">
-                    <TextBlock Text="&#xE921;" FontFamily="Segoe MDL2 Assets" FontSize="10" Foreground="#525B69" />
+                    <TextBlock Text="&#xE921;" FontFamily="Segoe MDL2 Assets" FontSize="10" Foreground="{DynamicResource IconBrush}" />
                 </Button>
                 <Button x:Name="MaximizeButton" Width="46" Height="30" Background="Transparent" BorderThickness="0" Cursor="Hand"
                         Click="Maximize_Click" ToolTip="最大化"
                         shell:WindowChrome.IsHitTestVisibleInChrome="True">
-                    <TextBlock x:Name="MaximizeGlyph" Text="&#xE922;" FontFamily="Segoe MDL2 Assets" FontSize="10" Foreground="#525B69" />
+                    <TextBlock x:Name="MaximizeGlyph" Text="&#xE922;" FontFamily="Segoe MDL2 Assets" FontSize="10" Foreground="{DynamicResource IconBrush}" />
                 </Button>
                 <Button Width="46" Height="30" Background="Transparent" BorderThickness="0" Cursor="Hand"
                         Click="CloseWindow_Click" ToolTip="关闭"
                         shell:WindowChrome.IsHitTestVisibleInChrome="True">
-                    <TextBlock Text="&#xE8BB;" FontFamily="Segoe MDL2 Assets" FontSize="12" Foreground="#525B69" />
+                    <TextBlock Text="&#xE8BB;" FontFamily="Segoe MDL2 Assets" FontSize="12" Foreground="{DynamicResource IconBrush}" />
                 </Button>
             </StackPanel>
         </Grid>
 
-        <Grid Grid.Row="1" Background="{StaticResource ToolbarBrush}">
+        <Grid Grid.Row="1" Background="{DynamicResource ToolbarBrush}">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="*" />
@@ -173,39 +200,87 @@
                 </Button>
             </StackPanel>
 
-            <Border Grid.Column="1" Background="White" BorderBrush="#DDE1E8" BorderThickness="1"
-                    CornerRadius="8" Height="30" VerticalAlignment="Center" Margin="0,0,10,0">
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="32" />
-                        <ColumnDefinition Width="*" />
-                    </Grid.ColumnDefinitions>
-                    <TextBlock x:Name="SecurityIcon" Text="&#xE72E;" FontFamily="Segoe MDL2 Assets"
-                               FontSize="12" Foreground="#2A8A4B" HorizontalAlignment="Center"
-                               VerticalAlignment="Center" />
-                    <TextBox x:Name="AddressBox" Grid.Column="1" BorderThickness="0" Background="Transparent"
-                             VerticalContentAlignment="Center" FontSize="13" Padding="0,1,8,1"
-                             KeyDown="AddressBox_KeyDown" />
-                </Grid>
-            </Border>
+            <Grid Grid.Column="1" Margin="0,0,10,0" VerticalAlignment="Center">
+                <Border x:Name="AddressBorder" Background="{DynamicResource CardBrush}"
+                        BorderBrush="{DynamicResource LineBrush}" BorderThickness="1"
+                        CornerRadius="8" Height="30">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="32" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock x:Name="SecurityIcon" Text="&#xE72E;" FontFamily="Segoe MDL2 Assets"
+                                   FontSize="12" Foreground="#2A8A4B" HorizontalAlignment="Center"
+                                   VerticalAlignment="Center" />
+                        <TextBox x:Name="AddressBox" Grid.Column="1" BorderThickness="0"
+                                 Background="Transparent" Foreground="{DynamicResource TextBrush}"
+                                 VerticalContentAlignment="Center" FontSize="13" Padding="0,1,8,1"
+                                 KeyDown="AddressBox_KeyDown" TextChanged="AddressBox_TextChanged" />
+                    </Grid>
+                </Border>
+                <Popup x:Name="SuggestPopup" PlacementTarget="{Binding ElementName=AddressBorder}"
+                       Placement="Bottom" StaysOpen="False" AllowsTransparency="True" MaxHeight="340"
+                       Margin="0,4,0,0">
+                    <Border Background="{DynamicResource CardBrush}" BorderBrush="{DynamicResource LineBrush}"
+                            BorderThickness="1" CornerRadius="8" Padding="3"
+                            MinWidth="{Binding ActualWidth, ElementName=AddressBorder}">
+                        <ScrollViewer VerticalScrollBarVisibility="Auto">
+                            <ItemsControl ItemsSource="{Binding Suggestions}">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border Background="Transparent" CornerRadius="6" Padding="10,6"
+                                              Cursor="Hand" Tag="{Binding}" MouseLeftButtonUp="Suggestion_Click">
+                                            <Border.Style>
+                                                <Style TargetType="Border">
+                                                    <Style.Triggers>
+                                                        <Trigger Property="IsMouseOver" Value="True">
+                                                            <Setter Property="Background" Value="{DynamicResource HoverBrush}" />
+                                                        </Trigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </Border.Style>
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="26" />
+                                                    <ColumnDefinition Width="*" />
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Text="&#xE774;" FontFamily="Segoe MDL2 Assets" FontSize="12"
+                                                           Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" />
+                                                <StackPanel Grid.Column="1">
+                                                    <TextBlock Text="{Binding Title}" FontSize="12" MaxWidth="520"
+                                                               TextTrimming="CharacterEllipsis"
+                                                               Foreground="{DynamicResource TextBrush}" />
+                                                    <TextBlock Text="{Binding Url}" FontSize="11" MaxWidth="520"
+                                                               TextTrimming="CharacterEllipsis"
+                                                               Foreground="{DynamicResource MutedBrush}" />
+                                                </StackPanel>
+                                            </Grid>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </ScrollViewer>
+                    </Border>
+                </Popup>
+            </Grid>
 
             <StackPanel Grid.Column="2" Orientation="Horizontal" Margin="0,0,10,0" VerticalAlignment="Center">
                 <Button Style="{StaticResource IconButtonStyle}" Click="Downloads_Click" ToolTip="打开下载目录">
                     <TextBlock Text="&#xE896;" FontFamily="Segoe MDL2 Assets" FontSize="15" />
                 </Button>
                 <Button Width="42" Height="30" Margin="3,0,0,0" Background="Transparent" BorderThickness="0"
-                        Foreground="#2E6EE0" FontSize="12" Cursor="Hand" Click="Kernel_Click"
+                        Foreground="{DynamicResource AccentBrush}" FontSize="12" Cursor="Hand" Click="Kernel_Click"
                         ToolTip="打开 Aurora 自研内核演示">内核</Button>
             </StackPanel>
         </Grid>
 
         <Grid Grid.Row="2" ClipToBounds="True">
             <Border x:Name="ProgressTrack" Background="Transparent" HorizontalAlignment="Left">
-                <Border x:Name="ProgressFill" Background="{StaticResource AccentBrush}" HorizontalAlignment="Left" Width="0" />
+                <Border x:Name="ProgressFill" Background="{DynamicResource AccentBrush}" HorizontalAlignment="Left" Width="0" />
             </Border>
         </Grid>
 
-        <Grid x:Name="ContentHost" Grid.Row="3" Background="White" />
+        <Grid x:Name="ContentHost" Grid.Row="3" Background="{DynamicResource ContentBrush}" />
 
         <Border x:Name="Toast" HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="0,0,0,28"
                 Background="#1F242CCC" CornerRadius="8" Padding="14,7" Opacity="0" IsHitTestVisible="False">
@@ -215,6 +290,8 @@
         <Grid Grid.Row="1" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,154,52">
             <Grid.ContextMenu>
                 <ContextMenu>
+                    <MenuItem x:Name="ThemeMenuItem" Header="深色模式" Click="Theme_Click" />
+                    <Separator />
                     <MenuItem Header="后退" Click="Back_Click" />
                     <MenuItem Header="前进" Click="Forward_Click" />
                     <MenuItem Header="重新加载" Click="Reload_Click" />
@@ -225,7 +302,7 @@
             </Grid.ContextMenu>
             <Button Width="30" Height="30" Background="Transparent" BorderThickness="0"
                     Click="Menu_Click" ToolTip="浏览器菜单">
-                <TextBlock Text="&#xE712;" FontFamily="Segoe MDL2 Assets" FontSize="16" Foreground="#6D7685" />
+                <TextBlock Text="&#xE712;" FontFamily="Segoe MDL2 Assets" FontSize="16" Foreground="{DynamicResource IconBrush}" />
             </Button>
         </Grid>
     </Grid>

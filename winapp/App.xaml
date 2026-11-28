@@ -3,10 +3,20 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              StartupUri="MainWindow.xaml">
     <Application.Resources>
+        <!-- 浅色默认值；运行时由 ThemeManager 整体覆盖 -->
+        <SolidColorBrush x:Key="WindowBackgroundBrush" Color="#F8F9FB" />
         <SolidColorBrush x:Key="ChromeBrush" Color="#ECEFF5" />
         <SolidColorBrush x:Key="ToolbarBrush" Color="#F1F3F8" />
         <SolidColorBrush x:Key="AccentBrush" Color="#2E6EE0" />
         <SolidColorBrush x:Key="TextBrush" Color="#242A35" />
         <SolidColorBrush x:Key="MutedBrush" Color="#7C8594" />
+        <SolidColorBrush x:Key="IconBrush" Color="#47505F" />
+        <SolidColorBrush x:Key="HoverBrush" Color="#E2E6ED" />
+        <SolidColorBrush x:Key="PressedBrush" Color="#D5DBE5" />
+        <SolidColorBrush x:Key="TabIdleBrush" Color="#66FFFFFF" />
+        <SolidColorBrush x:Key="TabActiveBrush" Color="#FFFFFF" />
+        <SolidColorBrush x:Key="CardBrush" Color="#FFFFFF" />
+        <SolidColorBrush x:Key="LineBrush" Color="#DDE1E8" />
+        <SolidColorBrush x:Key="ContentBrush" Color="#FFFFFF" />
     </Application.Resources>
 </Application>

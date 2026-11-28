@@ -34,6 +34,7 @@ public partial class MainWindow : Window
     }
 
     public ObservableCollection<BrowserTab> Tabs => tabs;
+    public ObservableCollection<HistoryEntry> Suggestions { get; } = [];
     public string WebDirectory => Path.Combine(AppContext.BaseDirectory, "web");
 
     public RelayCommand NewTabCommand { get; private set; } = null!;
@@ -71,18 +72,22 @@ public partial class MainWindow : Window
             var snapshot = SessionStore.Load();
             if (snapshot is not null)
             {
+                ThemeManager.Apply(snapshot.DarkMode);
+                UpdateThemeMenuItem();
                 RestoreWindowBounds(snapshot);
-                foreach (var text in snapshot.Urls.Take(50))
+                BrowserTab? restoredActive = null;
+                for (var i = 0; i < snapshot.Urls.Count && i < 50; i++)
                 {
-                    var uri = UrlResolver.Resolve(text);
-                    if (uri is not null)
-                        await CreateTabAsync(uri, snapshot.Urls.IndexOf(text) == snapshot.ActiveIndex);
+                    var uri = UrlResolver.Resolve(snapshot.Urls[i]);
+                    if (uri is null)
+                        continue;
+                    var isActive = i == snapshot.ActiveIndex;
+                    await CreateTabAsync(uri, isActive);
+                    if (isActive)
+                        restoredActive = tabs[^1];
                 }
-                if (tabs.Count > 0)
-                {
-                    var index = Math.Clamp(snapshot.ActiveIndex, 0, tabs.Count - 1);
-                    ActivateTab(tabs[index]);
-                }
+                if (restoredActive is null && tabs.Count > 0)
+                    ActivateTab(tabs[Math.Clamp(snapshot.ActiveIndex, 0, tabs.Count - 1)]);
             }
             restoringSession = false;
             if (tabs.Count == 0)
@@ -104,7 +109,11 @@ public partial class MainWindow : Window
         var kind = UrlResolver.KindFor(uri);
         var tab = new BrowserTab(this, kind);
         tab.Changed += Tab_Changed;
-        tab.Finished += (_, _) => ScheduleSessionSave();
+        tab.Finished += (_, _) =>
+        {
+            ScheduleSessionSave();
+            RecordHistory(tab);
+        };
         ContentHost.Children.Add(tab.WebView);
         tabs.Add(tab);
         if (activate)
@@ -301,7 +310,8 @@ public partial class MainWindow : Window
                 Top = bounds.Top,
                 Width = bounds.Width,
                 Height = bounds.Height,
-                Maximized = WindowState == WindowState.Maximized
+                Maximized = WindowState == WindowState.Maximized,
+                DarkMode = ThemeManager.IsDark
             });
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -319,16 +329,66 @@ public partial class MainWindow : Window
     {
         if (e.Key == Key.Enter)
         {
+            SuggestPopup.IsOpen = false;
             NavigateFromOmnibox(AddressBox.Text);
             FocusContent();
             e.Handled = true;
         }
         else if (e.Key == Key.Escape)
         {
+            SuggestPopup.IsOpen = false;
             AddressBox.Text = activeTab?.DisplayUrl ?? "";
             FocusContent();
             e.Handled = true;
         }
+    }
+
+    private void AddressBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (!AddressBox.IsKeyboardFocusWithin)
+        {
+            SuggestPopup.IsOpen = false;
+            return;
+        }
+        var text = AddressBox.Text.Trim();
+        Suggestions.Clear();
+        if (text.Length == 0)
+        {
+            SuggestPopup.IsOpen = false;
+            return;
+        }
+        foreach (var entry in HistoryStore.Query(text, 8))
+            Suggestions.Add(entry);
+        SuggestPopup.IsOpen = Suggestions.Count > 0;
+    }
+
+    private void Suggestion_Click(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: HistoryEntry entry })
+        {
+            SuggestPopup.IsOpen = false;
+            NavigateFromOmnibox(entry.Url);
+        }
+    }
+
+    private void Theme_Click(object sender, RoutedEventArgs e)
+    {
+        ThemeManager.Apply(!ThemeManager.IsDark);
+        UpdateThemeMenuItem();
+        ScheduleSessionSave();
+    }
+
+    private void UpdateThemeMenuItem()
+    {
+        if (ThemeMenuItem is not null)
+            ThemeMenuItem.Header = ThemeManager.IsDark ? "浅色模式" : "深色模式";
+    }
+
+    private static void RecordHistory(BrowserTab tab)
+    {
+        var url = tab.DisplayUrl;
+        if (url.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+            HistoryStore.Add(url, tab.Title);
     }
 
     private void Tab_Click(object sender, MouseButtonEventArgs e)

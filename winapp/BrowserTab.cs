@@ -8,6 +8,8 @@ using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.Wpf;
 using Uri = System.Uri;
@@ -27,12 +29,15 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
     private double progress;
     private double zoomFactor = 1.0;
     private string title = "新标签页";
+    private ImageSource? favicon;
 
     public BrowserTab(MainWindow owner, AuroraPageKind kind)
     {
         this.owner = owner;
         Kind = kind;
-        webView.DefaultBackgroundColor = System.Drawing.Color.White;
+        webView.DefaultBackgroundColor = ThemeManager.IsDark
+            ? System.Drawing.Color.FromArgb(0x17, 0x1B, 0x22)
+            : System.Drawing.Color.White;
     }
 
     public WebView2 WebView => webView;
@@ -67,6 +72,12 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
     {
         get => title;
         private set => SetProperty(ref title, value);
+    }
+
+    public ImageSource? Favicon
+    {
+        get => favicon;
+        private set => SetProperty(ref favicon, value);
     }
 
     public string DisplayUrl
@@ -146,6 +157,7 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
 
         showingErrorPage = false;
         lastRequestedUrl = uri.AbsoluteUri;
+        Favicon = null;
         Title = Kind == AuroraPageKind.Start ? "新标签页" : Kind == AuroraPageKind.Kernel ? "内核演示" : "加载中…";
         NotifyChanged();
         webView.CoreWebView2.Navigate(UrlResolver.ToWebUri(uri).AbsoluteUri);
@@ -273,6 +285,44 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
         NotifyChanged();
         if (e.IsSuccess)
             Finished?.Invoke(this, EventArgs.Empty);
+        if (e.IsSuccess && Kind == AuroraPageKind.Web)
+            _ = FetchFaviconAsync();
+    }
+
+    private async Task FetchFaviconAsync()
+    {
+        try
+        {
+            const string script =
+                "(() => { try { const l = document.querySelector('link[rel~=\"icon\"], link[rel=\"shortcut icon\"]'); return l && l.href ? l.href : ''; } catch (e) { return ''; } })()";
+            var raw = await webView.CoreWebView2.ExecuteScriptAsync(script);
+            var href = JsonSerializer.Deserialize<string>(raw) ?? "";
+            if (string.IsNullOrWhiteSpace(href)
+                && Uri.TryCreate(webView.CoreWebView2.Source, UriKind.Absolute, out var pageUri))
+                href = pageUri.GetLeftPart(UriPartial.Authority) + "/favicon.ico";
+            if (!Uri.TryCreate(href, UriKind.Absolute, out var iconUri) || iconUri.Scheme is not ("http" or "https"))
+                return;
+            using var response = await HttpClient.GetAsync(iconUri);
+            if (!response.IsSuccessStatusCode)
+                return;
+            var data = await response.Content.ReadAsByteArrayAsync();
+            if (data.Length is 0 or > 512 * 1024)
+                return;
+            var image = new BitmapImage();
+            using (var stream = new MemoryStream(data))
+            {
+                image.BeginInit();
+                image.CacheOption = BitmapCacheOption.OnLoad;
+                image.StreamSource = stream;
+                image.EndInit();
+            }
+            image.Freeze();
+            await Application.Current.Dispatcher.BeginInvoke(() => Favicon = image);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException
+            or NotSupportedException or InvalidOperationException or System.Text.Json.JsonException or UriFormatException)
+        {
+        }
     }
 
     private void ShowErrorPage(string message)
@@ -331,24 +381,80 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
             if (action == "navigate" && root.TryGetProperty("text", out var textElement))
                 owner.NavigateFromOmnibox(textElement.GetString() ?? "");
             else if (action == "fetch" && id is not null && Uri.TryCreate(url, UriKind.Absolute, out var fetchUri))
-                _ = FetchAsync(id, fetchUri, false);
+            {
+                var method = root.TryGetProperty("method", out var methodElement) ? methodElement.GetString() : null;
+                string? body = root.TryGetProperty("body", out var bodyElement)
+                               && bodyElement.ValueKind == JsonValueKind.String ? bodyElement.GetString() : null;
+                Dictionary<string, string>? headers = null;
+                if (root.TryGetProperty("headers", out var headersElement) && headersElement.ValueKind == JsonValueKind.Object)
+                {
+                    headers = [];
+                    foreach (var property in headersElement.EnumerateObject())
+                        if (property.Value.ValueKind == JsonValueKind.String)
+                            headers[property.Name] = property.Value.GetString() ?? "";
+                }
+                _ = FetchAsync(id, fetchUri, method, headers, body, false);
+            }
             else if (action == "font" && id is not null && Uri.TryCreate(url, UriKind.Absolute, out var fontUri))
-                _ = FetchAsync(id, fontUri, true);
+                _ = FetchAsync(id, fontUri, null, null, null, true);
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException or KeyNotFoundException)
         {
         }
     }
 
-    private async Task FetchAsync(string id, Uri uri, bool binary)
+    private async Task FetchAsync(string id, Uri uri, string? method, Dictionary<string, string>? headers, string? body, bool binary)
     {
         Dictionary<string, object?> payload = new();
         try
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, uri);
+            using var request = new HttpRequestMessage(
+                string.IsNullOrEmpty(method) ? HttpMethod.Get : new HttpMethod(method), uri);
             request.Headers.UserAgent.ParseAdd(DownloadManager.UserAgent);
             request.Headers.Accept.ParseAdd(binary ? "*/*" : "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
             request.Headers.AcceptLanguage.ParseAdd("zh-CN,zh;q=0.9,en;q=0.8");
+            string? contentType = null;
+            if (headers is not null)
+            {
+                foreach (var (name, value) in headers)
+                {
+                    if (name.Equals("Content-Type", StringComparison.OrdinalIgnoreCase))
+                    {
+                        contentType = value;
+                        continue;
+                    }
+                    if (name.Equals("User-Agent", StringComparison.OrdinalIgnoreCase))
+                    {
+                        request.Headers.UserAgent.Clear();
+                        request.Headers.UserAgent.ParseAdd(value);
+                        continue;
+                    }
+                    if (name.Equals("Accept", StringComparison.OrdinalIgnoreCase))
+                    {
+                        request.Headers.Accept.Clear();
+                        request.Headers.Accept.ParseAdd(value);
+                        continue;
+                    }
+                    if (name.Equals("Accept-Language", StringComparison.OrdinalIgnoreCase))
+                    {
+                        request.Headers.AcceptLanguage.Clear();
+                        request.Headers.AcceptLanguage.ParseAdd(value);
+                        continue;
+                    }
+                    request.Headers.TryAddWithoutValidation(name, value);
+                }
+            }
+            if (body is not null)
+            {
+                try
+                {
+                    request.Content = new StringContent(body, Encoding.UTF8, contentType ?? "text/plain;charset=UTF-8");
+                }
+                catch (FormatException)
+                {
+                    request.Content = new StringContent(body, Encoding.UTF8);
+                }
+            }
             using var response = await HttpClient.SendAsync(request);
             var data = await response.Content.ReadAsByteArrayAsync();
             payload["status"] = (int)response.StatusCode;
@@ -360,7 +466,10 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
             }
             else
             {
-                payload["text"] = DecodeText(data);
+                string? charset = null;
+                if (response.Content.Headers.ContentType?.Parameters is { } parameters)
+                    charset = parameters.FirstOrDefault(p => p.Name.Equals("charset", StringComparison.OrdinalIgnoreCase))?.Value;
+                payload["text"] = DecodeText(data, charset);
             }
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException)
@@ -374,8 +483,18 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
         await webView.CoreWebView2.ExecuteScriptAsync(script);
     }
 
-    private static string DecodeText(byte[] data)
+    private static string DecodeText(byte[] data, string? charset = null)
     {
+        if (!string.IsNullOrWhiteSpace(charset))
+        {
+            try
+            {
+                return Encoding.GetEncoding(charset.Trim().Trim('"')).GetString(data);
+            }
+            catch (ArgumentException)
+            {
+            }
+        }
         try
         {
             return new UTF8Encoding(false, true).GetString(data);
