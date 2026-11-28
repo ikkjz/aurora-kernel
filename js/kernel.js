@@ -23,6 +23,7 @@
     matchReady: false,    // C++ 选择器匹配是否可用（P1c-2）
     layoutTreeReady: false, // C++ 盒树 / 块级布局是否可用（P2a，仅用于对照）
     layoutInlineReady: false, // C++ 行内布局是否可用（P2b，仅用于对照）
+    flexReady: false,     // C++ flex 布局是否可用（P2c-1，仅用于对照）
     error: '',
     instance: null,
     exports: null
@@ -722,6 +723,8 @@
             exports.aurora_layout_tree_ready() === 1;
           state.layoutInlineReady = typeof exports.aurora_layout_inline_ready === 'function' &&
             exports.aurora_layout_inline_ready() === 1;
+          state.flexReady = typeof exports.aurora_layout_flex_ready === 'function' &&
+            exports.aurora_layout_flex_ready() === 1;
           state.status = state.layoutReady ? 'ready' : 'js-fallback';
           notify();
           resolve(state);
@@ -827,8 +830,47 @@
     return isFinite(n) ? n : 0;
   }
 
-  // 把当前 DOM + 计算样式序列化为 ABI 输入；返回 null 表示无法序列化
-  function ltSerialize(doc, engine) {
+  // flex 归一化编码（与 aurora_layout_flex.h 的枚举一一对应）
+  var FLEX_META_SIZE = 40;
+  function ltFlexDirCode(d) {
+    switch (d) {
+      case 'row-reverse': return 1;
+      case 'column': return 2;
+      case 'column-reverse': return 3;
+      default: return 0;
+    }
+  }
+  function ltFlexWrapCode(w) {
+    if (w === 'wrap') return 1;
+    if (w === 'wrap-reverse') return 2;
+    return 0;
+  }
+  function ltFlexJustifyCode(j) {
+    switch (j) {
+      case 'center': return 1;
+      case 'flex-end': case 'end': return 2;
+      case 'space-between': return 3;
+      case 'space-around': return 4;
+      case 'space-evenly': return 5;
+      default: return 0;   // flex-start / start / 其它
+    }
+  }
+  function ltFlexAlignCode(a) {
+    switch (a) {
+      case 'center': return 2;
+      case 'flex-end': case 'end': return 3;
+      case 'stretch': case 'normal': return 0;
+      default: return 1;   // flex-start / baseline / start / 其它
+    }
+  }
+  function ltFlexAlignSelfCode(a) {
+    if (!a || a === 'auto') return 4;
+    return ltFlexAlignCode(a);
+  }
+
+  // 把当前 DOM + 计算样式序列化为 ABI 输入；返回 null 表示无法序列化。
+  // withFlex 为 true 时追加 AuroraFlexStyle 表（header.reserved2/3 挂接）。
+  function ltSerialize(doc, engine, withFlex) {
     if (!doc || !engine || !engine.viewport) return null;
     var rootEl = doc.documentElement || (doc.children && doc.children[0]);
     if (!rootEl) return null;
@@ -888,7 +930,12 @@
       };
     }
 
+    var flexOff = 0;
     var size = LT_HEADER_SIZE + count * LT_NODE_SIZE;
+    if (withFlex) {
+      flexOff = (size + 7) & ~7;
+      size = flexOff + count * FLEX_META_SIZE;
+    }
     var addr = arenaAlloc(size);
     if (!addr) return null;
     var mem = state.exports.memory;
@@ -901,8 +948,8 @@
     view.setUint32(addr + 12, 0, true);
     view.setFloat32(addr + 16, viewport.width, true);
     view.setFloat32(addr + 20, viewport.height, true);
-    view.setUint32(addr + 24, 0, true);
-    view.setUint32(addr + 28, 0, true);
+    view.setUint32(addr + 24, flexOff, true);   // reserved2：flex 样式表偏移
+    view.setUint32(addr + 28, withFlex ? count : 0, true); // reserved3：flex 样式表条数
 
     function putLen(p, L) {
       view.setUint8(p, L.kind);
@@ -957,6 +1004,30 @@
         view.setUint32(addr + LT_HEADER_SIZE + ks[q] * LT_NODE_SIZE + 8, ks[q + 1], true);
       }
     }
+    // flex 样式表：按节点 id 索引；文本节点保持全零
+    if (withFlex) {
+      for (var f = 0; f < count; f++) {
+        var fm = meta[f];
+        if (fm.isText) continue;
+        var st3 = fm.st;
+        var fp = addr + flexOff + f * FLEX_META_SIZE;
+        view.setUint8(fp + 0, ltFlexDirCode(st3.flexDirection));
+        view.setUint8(fp + 1, ltFlexWrapCode(st3.flexWrap));
+        view.setUint8(fp + 2, ltFlexJustifyCode(st3.justifyContent));
+        view.setUint8(fp + 3, ltFlexAlignCode(st3.alignItems || 'stretch'));
+        view.setUint8(fp + 4, ltFlexAlignSelfCode(st3.alignSelf));
+        view.setUint8(fp + 5, 0);
+        view.setUint8(fp + 6, 0);
+        view.setUint8(fp + 7, 0);
+        view.setFloat32(fp + 8, st3.flexGrow || 0, true);
+        view.setFloat32(fp + 12, st3.flexShrink != null ? st3.flexShrink : 1, true);
+        var basis = st3.flexBasis;
+        if (basis === 'content') basis = 'auto';   // JS 把 content 与 auto 同等对待
+        putLen(fp + 16, ltLength(basis, 'basis', st3, ctx));
+        putLen(fp + 24, ltLength(st3.rowGap, 'gap', st3, ctx));
+        putLen(fp + 32, ltLength(st3.columnGap, 'gap', st3, ctx));
+      }
+    }
     return { addr: addr, count: count, list: list };
   }
 
@@ -975,15 +1046,18 @@
 
     var written = ex.aurora_layout_tree(built.addr, outAddr, cap) >>> 0;
     if (!written || written > cap) return null;
+    return decodeBoxes(ex.memory, built.list, outAddr, written);
+  }
 
-    var mem = ex.memory;
+  // 解码 40 字节的 AuroraBox 数组
+  function decodeBoxes(mem, list, outAddr, written) {
     var view = new DataView(mem.buffer);
     var boxes = [];
     for (var i = 0; i < written; i++) {
       var p = outAddr + i * 40;
       var nodeId = view.getUint32(p, true);
       boxes.push({
-        node: nodeId === NONE_ID ? null : built.list[nodeId].el,
+        node: nodeId === NONE_ID ? null : list[nodeId].el,
         x: view.getFloat32(p + 4, true),
         y: view.getFloat32(p + 8, true),
         w: view.getFloat32(p + 12, true),
@@ -996,6 +1070,25 @@
       });
     }
     return { count: written, boxes: boxes };
+  }
+
+  // C++ flex 布局（P2c-1）；输入在 P2a 快照上追加 flex 样式表，
+  // 返回 { count, boxes }，null 表示不可用（调用方回退 JS）。
+  function layoutFlex(doc, engine) {
+    var ex = state.exports;
+    if (!ex || typeof ex.aurora_layout_flex !== 'function') return null;
+    if (!state.flexReady) return null;
+
+    var built = ltSerialize(doc, engine, true);
+    if (!built) return null;
+
+    var cap = built.count * 2 + 16;
+    var outAddr = arenaAlloc(cap * 40);
+    if (!outAddr) return null;
+
+    var written = ex.aurora_layout_flex(built.addr, outAddr, cap) >>> 0;
+    if (!written || written > cap) return null;
+    return decodeBoxes(ex.memory, built.list, outAddr, written);
   }
 
   /* ---------------- 行内布局桥（P2b-1） ---------------- */
@@ -1188,6 +1281,7 @@
         layoutReady: state.layoutReady,
         layoutTreeReady: state.layoutTreeReady,
         layoutInlineReady: state.layoutInlineReady,
+        flexReady: state.flexReady,
         cssReady: state.cssReady,
         mediaReady: state.mediaReady,
         selectorReady: state.selectorReady,
@@ -1213,6 +1307,8 @@
     layoutTree: layoutTree,
     /** C++ 行内布局（P2b 对照用）；输入为 Aurora.Layout.inlineSnapshot 的结果 */
     layoutInline: layoutInline,
+    /** C++ flex 布局（P2c-1 对照用）；返回 null 表示不可用 */
+    layoutFlex: layoutFlex,
     /** 线性内存视图：后续迁移布局时，JS 直接写入节点表 */
     memory: function () {
       if (!state.exports || !state.exports.memory) return null;
