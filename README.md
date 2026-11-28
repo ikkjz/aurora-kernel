@@ -84,7 +84,7 @@ AURORA_SNAPSHOT=/tmp/shot.png \
     ' style=' + s.style + ' layout=' + s.layout + ' paint=' + s.paint;
 })()
 ```
-
+ 
 ## 已知限制
 
 - 沙箱里的 `localStorage` / `sessionStorage` / `document.cookie` 已按 origin 分区并持久化，但仍不是真实 HTTP Cookie（不随请求发送），也拿不到站点已有的登录态
