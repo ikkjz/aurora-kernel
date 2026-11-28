@@ -1319,7 +1319,8 @@
   /* ---------------- P2b：行内布局快照（供 C++ 对照验证） ---------------- */
 
   // 把行内容器序列化为纯数据，交给 C++ 行内布局做对照。
-  // 只支持纯文本 + <br>；遇到行内链 / 原子盒 / 省略号时返回 null，由调用方回退。
+  // 支持纯文本、<br>、行内元素链（含左右间隙与 ranges）与原子盒；
+  // 省略号依赖逐字测量，遇到时返回 null 由调用方回退。
   function inlineSnapshot(box, ctx) {
     if (!box || !box.children || !box.lines) return null;
     const style = box.style;
@@ -1336,6 +1337,9 @@
     const items = [];
     const nodes = [];
     const nodeIds = new Map();
+    const inlineIds = new Map();
+    const inlineBoxes = [];
+    const chainFlat = [];
     let pool = '';
 
     function nodeId(node) {
@@ -1345,9 +1349,39 @@
       return id;
     }
 
-    function push(kind, st, text, node) {
+    // 行内盒登记：记录 ranges 需要的上下内边距 / 边框
+    function inlineId(ib) {
+      let id = inlineIds.get(ib);
+      if (id === undefined) {
+        id = inlineBoxes.length;
+        inlineIds.set(ib, id);
+        inlineBoxes.push({
+          box: ib,
+          paddingTop: ib.inlinePadding ? ib.inlinePadding.top : 0,
+          paddingBottom: ib.inlinePadding ? ib.inlinePadding.bottom : 0,
+          borderTop: ib.inlineBorder ? ib.inlineBorder.top : 0,
+          borderBottom: ib.inlineBorder ? ib.inlineBorder.bottom : 0
+        });
+      }
+      return id;
+    }
+
+    function pushChain(chainBoxes) {
+      const off = chainFlat.length;
+      for (let i = 0; i < chainBoxes.length; i++) chainFlat.push(inlineId(chainBoxes[i]));
+      return { off: off, count: chainBoxes.length };
+    }
+
+    function vaOf(st) {
+      if (st.verticalAlign === 'sub') return 1;
+      if (st.verticalAlign === 'super') return 2;
+      return 0;
+    }
+
+    function pushText(kind, st, text, node, chainBoxes) {
       const off = pool.length;
       pool += text;
+      const ch = pushChain(chainBoxes);
       items.push({
         kind: kind,
         nodeId: nodeId(node),
@@ -1357,40 +1391,102 @@
           : (kind === 0 ? measureText(text, st, ctx.mctx) : 0),
         lineHeight: st.lineHeight,
         fontSize: st.fontSize,
-        verticalAlign: st.verticalAlign === 'sub' ? 1 : st.verticalAlign === 'super' ? 2 : 0,
-        flags: st.whiteSpace === 'nowrap' ? 1 : 0
+        height: 0,
+        marginTop: 0,
+        marginBottom: 0,
+        baselineFromTop: 0,
+        baselineValid: false,
+        verticalAlign: vaOf(st),
+        flags: st.whiteSpace === 'nowrap' ? 1 : 0,
+        chainOff: ch.off,
+        chainCount: ch.count
       });
     }
 
-    // 递归收集：行内元素只有在左右间隙为 0 时才等价于纯文本（背景/边框只影响 ranges），
-    // 有 padding/border/margin 时交给调用方回退
-    function walk(container) {
+    function pushGap(st, width, chainBoxes) {
+      const ch = pushChain(chainBoxes);
+      items.push({
+        kind: 3,
+        nodeId: -1,
+        textOffset: pool.length,
+        textLength: 0,
+        width: width,
+        lineHeight: st.lineHeight,
+        fontSize: st.fontSize,
+        height: 0,
+        marginTop: 0,
+        marginBottom: 0,
+        baselineFromTop: 0,
+        baselineValid: false,
+        verticalAlign: vaOf(st),
+        flags: 0,
+        chainOff: ch.off,
+        chainCount: ch.count
+      });
+    }
+
+    function pushAtomic(child, chainBoxes) {
+      const cst = child.style;
+      const va = cst.verticalAlign;
+      const vcode = va === 'middle' ? 3
+        : (va === 'top' || va === 'text-top') ? 4
+          : (va === 'bottom' || va === 'text-bottom') ? 5 : 0;
+      const ch = pushChain(chainBoxes);
+      const baseValid = child._baselineFromTop != null;
+      items.push({
+        kind: 4,
+        nodeId: -1,
+        textOffset: pool.length,
+        textLength: 0,
+        width: child.w,
+        lineHeight: 0,
+        fontSize: 0,
+        height: child.h,
+        marginTop: child.margin ? child.margin.top : 0,
+        marginBottom: child.margin ? child.margin.bottom : 0,
+        baselineFromTop: baseValid ? child._baselineFromTop : 0,
+        baselineValid: baseValid,
+        verticalAlign: vcode,
+        flags: (cst.whiteSpace === 'nowrap' ? 1 : 0) | (baseValid ? 2 : 0),
+        chainOff: ch.off,
+        chainCount: ch.count
+      });
+    }
+
+    // 递归收集：行内链记录到每个 item 上，用于 ranges；原子盒读取已完成的盒几何
+    function walk(container, chainBoxes) {
       for (let i = 0; i < container.children.length; i++) {
         const child = container.children[i];
         if (child.type === 'text') {
           const tokens = tokenize(child.text, child.style);
           for (let k = 0; k < tokens.length; k++) {
             const tk = tokens[k];
-            if (tk.type === 'br') push(2, child.style, '', null);
-            else if (tk.type === 'space') push(1, child.style, ' ', child.node);
-            else push(0, child.style, tk.text, child.node);
+            if (tk.type === 'br') pushText(2, child.style, '', null, chainBoxes);
+            else if (tk.type === 'space') pushText(1, child.style, ' ', child.node, chainBoxes);
+            else pushText(0, child.style, tk.text, child.node, chainBoxes);
           }
         } else if (child.type === 'br') {
-          push(2, child.style, '', null);
+          pushText(2, child.style, '', null, chainBoxes);
         } else if (child.type === 'inline') {
           prepareInlineBox(child, ctx);
+          const inlineChain = chainBoxes.concat(child);
           const leftGap = child.inlineMargin.left + child.inlinePadding.left + child.inlineBorder.left;
           const rightGap = child.inlineMargin.right + child.inlinePadding.right + child.inlineBorder.right;
-          if (leftGap > 0 || rightGap > 0) return false;
-          if (!walk(child)) return false;
+          if (leftGap > 0) pushGap(child.style, leftGap, inlineChain);
+          if (!walk(child, inlineChain)) return false;
+          if (rightGap > 0) pushGap(child.style, rightGap, inlineChain);
+        } else if (child.type === 'inline-block' || child.type === 'image' ||
+                   child.type === 'control' || child.type === 'block' || child.type === 'flex' ||
+                   child.type === 'table' || child.type === 'grid') {
+          pushAtomic(child, chainBoxes);
         } else {
-          return false;   // 原子盒等暂不支持
+          return false;
         }
       }
       return true;
     }
 
-    if (!walk(box)) return null;
+    if (!walk(box, [])) return null;
 
     return {
       contentX: box.contentX,
@@ -1400,7 +1496,9 @@
       textAlign: textAlign,
       items: items,
       nodes: nodes,
-      pool: pool
+      pool: pool,
+      inlineBoxes: inlineBoxes,
+      chain: chainFlat
     };
   }
 
@@ -2504,6 +2602,8 @@
       for (let i = 0; i < box.lines.length; i++) {
         const line = box.lines[i];
         line.top += dy;
+        // baseline 是绝对坐标，随行盒一起平移；否则行内块被移动后基线会残留在原处
+        if (line.baseline != null) line.baseline += dy;
         for (let k = 0; k < line.fragments.length; k++) {
           const frag = line.fragments[k];
           frag.x += dx;

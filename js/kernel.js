@@ -1000,12 +1000,13 @@
 
   /* ---------------- 行内布局桥（P2b-1） ---------------- */
 
-  var LI_HEADER_SIZE = 36;
-  var LI_ITEM_SIZE = 28;
-  var LI_LINE_SIZE = 28;
-  var LI_FRAG_SIZE = 36;
+  var LI_HEADER_SIZE = 52;
+  var LI_ITEM_SIZE = 52;
+  var LI_LINE_SIZE = 36;
+  var LI_FRAG_SIZE = 40;
+  var LI_RANGE_SIZE = 20;
 
-  // C++ 行内布局：输入由 Aurora.Layout.inlineSnapshot 产出（纯文本），
+  // C++ 行内布局：输入由 Aurora.Layout.inlineSnapshot 产出，
   // 返回 { lines, contentBottom }；null 表示不可用（调用方回退 JS）。
   function layoutInline(snap) {
     var ex = state.exports;
@@ -1019,13 +1020,20 @@
     var count = items.length;
     var pool = snap.pool || '';
     var poolLen = pool.length;
+    var chain = snap.chain || [];
+    var chainLen = chain.length;
+    var inlineBoxes = snap.inlineBoxes || [];
+    var boxCount = inlineBoxes.length;
 
     var itemOff = LI_HEADER_SIZE;
     var textOff = itemOff + count * LI_ITEM_SIZE;
-    var inAddr = arenaAlloc(textOff + poolLen * 2);
+    var chainPoolOff = (textOff + poolLen * 2 + 3) & ~3;
+    var inlineBoxOff = (chainPoolOff + chainLen * 4 + 3) & ~3;
+    var inAddr = arenaAlloc(inlineBoxOff + boxCount * 16);
     if (!inAddr) return null;
 
-    var cap = 24 + (count + 1) * LI_LINE_SIZE + count * LI_FRAG_SIZE + 64;
+    var cap = 40 + (count + 1) * LI_LINE_SIZE + (count + 1) * LI_FRAG_SIZE +
+      (boxCount * (count + 1) + 8) * LI_RANGE_SIZE + 64;
     var outAddr = arenaAlloc(cap);
     if (!outAddr) return null;
 
@@ -1041,6 +1049,10 @@
     view.setUint16(inAddr + 32, snap.noWrap ? 1 : 0, true);
     view.setUint8(inAddr + 34, snap.textAlign || 0);
     view.setUint8(inAddr + 35, 0);
+    view.setUint32(inAddr + 36, chainPoolOff, true);
+    view.setUint32(inAddr + 40, chainLen, true);
+    view.setUint32(inAddr + 44, inlineBoxOff, true);
+    view.setUint32(inAddr + 48, boxCount, true);
 
     for (var i = 0; i < count; i++) {
       var it = items[i];
@@ -1055,10 +1067,27 @@
       view.setFloat32(p + 16, it.width, true);
       view.setFloat32(p + 20, it.lineHeight, true);
       view.setFloat32(p + 24, it.fontSize, true);
+      view.setFloat32(p + 28, it.height || 0, true);
+      view.setFloat32(p + 32, it.marginTop || 0, true);
+      view.setFloat32(p + 36, it.marginBottom || 0, true);
+      view.setFloat32(p + 40, it.baselineFromTop || 0, true);
+      view.setUint32(p + 44, it.chainOff || 0, true);
+      view.setUint32(p + 48, it.chainCount || 0, true);
     }
     // 文本池按 UTF-16 码元写入，偏移与 JS 字符串下标一致
     var u16 = new Uint16Array(mem.buffer, inAddr + textOff, poolLen);
     for (var c = 0; c < poolLen; c++) u16[c] = pool.charCodeAt(c);
+    // 行内链池与行内盒表
+    var u32 = new Uint32Array(mem.buffer, inAddr + chainPoolOff, chainLen);
+    for (var q = 0; q < chainLen; q++) u32[q] = chain[q];
+    for (var b = 0; b < boxCount; b++) {
+      var ib = inlineBoxes[b];
+      var bp = inAddr + inlineBoxOff + b * 16;
+      view.setFloat32(bp + 0, ib.paddingTop || 0, true);
+      view.setFloat32(bp + 4, ib.paddingBottom || 0, true);
+      view.setFloat32(bp + 8, ib.borderTop || 0, true);
+      view.setFloat32(bp + 12, ib.borderBottom || 0, true);
+    }
 
     var written = ex.aurora_layout_inline(inAddr, outAddr, cap) >>> 0;
     if (!written) return null;
@@ -1069,6 +1098,8 @@
     var fragCount = view.getUint32(outAddr + 8, true);
     var fragOff = view.getUint32(outAddr + 12, true);
     var contentBottom = view.getFloat32(outAddr + 16, true);
+    var rangeCount = view.getUint32(outAddr + 24, true);
+    var rangeOff = view.getUint32(outAddr + 28, true);
 
     var lines = [];
     for (var l = 0; l < lineCount; l++) {
@@ -1079,30 +1110,54 @@
         ascent: view.getFloat32(lp + 8, true),
         width: view.getFloat32(lp + 12, true),
         baseline: view.getFloat32(lp + 16, true),
-        fragments: []
+        fragments: [],
+        ranges: []
       };
       var first = view.getUint32(lp + 20, true);
       var fc = view.getUint32(lp + 24, true);
+      var firstRange = view.getUint32(lp + 28, true);
+      var rc = view.getUint32(lp + 32, true);
       for (var k = 0; k < fc; k++) {
         var fp = outAddr + fragOff + (first + k) * LI_FRAG_SIZE;
         var nid = view.getUint32(fp + 0, true);
         var toff = view.getUint32(fp + 4, true);
         var tlen = view.getUint32(fp + 8, true);
+        var itemIndex = view.getUint32(fp + 12, true);
         line.fragments.push({
-          kind: view.getUint8(fp + 12),
-          verticalAlign: view.getUint8(fp + 13),
+          kind: view.getUint8(fp + 16),
+          verticalAlign: view.getUint8(fp + 17),
+          itemIndex: itemIndex,
+          item: items[itemIndex] || null,
           node: nid === NONE_ID ? null : (snap.nodes[nid] || null),
           text: pool.substr(toff, tlen),
-          x: view.getFloat32(fp + 16, true),
-          y: view.getFloat32(fp + 20, true),
-          w: view.getFloat32(fp + 24, true),
-          ascent: view.getFloat32(fp + 28, true),
-          descent: view.getFloat32(fp + 32, true)
+          x: view.getFloat32(fp + 20, true),
+          y: view.getFloat32(fp + 24, true),
+          w: view.getFloat32(fp + 28, true),
+          ascent: view.getFloat32(fp + 32, true),
+          descent: view.getFloat32(fp + 36, true)
+        });
+      }
+      for (var r = 0; r < rc; r++) {
+        var rp = outAddr + rangeOff + (firstRange + r) * LI_RANGE_SIZE;
+        var boxId = view.getUint32(rp + 0, true);
+        line.ranges.push({
+          box: (inlineBoxes[boxId] && inlineBoxes[boxId].box) || null,
+          boxId: boxId,
+          x: view.getFloat32(rp + 4, true),
+          y: view.getFloat32(rp + 8, true),
+          w: view.getFloat32(rp + 12, true),
+          h: view.getFloat32(rp + 16, true)
         });
       }
       lines.push(line);
     }
-    return { lineCount: lineCount, fragCount: fragCount, contentBottom: contentBottom, lines: lines };
+    return {
+      lineCount: lineCount,
+      fragCount: fragCount,
+      rangeCount: rangeCount,
+      contentBottom: contentBottom,
+      lines: lines
+    };
   }
 
   global.AuroraKernel = {
