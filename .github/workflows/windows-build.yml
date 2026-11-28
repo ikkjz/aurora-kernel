@@ -1,0 +1,81 @@
+name: Windows Build
+
+on:
+  push:
+    branches: [main, feature/windows-app]
+    paths:
+      - "winapp/**"
+      - "index.html"
+      - "css/**"
+      - "js/**"
+      - "assets/**"
+      - ".github/workflows/windows-build.yml"
+  pull_request:
+    paths:
+      - "winapp/**"
+      - "index.html"
+      - "css/**"
+      - "js/**"
+      - "assets/**"
+      - ".github/workflows/windows-build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Check web scripts
+        shell: pwsh
+        run: |
+          Get-ChildItem js/*.js | ForEach-Object {
+            node --check $_.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Restore packages
+        run: dotnet restore winapp/Aurora.Windows.csproj -r win-x64
+
+      - name: Build
+        run: dotnet build winapp/Aurora.Windows.csproj -c Release -r win-x64 --no-restore
+
+      - name: Publish self-contained app
+        run: >
+          dotnet publish winapp/Aurora.Windows.csproj -c Release -r win-x64 --self-contained true
+          --no-restore -o dist/windows-x64 -p:DebugType=None
+
+      - name: Verify app files
+        shell: pwsh
+        run: |
+          $required = @(
+            "dist/windows-x64/Aurora.exe",
+            "dist/windows-x64/web/index.html",
+            "dist/windows-x64/web/js/engine.js",
+            "dist/windows-x64/web/assets/aurora-logo.png"
+          )
+          foreach ($file in $required) {
+            if (!(Test-Path $file)) { throw "Missing build output: $file" }
+          }
+
+      - name: Package ZIP
+        shell: pwsh
+        run: Compress-Archive -Path dist/windows-x64/* -DestinationPath dist/Aurora-Windows-x64.zip -Force
+
+      - name: Upload application artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Aurora-Windows-x64
+          path: dist/Aurora-Windows-x64.zip
+          if-no-files-found: error
+          retention-days: 30

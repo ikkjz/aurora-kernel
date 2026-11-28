@@ -2,7 +2,7 @@ English | [简体中文](README.md)
 
 # Aurora Engine
 
-A browser engine written from scratch in plain JavaScript, plus a thin macOS WKWebView shell. It does **not** use the system browser's layout engine — HTML parsing, CSS cascade, the box model, layout and painting are all implemented here, and the result is drawn onto a Canvas frame by frame.
+A browser engine written from scratch in plain JavaScript, plus native macOS (WKWebView) and Windows (WPF + WebView2) shells. It does **not** use the system browser's layout engine — HTML parsing, CSS cascade, the box model, layout and painting are all implemented here, and the result is drawn onto a Canvas frame by frame.
 
 > Goal: take a browser engine apart, explain it clearly, and write it down. Code comments are in Chinese; contributions of any language are welcome.
 
@@ -30,6 +30,8 @@ js/layout.js                 Box tree and layout (block/inline/float/Flex/Grid/t
 js/paint.js                  Canvas painting
 macapp/main.swift            macOS shell (Cocoa + WebKit, native fetch/font bridge)
 macapp/build.sh              One-command .app build
+winapp/MainWindow.xaml        Windows shell (WPF + WebView2, tabs and downloads)
+winapp/BrowserTab.cs          Tabs, virtual host mapping and native fetch/font bridge
 ```
 
 Load pipeline:
@@ -41,12 +43,25 @@ Load pipeline:
 
 ## Build & Run
 
+### macOS
+
 Requirements: macOS 11+, Xcode Command Line Tools (provides `xcrun swiftc`).
 
 ```bash
 ./macapp/build.sh          # produces dist/Aurora.app
 open dist/Aurora.app
 ```
+
+### Windows
+
+Requirements: Windows 10/11 x64, .NET 8 SDK, Microsoft Edge WebView2 Runtime.
+
+```powershell
+dotnet publish winapp/Aurora.Windows.csproj -c Release -r win-x64 --self-contained true -o dist/windows-x64
+.\dist\windows-x64\Aurora.exe
+```
+
+Pushes to `feature/windows-app` or `main` run GitHub Actions on a Windows Runner and upload an `Aurora-Windows-x64` archive. The **Windows Build** workflow can also be started manually from the repository's **Actions** page.
 
 ## Self-test & Profiling Probes
 
@@ -75,7 +90,7 @@ AURORA_SNAPSHOT=/tmp/shot.png \
 - Sandboxed `localStorage` / `sessionStorage` / `document.cookie` are now partitioned per origin and persisted, but they are still not real HTTP cookies (never sent with requests) and cannot read a site's existing login state
 - Modern CSS is not fully covered (container queries, `@keyframes` animations, parts of Grid, …); `:has()`, `text-overflow: ellipsis`, `position: sticky` and `transition` are supported
 - No multi-process or per-tab isolation: all tabs share one Canvas and one main thread
-- Only the macOS shell exists; the engine itself is plain JS and could be ported to other hosts
+- The Windows shell requires WebView2 Runtime; downloads, menu details and window effects may differ slightly between macOS and Windows
 
 ## Contributing
 
