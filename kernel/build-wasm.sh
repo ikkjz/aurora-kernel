@@ -33,6 +33,16 @@ find_zig() {
     command -v zig
     return 0
   fi
+  # PyPI 的 ziglang 包（国内可用清华镜像安装：pip install ziglang）
+  for py in python3 python; do
+    if command -v "$py" >/dev/null 2>&1; then
+      p=$("$py" -c 'import os,ziglang;print(os.path.join(os.path.dirname(ziglang.__file__),"zig"))' 2>/dev/null || true)
+      if [ -n "$p" ] && [ -x "$p" ]; then
+        echo "$p"
+        return 0
+      fi
+    fi
+  done
   return 1
 }
 
@@ -40,6 +50,7 @@ EXPORTS=(
   --export=aurora_kernel_version
   --export=aurora_self_check
   --export=aurora_layout
+  --export=aurora_layout_ready
   --export=aurora_record_display_list
 )
 

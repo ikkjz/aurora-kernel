@@ -31,6 +31,11 @@ uint32_t aurora_layout(const AuroraLayoutInput* input,
   return 0;
 }
 
+int aurora_layout_ready(void) {
+  // P0 骨架：布局尚未迁移，JS 侧据此继续使用自带布局
+  return 0;
+}
+
 uint32_t aurora_record_display_list(const AuroraLayoutInput* input,
                                     const AuroraBox* boxes,
                                     uint32_t boxCount,

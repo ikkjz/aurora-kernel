@@ -44,10 +44,31 @@
     return '';
   }
 
+  // 读取包内 wasm：自定义协议下 XHR 的 status 恒为 0，因此只校验数据本身
+  function readWasm(url) {
+    return new Promise(function (resolve, reject) {
+      var xhr = new XMLHttpRequest();
+      xhr.open('GET', url, true);
+      xhr.responseType = 'arraybuffer';
+      xhr.onload = function () {
+        var buf = xhr.response;
+        if (!buf || buf.byteLength < 8) { reject(new Error('wasm 为空')); return; }
+        var head = new Uint8Array(buf, 0, 4);
+        if (head[0] !== 0x00 || head[1] !== 0x61 || head[2] !== 0x73 || head[3] !== 0x6d) {
+          reject(new Error('wasm 魔数不符'));
+          return;
+        }
+        resolve(buf);
+      };
+      xhr.onerror = function () { reject(new Error('wasm 请求失败')); };
+      xhr.send();
+    });
+  }
+
   function load() {
     if (loading) return loading;
     loading = new Promise(function (resolve) {
-      if (typeof WebAssembly !== 'object' || typeof fetch !== 'function') {
+      if (typeof WebAssembly !== 'object' || typeof XMLHttpRequest !== 'function') {
         state.status = 'unsupported';
         notify();
         resolve(state);
@@ -55,11 +76,7 @@
       }
       state.status = 'loading';
       notify();
-      fetch(WASM_URL, { cache: 'no-store' })
-        .then(function (res) {
-          if (!res.ok) throw new Error('HTTP ' + res.status);
-          return res.arrayBuffer();
-        })
+      readWasm(WASM_URL)
         .then(function (buffer) {
           return WebAssembly.instantiate(buffer, {});
         })
@@ -76,8 +93,9 @@
           state.instance = result.instance;
           state.exports = exports;
           state.version = version;
-          state.layoutReady = typeof exports.aurora_layout === 'function';
-          // P0：布局尚未迁移，标记为 js-fallback，保证后端信息真实
+          // 仅当 C++ 侧显式报告布局就绪（P0 返回 0）才切换后端
+          state.layoutReady = typeof exports.aurora_layout_ready === 'function' &&
+            exports.aurora_layout_ready() === 1;
           state.status = state.layoutReady ? 'ready' : 'js-fallback';
           notify();
           resolve(state);

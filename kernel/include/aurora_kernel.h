@@ -88,6 +88,9 @@ uint32_t aurora_layout(const AuroraLayoutInput* input,
                        AuroraBox* outBoxes,
                        uint32_t outCapacity);
 
+// 布局能力就绪标志：1 表示 C++ 布局已可用，JS 才切换后端；P0 返回 0
+int aurora_layout_ready(void);
+
 // 绘制指令生成：返回写入指令数；0 表示未实现
 uint32_t aurora_record_display_list(const AuroraLayoutInput* input,
                                     const AuroraBox* boxes,
