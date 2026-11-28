@@ -7,7 +7,22 @@
   const INLINE_TYPES = { text: 1, inline: 1, 'inline-block': 1, image: 1, control: 1, br: 1 };
   const CJK_RE = /[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef\u3040-\u30ff\uac00-\ud7af]/;
 
-  function isInlineLevel(box) { return !!INLINE_TYPES[box.type]; }
+  function isInlineLevel(box) {
+    // 文本节点盒与匿名盒没有独立的 display（文本盒继承了父级的 display），
+    // 这类盒子一律按 type 判定，否则会把文本误判为块级，导致行内排版崩塌。
+    if (!box.element || box.anonymous) return !!INLINE_TYPES[box.type];
+    // 元素盒以 computed display 为准：display:block / list-item / flex 等的
+    // img / input 等替换元素应参与块级布局，这样其百分比高度才能拿到包含块的
+    // 确定高度（修复 display:block 图片 height:100% 被解析成 0、object-fit 无盒可填）。
+    const d = box.style && box.style.display;
+    if (d === 'inline' || d === 'inline-block' || d === 'inline-flex' ||
+        d === 'inline-grid' || d === 'inline-table') return true;
+    if (d === 'block' || d === 'list-item' || d === 'flex' || d === 'grid' ||
+        d === 'table' || d === 'table-row' || d === 'table-cell' ||
+        d === 'table-row-group') return false;
+    // 未识别的 display 回退到 type 判定，保持既有行为，降低回归风险
+    return !!INLINE_TYPES[box.type];
+  }
 
   function fontString(style) {
     return (style.fontStyle || 'normal') + ' ' + (style.fontWeight || 400) + ' ' +
