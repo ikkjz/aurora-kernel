@@ -18,6 +18,7 @@ public partial class MainWindow : Window
     private BrowserTab? activeTab;
     private bool updatingAddress;
     private bool restoringSession;
+    private int navigationGeneration;
 
     public MainWindow()
     {
@@ -160,7 +161,7 @@ public partial class MainWindow : Window
         ScheduleSessionSave();
     }
 
-    private void CloseActiveTab()
+    public void CloseActiveTab()
     {
         if (activeTab is not null)
             CloseTab(activeTab);
@@ -206,8 +207,11 @@ public partial class MainWindow : Window
         ProgressFill.Width = ProgressTrack.Width * Math.Clamp(activeTab.Progress, 0, 1);
     }
 
-    private void NavigateFromOmnibox(string input)
+    private void NavigateFromOmnibox(string input) => _ = NavigateFromOmniboxAsync(input);
+
+    private async Task NavigateFromOmniboxAsync(string input)
     {
+        var generation = ++navigationGeneration;
         var uri = UrlResolver.Resolve(input);
         if (uri is null)
             return;
@@ -215,18 +219,38 @@ public partial class MainWindow : Window
         if (activeTab is null || activeTab.Kind != desiredKind)
         {
             var previous = activeTab;
-            _ = CreateTabAsync(uri).ContinueWith(task =>
+            BrowserTab? created = null;
+            try
             {
-                if (task.IsCompletedSuccessfully && previous is not null)
-                    CloseTab(previous);
-            }, TaskScheduler.FromCurrentSynchronizationContext());
+                created = await CreateTabAsync(uri, false);
+            }
+            catch (Exception ex)
+            {
+                ShowToast("无法打开标签页：" + ex.Message);
+                return;
+            }
+            if (generation != navigationGeneration)
+            {
+                CloseTab(created);
+                return;
+            }
+            ActivateTab(created);
+            if (previous is not null && tabs.Contains(previous))
+                CloseTab(previous);
+            FocusContent();
             return;
         }
         activeTab.Navigate(uri);
         FocusContent();
     }
 
-    private void FocusAddress()
+    public async Task NewTabAndFocusAsync()
+    {
+        await CreateTabAsync();
+        FocusAddress();
+    }
+
+    public void FocusAddress()
     {
         AddressBox.Focus();
         AddressBox.SelectAll();
@@ -267,7 +291,7 @@ public partial class MainWindow : Window
         if (tabs.Count == 0)
             return;
         var index = activeTab is null ? 0 : tabs.IndexOf(activeTab);
-        var bounds = WindowState == WindowState.Maximized ? RestoreBounds : new Rect(Left, Top, Width, Height);
+        var bounds = WindowState == WindowState.Normal ? new Rect(Left, Top, Width, Height) : RestoreBounds;
         try
         {
             SessionStore.Save(new SessionSnapshot
@@ -363,7 +387,7 @@ public partial class MainWindow : Window
 
     private void DevTools_Click(object sender, RoutedEventArgs e) => activeTab?.OpenDevTools();
 
-    private void FindInPage()
+    public void FindInPage()
     {
         if (activeTab is null)
             return;

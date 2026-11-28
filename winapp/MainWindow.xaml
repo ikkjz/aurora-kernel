@@ -5,7 +5,7 @@
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
         mc:Ignorable="d"
-        Title="Aurora" Width="1380" Height="920" MinWidth="900" MinHeight="600"
+        Title="Aurora" Icon="/Assets/Aurora.ico" Width="1380" Height="920" MinWidth="900" MinHeight="600"
         WindowStartupLocation="CenterScreen" Background="#F8F9FB"
         FontFamily="Segoe UI" Foreground="#242A35"
         Loaded="Window_Loaded" Closing="Window_Closing" StateChanged="Window_StateChanged">

@@ -19,6 +19,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Resource Include="Assets\Aurora.ico" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Content Include="..\index.html" Link="web\index.html" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="..\css\**\*.*" Link="web\css\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="..\js\**\*.*" Link="web\js\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />

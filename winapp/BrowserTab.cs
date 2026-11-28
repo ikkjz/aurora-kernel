@@ -19,6 +19,7 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
     private readonly WebView2 webView = new();
     private string? lastRequestedUrl;
     private bool showingErrorPage;
+    private bool loadingErrorPage;
     private bool isActive;
     private bool isLoading;
     private double progress;
@@ -131,6 +132,7 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
         core.DownloadStarting += Core_DownloadStarting;
         core.WebMessageReceived += Core_WebMessageReceived;
         core.ProcessFailed += Core_ProcessFailed;
+        webView.AcceleratorKeyPressed += WebView_AcceleratorKeyPressed;
     }
 
     public void Navigate(Uri uri)
@@ -194,8 +196,12 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
 
     private void Core_NavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
     {
-        if (showingErrorPage)
+        if (loadingErrorPage)
+        {
+            loadingErrorPage = false;
             return;
+        }
+        showingErrorPage = false;
         if (Uri.TryCreate(e.Uri, UriKind.Absolute, out var uri)
             && uri.Scheme is "mailto" or "tel" or "ms-settings" or "ms-windows-store")
         {
@@ -260,6 +266,8 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
     {
         IsLoading = false;
         Progress = e.IsSuccess ? 1 : 0;
+        if (e.IsSuccess && showingErrorPage)
+            loadingErrorPage = false;
         if (!e.IsSuccess && !showingErrorPage)
             ShowErrorPage(e.WebErrorStatus.ToString());
         NotifyChanged();
@@ -270,6 +278,7 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
     private void ShowErrorPage(string message)
     {
         showingErrorPage = true;
+        loadingErrorPage = true;
         var failedUrl = lastRequestedUrl ?? "";
         var html = $$"""
             <!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
@@ -293,12 +302,12 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
 
     private void Core_DownloadStarting(object? sender, CoreWebView2DownloadStartingEventArgs e)
     {
-        e.ResultPath = DownloadManager.GetUniquePath(e.DownloadOperation.SuggestedFilename);
+        e.ResultFilePath = DownloadManager.GetUniquePath(e.DownloadOperation.SuggestedFilename);
         var operation = e.DownloadOperation;
         operation.StateChanged += (_, _) =>
         {
             if (operation.State == CoreWebView2DownloadState.Completed)
-                owner.ShowToast("已下载：" + Path.GetFileName(e.ResultPath));
+                owner.ShowToast("已下载：" + Path.GetFileName(e.ResultFilePath));
             else if (operation.State == CoreWebView2DownloadState.Interrupted)
                 owner.ShowToast("下载失败");
         };
@@ -385,6 +394,74 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
     {
         if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited)
             webView.CoreWebView2.Reload();
+    }
+
+    private void WebView_AcceleratorKeyPressed(object? sender, CoreWebView2AcceleratorKeyPressedEventArgs e)
+    {
+        if (e.KeyEventKind != CoreWebView2KeyEventKind.KeyDown)
+            return;
+        const uint left = 0x25, right = 0x27, t = 0x54, w = 0x57, l = 0x4C, r = 0x52;
+        const uint f = 0x46, i = 0x49, zero = 0x30, plus = 0xBB, minus = 0xBD, f5 = 0x74, f12 = 0x7B;
+        var key = (uint)e.VirtualKey;
+        var control = (e.KeyModifiers & CoreWebView2KeyModifiers.ControlKey) != 0;
+        var alt = (e.KeyModifiers & CoreWebView2KeyModifiers.AltKey) != 0;
+        var shift = (e.KeyModifiers & CoreWebView2KeyModifiers.ShiftKey) != 0;
+
+        if (key == f12 || (control && shift && key == i))
+        {
+            OpenDevTools();
+            e.Handled = true;
+        }
+        else if (control && key == t)
+        {
+            _ = owner.NewTabAndFocusAsync();
+            e.Handled = true;
+        }
+        else if (control && key == w)
+        {
+            owner.CloseActiveTab();
+            e.Handled = true;
+        }
+        else if (control && key == l)
+        {
+            owner.FocusAddress();
+            e.Handled = true;
+        }
+        else if ((control && key == r) || key == f5)
+        {
+            Reload();
+            e.Handled = true;
+        }
+        else if (alt && key == left)
+        {
+            GoBack();
+            e.Handled = true;
+        }
+        else if (alt && key == right)
+        {
+            GoForward();
+            e.Handled = true;
+        }
+        else if (control && key == f)
+        {
+            owner.FindInPage();
+            e.Handled = true;
+        }
+        else if (control && key is plus or 0x6B)
+        {
+            _ = SetZoomAsync(ZoomFactor + 0.1);
+            e.Handled = true;
+        }
+        else if (control && key is minus or 0x6D)
+        {
+            _ = SetZoomAsync(ZoomFactor - 0.1);
+            e.Handled = true;
+        }
+        else if (control && key == zero)
+        {
+            _ = ResetZoomAsync();
+            e.Handled = true;
+        }
     }
 
     private static void OpenExternal(Uri uri)
