@@ -146,6 +146,8 @@ final class BrowserViewController: UIViewController {
         config.allowsInlineMediaPlayback = true
 
         if aurora {
+            // 起始页以 file:// 加载，允许页内读取同目录资源（wasm 等）
+            config.preferences.setValue(true, forKey: "allowFileAccessFromFileURLs")
             config.userContentController.add(WeakScriptHandler(self), name: "auroraShell")
             config.userContentController.addUserScript(
                 WKUserScript(source: IOSScripts.shellBridge, injectionTime: .atDocumentStart, forMainFrameOnly: true)
