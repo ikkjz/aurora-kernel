@@ -622,7 +622,7 @@
     return true;
   }
 
-  function matches(el, selector, state) {
+  function matchesJs(el, selector, state) {
     if (!el || el.nodeType !== 1) return false;
     const parts = selector.parts;
     function walk(node, idx) {
@@ -651,10 +651,60 @@
     return walk(el, parts.length - 1);
   }
 
+  /* ---------------- C++ 匹配（P1c-2）：每次样式计算前准备快照 ---------------- */
+
+  let matchCtx = null;
+
+  /**
+   * 为一次样式计算准备 DOM 快照与选择器地址表。
+   * 失败或未启用时清空上下文，后续 matches 自动走 JS。
+   */
+  function prepare(doc, rules, state) {
+    matchCtx = null;
+    const kernel = global.AuroraKernel;
+    if (!kernel || !kernel.domBuild || !kernel.selectorSerialize || !kernel.selectorMatches) {
+      return false;
+    }
+    if (global.AURORA_SELECTOR_BACKEND === 'js') return false;
+
+    const snap = kernel.domBuild(doc, state);
+    if (!snap) return false;
+
+    const map = new Map();
+    for (let i = 0; i < rules.length; i++) {
+      const sels = rules[i].selectors;
+      if (!sels) continue;
+      for (let k = 0; k < sels.length; k++) {
+        const sel = sels[k];
+        if (!sel || !sel.text || map.has(sel)) continue;
+        const addrs = kernel.selectorSerialize(sel.text);
+        if (!addrs || addrs.length !== 1) return false;
+        map.set(sel, addrs[0]);
+      }
+    }
+
+    matchCtx = { addr: snap.addr, ids: snap.ids, map: map, state: state };
+    return true;
+  }
+
+  /* 优先走 C++ 匹配，无法判定时回退到 JS */
+  function matches(el, selector, state) {
+    if (matchCtx && state === matchCtx.state && el && el.nodeType === 1) {
+      const id = matchCtx.ids.get(el);
+      const addr = matchCtx.map.get(selector);
+      if (id !== undefined && addr) {
+        const r = global.AuroraKernel.selectorMatches(matchCtx.addr, id, addr);
+        if (r !== null) return r;
+      }
+    }
+    return matchesJs(el, selector, state);
+  }
+
   global.Aurora.Selector = {
     parseSelector: parseSelector,
     parseList: parseList,
     matches: matches,
+    prepare: prepare,
     matchCompound: matchCompound
   };
 })(window);

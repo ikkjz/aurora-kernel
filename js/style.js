@@ -1312,6 +1312,11 @@
       })
     };
 
+    // 把 DOM 与选择器快照进 wasm，让样式匹配优先走 C++（失败自动回退）
+    if (global.Aurora.Selector && global.Aurora.Selector.prepare) {
+      global.Aurora.Selector.prepare(doc, rules, ctx.state);
+    }
+
     let nodeCount = 0;
     let ruleCount = rules.length;
     // 记录带过渡的元素，供引擎在样式重算后做过渡动画（避免动画期全量遍历 DOM）

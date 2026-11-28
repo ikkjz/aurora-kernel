@@ -20,6 +20,7 @@
     cssReady: false,     // C++ CSS 解析是否可用（P1a）
     mediaReady: false,   // C++ 媒体查询求值是否可用（P1b）
     selectorReady: false, // C++ 选择器解析是否可用（P1c）
+    matchReady: false,    // C++ 选择器匹配是否可用（P1c-2）
     error: '',
     instance: null,
     exports: null
@@ -366,6 +367,295 @@
     return null;
   }
 
+  /* ---------------- 选择器匹配桥（P1c-2） ---------------- */
+
+  // 快照 / 选择器记录的持久区：与 CSS 临时区错开 4MB，避免互相覆盖
+  var arenaStart = 0;
+  var arenaPos = 0;
+
+  function arenaBaseAddr() {
+    if (!arenaStart) arenaStart = (cssBasePtr() + 4194304 + 15) & ~15;
+    return arenaStart;
+  }
+
+  function arenaAlloc(size) {
+    var ex = state.exports;
+    var mem = ex && ex.memory;
+    if (!mem) return 0;
+    var addr = arenaBaseAddr() + arenaPos;
+    var need = addr + size;
+    if (mem.buffer.byteLength < need) {
+      var pages = Math.ceil((need - mem.buffer.byteLength) / 65536);
+      try { mem.grow(pages); } catch (e) { return 0; }
+    }
+    arenaPos += (size + 7) & ~7;
+    return addr;
+  }
+
+  function arenaReset() { arenaPos = 0; }
+
+  var NONE_ID = 0xFFFFFFFF;
+
+  // 把 DOM 快照成扁平节点表；返回 { addr, count, ids: Map<element, id> }
+  function domBuild(doc, engineState) {
+    var ex = state.exports;
+    var mem = ex && ex.memory;
+    if (!mem || !doc) return null;
+    var rootEl = doc.documentElement || (doc.children && doc.children[0]);
+    if (!rootEl) return null;
+
+    arenaReset();
+
+    // 1) 广度优先收集节点，父节点先于子节点编号
+    var nodes = [];
+    var ids = new Map();
+    nodes.push({ el: doc, parent: -1, kids: [] });
+    ids.set(doc, 0);
+    var queue = [{ el: rootEl, parent: 0 }];
+    var qi = 0;
+    while (qi < queue.length) {
+      var item = queue[qi++];
+      var id = nodes.length;
+      nodes.push({ el: item.el, parent: item.parent, kids: [] });
+      ids.set(item.el, id);
+      nodes[item.parent].kids.push(id);
+      var kids = item.el.children || [];
+      for (var k = 0; k < kids.length; k++) queue.push({ el: kids[k], parent: id });
+    }
+
+    var count = nodes.length;
+    var attrTotal = 0;
+    var strChunks = [];
+    var strTotal = 0;
+
+    function addStr(s) {
+      var b = utf8Encode(String(s == null ? '' : s));
+      var off = strTotal;
+      if (b.length) { strChunks.push(b); strTotal += b.length; }
+      return { off: off, len: b.length };
+    }
+
+    // 2) 预计算每个节点所需的字符串 / 属性
+    var meta = new Array(count);
+    for (var i = 0; i < count; i++) {
+      var node = nodes[i];
+      var el = node.el;
+      var type = el.nodeType || 0;
+      var m = { type: type, attrs: [], tag: null, cls: null, empty: 0, checked: 2 };
+      if (type === 1) {
+        m.tag = addStr(el.tagName || '');
+        var classes = el.classes || [];
+        m.cls = addStr(classes.length ? ' ' + classes.join(' ') + ' ' : '');
+        var attrs = el.attributes || {};
+        for (var name in attrs) {
+          if (!Object.prototype.hasOwnProperty.call(attrs, name)) continue;
+          m.attrs.push({ name: addStr(name), value: addStr(attrs[name]) });
+        }
+        attrTotal += m.attrs.length;
+        var empty = 1;
+        var kids2 = el.children || [];
+        for (var c = 0; c < kids2.length; c++) {
+          var child = kids2[c];
+          if (child.nodeType === 1) { empty = 0; break; }
+          if (child.nodeType === 3 && child.data && child.data.length) { empty = 0; break; }
+        }
+        m.empty = empty;
+        m.checked = el._checked != null ? (el._checked ? 1 : 0) : 2;
+      }
+      meta[i] = m;
+    }
+
+    // 3) 兄弟序号 / 同标签序号
+    var sibIndex = new Uint32Array(count);
+    var sibCount = new Uint32Array(count);
+    var typeIndex = new Uint32Array(count);
+    var typeCount = new Uint32Array(count);
+    for (var p = 0; p < count; p++) {
+      var kids3 = nodes[p].kids;
+      var elementTotal = 0;
+      var typeMap = Object.create(null);
+      for (var q = 0; q < kids3.length; q++) {
+        var kn = nodes[kids3[q]].el;
+        if (kn.nodeType !== 1) continue;
+        elementTotal++;
+        var tag = kn.tagName || '';
+        typeMap[tag] = (typeMap[tag] || 0) + 1;
+      }
+      var ei = 0;
+      var tSeen = Object.create(null);
+      for (var r = 0; r < kids3.length; r++) {
+        var kidId = kids3[r];
+        var kel = nodes[kidId].el;
+        if (kel.nodeType !== 1) continue;
+        ei++;
+        sibIndex[kidId] = ei;
+        sibCount[kidId] = elementTotal;
+        var ktag = kel.tagName || '';
+        tSeen[ktag] = (tSeen[ktag] || 0) + 1;
+        typeIndex[kidId] = tSeen[ktag];
+        typeCount[kidId] = typeMap[ktag];
+      }
+    }
+
+    // 4) 写入内存
+    var HEADER = 32;
+    var NODE = 64;
+    var ATTR = 16;
+    var nodeOff = HEADER;
+    var attrOff = nodeOff + count * NODE;
+    var strOff = attrOff + attrTotal * ATTR;
+    var hoverOff = (strOff + strTotal + 7) & ~7;
+
+    var hoverList = [];
+    if (engineState && engineState.hover && engineState.hover.forEach) {
+      engineState.hover.forEach(function (el) {
+        var id = ids.get(el);
+        if (id !== undefined) hoverList.push(id);
+      });
+    }
+
+    var total = hoverOff + hoverList.length * 4;
+    var addr = arenaAlloc(total);
+    if (!addr) return null;
+
+    var heap = new Uint8Array(mem.buffer);
+    var view = new DataView(mem.buffer);
+
+    var strBase = strOff;
+    // 写入字符串区
+    var so = 0;
+    for (var s = 0; s < strChunks.length; s++) {
+      heap.set(strChunks[s], addr + strBase + so);
+      so += strChunks[s].length;
+    }
+
+    // 字符串偏移都是「相对 domPtr」
+    for (var t = 0; t < count; t++) {
+      meta[t].tagOff = strBase + (meta[t].tag ? meta[t].tag.off : 0);
+      meta[t].tagLen = meta[t].tag ? meta[t].tag.len : 0;
+      meta[t].clsOff = strBase + (meta[t].cls ? meta[t].cls.off : 0);
+      meta[t].clsLen = meta[t].cls ? meta[t].cls.len : 0;
+      var alist = meta[t].attrs;
+      meta[t].attrStart = attrOff + (t === 0 ? 0 : meta[t - 1].attrNext);
+      meta[t].attrNext = (t === 0 ? 0 : meta[t - 1].attrNext) + alist.length;
+    }
+
+    // 属性表
+    var ai = 0;
+    for (var u = 0; u < count; u++) {
+      var lst = meta[u].attrs;
+      for (var v = 0; v < lst.length; v++) {
+        var at = attrOff + ai * ATTR;
+        view.setUint32(addr + at, strBase + lst[v].name.off, true);
+        view.setUint32(addr + at + 4, lst[v].name.len, true);
+        view.setUint32(addr + at + 8, strBase + lst[v].value.off, true);
+        view.setUint32(addr + at + 12, lst[v].value.len, true);
+        ai++;
+      }
+    }
+
+    // 节点表
+    var focusId = engineState && engineState.focus ? ids.get(engineState.focus) : undefined;
+    var activeId = engineState && engineState.active ? ids.get(engineState.active) : undefined;
+
+    view.setUint32(addr + 0, count, true);
+    view.setUint32(addr + 4, nodeOff, true);
+    view.setUint32(addr + 8, focusId === undefined ? NONE_ID : focusId, true);
+    view.setUint32(addr + 12, activeId === undefined ? NONE_ID : activeId, true);
+    view.setUint32(addr + 16, hoverList.length, true);
+    view.setUint32(addr + 20, hoverList.length ? hoverOff : 0, true);
+    view.setUint32(addr + 24, ids.get(rootEl) || 0, true);
+    view.setUint32(addr + 28, 0, true);
+
+    // 节点表：先独立计算 first / next / prev，避免互相覆盖
+    var firstArr = new Uint32Array(count);
+    var nextArr = new Uint32Array(count);
+    var prevArr = new Uint32Array(count);
+    for (var f = 0; f < count; f++) { firstArr[f] = NONE_ID; nextArr[f] = NONE_ID; prevArr[f] = NONE_ID; }
+    for (var p2 = 0; p2 < count; p2++) {
+      var kk = nodes[p2].kids;
+      if (kk.length) firstArr[p2] = kk[0];
+      for (var x = 0; x < kk.length; x++) {
+        nextArr[kk[x]] = x + 1 < kk.length ? kk[x + 1] : NONE_ID;
+        prevArr[kk[x]] = x === 0 ? NONE_ID : kk[x - 1];
+      }
+    }
+
+    for (var w = 0; w < count; w++) {
+      var nd = nodes[w];
+      var md = meta[w];
+      var base = addr + nodeOff + w * NODE;
+      view.setUint32(base + 0, nd.parent === -1 ? NONE_ID : nd.parent, true);
+      view.setUint32(base + 4, firstArr[w], true);
+      view.setUint32(base + 8, nextArr[w], true);
+      view.setUint32(base + 12, prevArr[w], true);
+      view.setUint32(base + 16, md.tagOff, true);
+      view.setUint32(base + 20, md.tagLen, true);
+      view.setUint32(base + 24, md.clsOff, true);
+      view.setUint32(base + 28, md.clsLen, true);
+      view.setUint32(base + 32, md.attrs.length ? md.attrStart : 0, true);
+      view.setUint32(base + 36, md.attrs.length, true);
+      view.setUint32(base + 40, sibIndex[w], true);
+      view.setUint32(base + 44, sibCount[w], true);
+      view.setUint32(base + 48, typeIndex[w], true);
+      view.setUint32(base + 52, typeCount[w], true);
+      view.setUint32(base + 56, 0, true);
+      heap[base + 60] = md.type;     // nodeType
+      heap[base + 61] = md.empty;    // empty
+      heap[base + 62] = md.checked;  // checked
+      heap[base + 63] = 0;
+    }
+
+    for (var h = 0; h < hoverList.length; h++) {
+      view.setUint32(addr + hoverOff + h * 4, hoverList[h], true);
+    }
+
+    return { addr: addr, count: count, ids: ids };
+  }
+
+  // 把一条选择器序列化进持久区，返回记录地址（失败返回 null）
+  function selectorSerialize(text) {
+    var ex = state.exports;
+    var mem = ex && ex.memory;
+    if (!mem) return null;
+    if (typeof ex.aurora_selector_parse !== 'function') return null;
+
+    var bytes = utf8Encode(String(text == null ? '' : text));
+    if (!bytes.length) return null;
+
+    var inAddr = arenaAlloc(bytes.length);
+    if (!inAddr) return null;
+    var cap = bytes.length * 8 + 4096;
+    var outAddr = arenaAlloc(cap);
+    if (!outAddr) return null;
+
+    var heap = new Uint8Array(mem.buffer);
+    heap.set(bytes, inAddr);
+    var written = ex.aurora_selector_parse(inAddr, bytes.length, outAddr, cap);
+    if (!written) return null;
+
+    var p = outAddr;
+    var count = u32At(heap, p); p += 4;
+    var addrs = [];
+    for (var i = 0; i < count; i++) {
+      var start = p;
+      var r = decodeSelector(heap, p);
+      p = r.next;
+      addrs.push(start);
+    }
+    return addrs;
+  }
+
+  // 返回 true / false；null 表示无法判定（调用方回退 JS）
+  function selectorMatches(domAddr, nodeId, selAddr) {
+    var ex = state.exports;
+    if (!ex || typeof ex.aurora_selector_matches !== 'function') return null;
+    if (typeof ex.aurora_match_ready === 'function' && ex.aurora_match_ready() !== 1) return null;
+    var r = ex.aurora_selector_matches(domAddr, nodeId, selAddr) >>> 0;
+    if (r === 0xFFFFFFFF) return null;
+    return r === 1;
+  }
+
   // 读取包内 wasm：自定义协议下 XHR 的 status 恒为 0，因此只校验数据本身
   function readWasm(url) {
     return new Promise(function (resolve, reject) {
@@ -424,6 +714,8 @@
             exports.aurora_media_ready() === 1;
           state.selectorReady = typeof exports.aurora_selector_ready === 'function' &&
             exports.aurora_selector_ready() === 1;
+          state.matchReady = typeof exports.aurora_match_ready === 'function' &&
+            exports.aurora_match_ready() === 1;
           state.status = state.layoutReady ? 'ready' : 'js-fallback';
           notify();
           resolve(state);
@@ -449,6 +741,7 @@
         cssReady: state.cssReady,
         mediaReady: state.mediaReady,
         selectorReady: state.selectorReady,
+        matchReady: state.matchReady,
         error: state.error
       };
     },
@@ -460,6 +753,12 @@
     mediaMatches: mediaMatches,
     /** C++ 解析选择器列表；返回 null 表示不可用 */
     selectorParse: selectorParse,
+    /** 把 DOM 快照进 wasm；返回 null 表示不可用 */
+    domBuild: domBuild,
+    /** 把一条选择器写入持久区；返回记录地址数组或 null */
+    selectorSerialize: selectorSerialize,
+    /** C++ 选择器匹配；返回 null 表示无法判定（调用方回退 JS） */
+    selectorMatches: selectorMatches,
     /** 线性内存视图：后续迁移布局时，JS 直接写入节点表 */
     memory: function () {
       if (!state.exports || !state.exports.memory) return null;
