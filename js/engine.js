@@ -217,6 +217,19 @@
       this.onUpdate = options && options.onUpdate || function () {};
       this.onLog = options && options.onLog || function () {};
 
+      // 沙箱存储桥：页面脚本的 localStorage / sessionStorage / cookie 按 origin 落到宿主存储
+      this._sandboxIframe = null;
+      this._sandboxOrigin = null;
+      if (typeof window !== 'undefined' && window.addEventListener) {
+        const self = this;
+        window.addEventListener('message', function (ev) {
+          if (!self._sandboxIframe || ev.source !== self._sandboxIframe.contentWindow) return;
+          const d = ev.data;
+          if (!d || d.__auroraStorage !== 1 || !self._sandboxOrigin) return;
+          self.saveOriginValue(self._sandboxOrigin, d.kind, d.key, d.value);
+        });
+      }
+
       // 沙箱内的 fetch 代理回父页面（父页面的 fetch 已被原生桥接管）
       if (typeof window !== 'undefined' && !window.__auroraProxyFetch) {
         window.__auroraProxyFetch = function (input, init) {
@@ -553,6 +566,10 @@
             }
           }
           try { if (iframe && iframe.parentNode) iframe.parentNode.removeChild(iframe); } catch (e) { /* ignore */ }
+          if (self._sandboxIframe === iframe) {
+            self._sandboxIframe = null;
+            self._sandboxOrigin = null;
+          }
           if (result) self.log('info', '脚本沙箱渲染完成：' + result.html.length + ' 字节');
           else self.log('warn', '脚本沙箱未产出结果，回退到静态 HTML');
           resolve(result);
@@ -576,6 +593,12 @@
         const doc = iframe.contentDocument;
         if (!win || !doc) { done(false); return; }
 
+        // 记录本次沙箱的 origin 与 iframe，用于接收存储写回
+        const sandboxOrigin = self.storageOrigin(url);
+        self._sandboxIframe = iframe;
+        self._sandboxOrigin = sandboxOrigin;
+        const storageSeed = self.readOriginStore(sandboxOrigin);
+
         // 目标文档的相对地址解析到目标站点；fetch 代理回父页面原生桥
         try {
           win.fetch = function (input, init) {
@@ -585,7 +608,7 @@
           };
         } catch (e) { /* ignore */ }
 
-        const prepared = self.prepareSandboxHTML(html, url);
+        const prepared = self.prepareSandboxHTML(html, url, storageSeed);
         try {
           doc.open();
           doc.write(prepared);
@@ -637,8 +660,8 @@
       });
     }
 
-    /** 为沙箱文档准备 HTML：注入 base、fetch 代理，剥离 CSP / SRI / crossorigin */
-    prepareSandboxHTML(html, url) {
+    /** 为沙箱文档准备 HTML：注入 base、fetch 代理、按 origin 隔离的存储，剥离 CSP / SRI / crossorigin */
+    prepareSandboxHTML(html, url, storageSeed) {
       let out = String(html || '');
       out = out.replace(/<meta[^>]+http-equiv\s*=\s*["']?content-security-policy["']?[^>]*>/gi, '');
       out = out.replace(/\s(?:integrity|nonce)\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '');
@@ -646,19 +669,129 @@
 
       const attr = String(url).replace(/[&"]/g, function (c) { return c === '&' ? '&amp;' : '&quot;'; });
       const baseTag = '<base href="' + attr + '">';
+      // 按 origin 隔离的 localStorage / sessionStorage / cookie：页面读的是本次快照，
+      // 写操作通过 postMessage 回传宿主存储，避免所有站点在 srcdoc 沙箱里共用同一份存储
+      const origin = this.storageOrigin(url);
+      const shim = this.sandboxStorageShim(storageSeed || this.readOriginStore(origin), origin);
       const patch = '<script>(function(){var base=document.baseURI||' + JSON.stringify(url) + ';' +
         'window.fetch=function(i,n){var u=typeof i==="string"?i:(i&&i.url)||String(i);' +
         'try{u=new URL(u,base).href;}catch(e){}return parent.__auroraProxyFetch(u,n);};' +
         '})();<\/script>';
 
       if (/<head[^>]*>/i.test(out)) {
-        out = out.replace(/<head[^>]*>/i, function (m) { return m + baseTag + patch; });
+        out = out.replace(/<head[^>]*>/i, function (m) { return m + baseTag + shim + patch; });
       } else if (/<html[^>]*>/i.test(out)) {
-        out = out.replace(/<html[^>]*>/i, function (m) { return m + '<head>' + baseTag + patch + '</head>'; });
+        out = out.replace(/<html[^>]*>/i, function (m) { return m + '<head>' + baseTag + shim + patch + '</head>'; });
       } else {
-        out = baseTag + patch + out;
+        out = baseTag + shim + patch + out;
       }
       return out;
+    }
+
+    /* ---------------- 沙箱按 origin 隔离的存储 ---------------- */
+
+    storageOrigin(url) {
+      try { return new URL(String(url), this.baseURL || location.href).origin; }
+      catch (e) { return 'null'; }
+    }
+
+    /** 宿主存储（外壳页面的 localStorage）；不可用时返回 null，退化为内存态 */
+    hostStorage() {
+      if (this.__hostStorage !== undefined) return this.__hostStorage;
+      let st = null;
+      try {
+        const probe = '__aurora_probe__';
+        window.localStorage.setItem(probe, '1');
+        window.localStorage.removeItem(probe);
+        st = window.localStorage;
+      } catch (e) {
+        st = null;
+      }
+      this.__hostStorage = st;
+      return st;
+    }
+
+    /** 读取某个 origin 下已持久化的存储快照 */
+    readOriginStore(origin) {
+      const out = { ls: {}, ss: {}, cookie: '' };
+      const st = this.hostStorage();
+      if (!st || !origin) return out;
+      const prefix = 'aurora.origin.' + origin + '.';
+      try {
+        const keys = [];
+        for (let i = 0; i < st.length; i++) keys.push(st.key(i));
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i];
+          if (!k || k.indexOf(prefix) !== 0) continue;
+          const rest = k.slice(prefix.length);
+          const v = st.getItem(k);
+          if (rest === 'cookie') out.cookie = v || '';
+          else if (rest.indexOf('ls.') === 0) out.ls[rest.slice(3)] = v;
+          else if (rest.indexOf('ss.') === 0) out.ss[rest.slice(3)] = v;
+        }
+      } catch (e) { /* ignore */ }
+      return out;
+    }
+
+    /** 把沙箱里的存储写入落到宿主存储（按 origin 前缀隔离） */
+    saveOriginValue(origin, kind, key, value) {
+      const st = this.hostStorage();
+      if (!st || !origin) return;
+      const prefix = 'aurora.origin.' + origin + '.';
+      try {
+        if (kind === 'cookie') {
+          if (value) st.setItem(prefix + 'cookie', String(value));
+          else st.removeItem(prefix + 'cookie');
+        } else if (kind === 'ls' || kind === 'ss') {
+          if (value == null) st.removeItem(prefix + kind + '.' + key);
+          else st.setItem(prefix + kind + '.' + key, String(value));
+        }
+      } catch (e) { /* 配额不足等忽略 */ }
+    }
+
+    /**
+     * 沙箱内存储 shim：用本 origin 的快照初始化内存表，读写语义与 Storage 一致；
+     * 写操作 fire-and-forget 回传宿主存储，因此同步读立即生效、跨页面加载可持久化。
+     * cookie 同时提供 document.cookie 的 getter/setter（不参与真实 HTTP 请求）。
+     */
+    sandboxStorageShim(seed, origin) {
+      const data = JSON.stringify({
+        origin: origin,
+        ls: seed && seed.ls || {},
+        ss: seed && seed.ss || {},
+        cookie: seed && seed.cookie || ''
+      });
+      const code = [
+        '(function(){',
+        'var D=' + data + ';',
+        'function post(kind,key,value){try{parent.postMessage({__auroraStorage:1,kind:kind,key:key,value:value},"*");}catch(e){}}',
+        'function mkStorage(kind,init){',
+        'var m={};for(var k in init){if(Object.prototype.hasOwnProperty.call(init,k))m[k]=String(init[k]);}',
+        'this.getItem=function(k){k=String(k);return Object.prototype.hasOwnProperty.call(m,k)?m[k]:null;};',
+        'this.setItem=function(k,v){k=String(k);v=String(v);m[k]=v;post(kind,k,v);};',
+        'this.removeItem=function(k){k=String(k);delete m[k];post(kind,k,null);};',
+        'this.clear=function(){for(var k in m){post(kind,k,null);}m={};};',
+        'this.key=function(i){var ks=Object.keys(m);return i>=0&&i<ks.length?ks[i]:null;};',
+        'Object.defineProperty(this,"length",{get:function(){return Object.keys(m).length;}});',
+        '}',
+        'try{Object.defineProperty(window,"localStorage",{value:new mkStorage("ls",D.ls),configurable:true});}catch(e){}',
+        'try{Object.defineProperty(window,"sessionStorage",{value:new mkStorage("ss",D.ss),configurable:true});}catch(e){}',
+        'try{',
+        'function parseCookie(s){var o={};String(s||"").split(";").forEach(function(p){p=p.trim();if(!p)return;var i=p.indexOf("=");if(i<0)return;o[p.slice(0,i).trim()]=p.slice(i+1).trim();});return o;}',
+        'function buildCookie(o){var a=[];for(var k in o){a.push(k+"="+o[k]);}return a.join("; ");}',
+        'var ck=parseCookie(D.cookie||"");',
+        'Object.defineProperty(Document.prototype,"cookie",{configurable:true,',
+        'get:function(){return buildCookie(ck);},',
+        'set:function(v){v=String(v);var seg=v.split(";");var first=seg.shift()||"";var i=first.indexOf("=");if(i<0)return;',
+        'var name=first.slice(0,i).trim();var val=first.slice(i+1).trim();var del=false;',
+        'seg.forEach(function(s){var t=s.trim().toLowerCase();',
+        'if(t.indexOf("max-age=0")===0)del=true;',
+        'if(t.indexOf("expires=")===0){var d=new Date(s.split("=")[1]);if(!isNaN(d.getTime())&&d.getTime()<Date.now())del=true;}});',
+        'if(del){delete ck[name];}else{ck[name]=val;}post("cookie","",buildCookie(ck));}});',
+        '}catch(e){}',
+        '})();'
+      ].join('');
+      return '<script>' + code + '<\/script>';
     }
 
     /** 序列化沙箱 DOM：展开 shadowRoot，剔除脚本与注入痕迹 */

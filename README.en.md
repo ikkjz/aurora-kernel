@@ -72,8 +72,8 @@ AURORA_SNAPSHOT=/tmp/shot.png \
 
 ## Known Limitations
 
-- Page scripts run in an isolated sandbox, so pages don't get real-origin Cookie / localStorage semantics
-- Modern CSS is not fully covered (container queries, `:has()`, parts of Grid, transitions and animations, …)
+- Sandboxed `localStorage` / `sessionStorage` / `document.cookie` are now partitioned per origin and persisted, but they are still not real HTTP cookies (never sent with requests) and cannot read a site's existing login state
+- Modern CSS is not fully covered (container queries, `@keyframes` animations, parts of Grid, …); `:has()`, `text-overflow: ellipsis`, `position: sticky` and `transition` are supported
 - No multi-process or per-tab isolation: all tabs share one Canvas and one main thread
 - Only the macOS shell exists; the engine itself is plain JS and could be ported to other hosts
 

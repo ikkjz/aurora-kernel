@@ -72,8 +72,8 @@ AURORA_SNAPSHOT=/tmp/shot.png \
 
 ## 已知限制
 
-- 站点脚本在隔离沙箱中执行，页面拿不到真实 origin 的 Cookie / localStorage 语义
-- 现代 CSS 尚未全覆盖（如 container queries、`:has()`、部分 Grid 子特性、过渡与动画）
+- 沙箱里的 `localStorage` / `sessionStorage` / `document.cookie` 已按 origin 分区并持久化，但仍不是真实 HTTP Cookie（不随请求发送），也拿不到站点已有的登录态
+- 现代 CSS 尚未全覆盖（如 container queries、`@keyframes` 动画、部分 Grid 子特性）；`:has()`、`text-overflow: ellipsis`、`position: sticky`、`transition` 已支持
 - 没有多进程/多标签隔离，所有标签页共享同一个 Canvas 与主线程
 - 只支持 macOS 外壳；内核本身是纯 JS，理论上可以移植到其他宿主
 
