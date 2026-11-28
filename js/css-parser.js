@@ -243,7 +243,7 @@
   }
 
   /* 媒体查询求值：支持 min/max-width、范围语法与常见桌面特性 */
-  function matchesMedia(query, viewport) {
+  function matchesMediaJs(query, viewport) {
     if (!query) return true;
     const viewportW = viewport ? viewport.width : 1200;
     const viewportH = viewport ? viewport.height : 800;
@@ -269,6 +269,20 @@
       }
       return negate ? !ok : ok;
     });
+  }
+
+  /* 优先走 C++/WASM，不可用或失败时回退纯 JS */
+  function matchesMedia(query, viewport) {
+    if (query) {
+      const kernel = global.AuroraKernel;
+      if (kernel && kernel.mediaMatches) {
+        const vw = viewport ? viewport.width : 1200;
+        const vh = viewport ? viewport.height : 800;
+        const r = kernel.mediaMatches(String(query), vw, vh);
+        if (r !== null && r !== undefined) return r;
+      }
+    }
+    return matchesMediaJs(query, viewport);
   }
 
   function parseJs(css, options) {

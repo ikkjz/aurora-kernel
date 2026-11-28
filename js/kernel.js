@@ -18,6 +18,7 @@
     version: 0,
     layoutReady: false,  // C++ 布局是否已实现（P0 为 false）
     cssReady: false,     // C++ CSS 解析是否可用（P1a）
+    mediaReady: false,   // C++ 媒体查询求值是否可用（P1b）
     error: '',
     instance: null,
     exports: null
@@ -208,8 +209,39 @@
     return null;
   }
 
+  /* ---------------- 媒体查询求值桥（P1b） ---------------- */
+
+  // 返回 true / false；null 表示 C++ 不可用（调用方回退 JS）
+  function mediaMatches(query, vw, vh) {
+    var ex = state.exports;
+    if (!ex || typeof ex.aurora_media_matches !== 'function') return null;
+    if (typeof ex.aurora_media_ready === 'function' && ex.aurora_media_ready() !== 1) return null;
+    var mem = ex.memory;
+    if (!mem) return null;
+
+    var text = String(query == null ? '' : query);
+    if (!text) return true;
+    var bytes = utf8Encode(text);
+    var base = cssBasePtr();
+    var need = base + bytes.length;
+
+    for (var attempt = 0; attempt < 2; attempt++) {
+      if (mem.buffer.byteLength < need) {
+        var pages = Math.ceil((need - mem.buffer.byteLength) / 65536);
+        try { mem.grow(pages); } catch (e) { return null; }
+      }
+      var heap = new Uint8Array(mem.buffer);
+      heap.set(bytes, base);
+      var r = ex.aurora_media_matches(base, bytes.length, Number(vw), Number(vh)) >>> 0;
+      if (r === 0xFFFFFFFF) return null;
+      return r === 1;
+    }
+    return null;
+  }
+
   // 读取包内 wasm：自定义协议下 XHR 的 status 恒为 0，因此只校验数据本身
-  function readWasm(url) {    return new Promise(function (resolve, reject) {
+  function readWasm(url) {
+    return new Promise(function (resolve, reject) {
       var xhr = new XMLHttpRequest();
       xhr.open('GET', url, true);
       xhr.responseType = 'arraybuffer';
@@ -261,6 +293,8 @@
             exports.aurora_layout_ready() === 1;
           state.cssReady = typeof exports.aurora_css_ready === 'function' &&
             exports.aurora_css_ready() === 1;
+          state.mediaReady = typeof exports.aurora_media_ready === 'function' &&
+            exports.aurora_media_ready() === 1;
           state.status = state.layoutReady ? 'ready' : 'js-fallback';
           notify();
           resolve(state);
@@ -284,6 +318,7 @@
         version: state.version,
         layoutReady: state.layoutReady,
         cssReady: state.cssReady,
+        mediaReady: state.mediaReady,
         error: state.error
       };
     },
@@ -291,6 +326,8 @@
     cssParse: cssParse,
     /** C++ 解析声明列表；返回 null 表示不可用 */
     cssParseDeclarations: cssParseDeclarations,
+    /** C++ 媒体查询求值；返回 null 表示不可用 */
+    mediaMatches: mediaMatches,
     /** 线性内存视图：后续迁移布局时，JS 直接写入节点表 */
     memory: function () {
       if (!state.exports || !state.exports.memory) return null;
