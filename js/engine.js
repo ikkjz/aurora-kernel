@@ -220,14 +220,18 @@
       // 沙箱存储桥：页面脚本的 localStorage / sessionStorage / cookie 按 origin 落到宿主存储
       this._sandboxIframe = null;
       this._sandboxOrigin = null;
+      // 标签关闭后置为 true：rAF / 定时器 / 消息回调据此直接返回，避免操作已销毁的画布
+      this._destroyed = false;
       if (typeof window !== 'undefined' && window.addEventListener) {
         const self = this;
-        window.addEventListener('message', function (ev) {
+        this._messageListener = function (ev) {
+          if (self._destroyed) return;
           if (!self._sandboxIframe || ev.source !== self._sandboxIframe.contentWindow) return;
           const d = ev.data;
           if (!d || d.__auroraStorage !== 1 || !self._sandboxOrigin) return;
           self.saveOriginValue(self._sandboxOrigin, d.kind, d.key, d.value);
-        });
+        };
+        window.addEventListener('message', this._messageListener);
       }
 
       // 沙箱内的 fetch 代理回父页面（父页面的 fetch 已被原生桥接管）
@@ -299,6 +303,7 @@
     }
 
     emitUpdate(light) {
+      if (this._destroyed) return;
       this.onUpdate(this, light ? { light: true } : null);
     }
 
@@ -357,6 +362,8 @@
     async applyDocument(html, url, options) {
       const opts = options || {};
       const t0 = performance.now();
+      // 标签已关闭：放弃后续解析/布局，避免操作已销毁的画布
+      if (this._destroyed) return;
       this._suppressRefresh = false;
 
       this.source = html;
@@ -457,7 +464,10 @@
           if (pollTimer) clearTimeout(pollTimer);
           if (noResponseTimer) clearTimeout(noResponseTimer);
           try { if (iframe && iframe.parentNode) iframe.parentNode.removeChild(iframe); } catch (e) { /* ignore */ }
+          if (self._sandboxCleanup === cleanup) self._sandboxCleanup = null;
         }
+        // 标签关闭时由 destroy() 调用，立即停掉沙箱轮询与 iframe
+        self._sandboxCleanup = cleanup;
         function done(result) {
           if (finished) return;
           finished = true;
@@ -543,6 +553,16 @@
         let lastMutation = 0;
         let started = performance.now();
 
+        // 标签关闭时由 destroy() 调用，停掉 srcdoc 沙箱的定时器与观察器
+        const cleanup = function () {
+          if (hardTimer) clearTimeout(hardTimer);
+          if (pollTimer) clearTimeout(pollTimer);
+          try { if (observer) observer.disconnect(); } catch (e) { /* ignore */ }
+          try { if (iframe && iframe.parentNode) iframe.parentNode.removeChild(iframe); } catch (e) { /* ignore */ }
+          if (self._sandboxCleanup === cleanup) self._sandboxCleanup = null;
+        };
+        self._sandboxCleanup = cleanup;
+
         function done(ok) {
           if (finished) return;
           finished = true;
@@ -570,6 +590,7 @@
             self._sandboxIframe = null;
             self._sandboxOrigin = null;
           }
+          if (self._sandboxCleanup === cleanup) self._sandboxCleanup = null;
           if (result) self.log('info', '脚本沙箱渲染完成：' + result.html.length + ' 字节');
           else self.log('warn', '脚本沙箱未产出结果，回退到静态 HTML');
           resolve(result);
@@ -1418,7 +1439,7 @@
       const self = this;
       requestAnimationFrame(function () {
         self._refreshScheduled = false;
-        if (self._suppressRefresh) return;
+        if (self._destroyed || self._suppressRefresh) return;
         self.refresh();
       });
     }
@@ -1496,6 +1517,7 @@
       const self = this;
       this._transitionRAF = requestAnimationFrame(function (ts) {
         self._transitionRAF = null;
+        if (self._destroyed) return;
         self.tickTransitions(ts || performance.now());
       });
     }
@@ -1566,8 +1588,10 @@
       if (this._relayoutTimer) clearTimeout(this._relayoutTimer);
       this._relayoutTimer = setTimeout(function () {
         self._relayoutTimer = null;
+        if (self._destroyed) return;
         requestAnimationFrame(function () {
           self._relayoutScheduled = false;
+          if (self._destroyed) return;
           self.relayout();
         });
       }, 60);
@@ -2088,6 +2112,44 @@
         trace: (this._progTrace || []).join(' '),
         sandboxMode: this.stats.sandboxMode || ''
       };
+    }
+
+    /**
+     * 销毁引擎：标签关闭时调用。
+     * 停掉过渡动画帧、合并重排定时器、光标闪烁定时器，并移除沙箱 iframe 与 message 监听，
+     * 之后所有异步回调都会因为 _destroyed 直接返回，避免继续操作已从 DOM 移除的画布。
+     */
+    destroy() {
+      this._destroyed = true;
+      this._suppressRefresh = true;
+      if (this._transitionRAF) {
+        cancelAnimationFrame(this._transitionRAF);
+        this._transitionRAF = null;
+      }
+      if (this._relayoutTimer) {
+        clearTimeout(this._relayoutTimer);
+        this._relayoutTimer = null;
+      }
+      if (this.caretTimer) {
+        clearInterval(this.caretTimer);
+        this.caretTimer = null;
+      }
+      if (this._sandboxCleanup) {
+        this._sandboxCleanup();
+        this._sandboxCleanup = null;
+      }
+      if (this._sandboxIframe && this._sandboxIframe.parentNode) {
+        this._sandboxIframe.parentNode.removeChild(this._sandboxIframe);
+      }
+      this._sandboxIframe = null;
+      if (this._messageListener && typeof window !== 'undefined') {
+        window.removeEventListener('message', this._messageListener);
+        this._messageListener = null;
+      }
+      this.doc = null;
+      this.layoutResult = null;
+      this.styleResult = null;
+      this.images = new Map();
     }
   }
 

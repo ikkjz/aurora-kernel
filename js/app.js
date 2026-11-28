@@ -94,8 +94,24 @@
     progressTimer: null,
     pop: null,
     chat: [],
-    adDoc: null,
     downloads: []
+  };
+
+  // 无页面引擎时的占位（起始页标签尚未创建画布）：所有查询方法都安全返回 false
+  const EMPTY_ENGINE = {
+    url: 'about:start',
+    title: '',
+    doc: null,
+    stats: { style: 0, layout: 0, paint: 0, boxes: 0, nodes: 0, rules: 0 },
+    viewport: { width: 0, height: 0 },
+    scrollY: 0,
+    docHeight: 0,
+    logs: [],
+    canGoBack: function () { return false; },
+    canGoForward: function () { return false; },
+    goBack: function () {},
+    goForward: function () {},
+    refresh: function () {}
   };
 
   /* ---------------- 小工具 ---------------- */
@@ -172,11 +188,6 @@
     state.favorites = STORAGE.get('aurora3.favs', null) || DEFAULT_FAVS.slice();
     state.recents = STORAGE.get('aurora3.recent', null) || [];
 
-    state.engine = new global.Aurora.Engine($('view'), $('overlay'), {
-      onUpdate: handleUpdate,
-      onLog: handleLog
-    });
-
     bindTabs();
     bindToolbar();
     bindTools();
@@ -195,8 +206,11 @@
 
     const page = readInitialPage();
     if (page) {
-      state.engine.loadBuiltIn(page === 'start' ? 'start' : page);
-      hideHome();
+      const engine = ensureActiveEngine();
+      if (engine) {
+        hideHome();
+        engine.loadBuiltIn(page === 'start' ? 'start' : page);
+      }
     }
 
     document.addEventListener('keydown', handleGlobalHotkeys);
@@ -205,11 +219,15 @@
     });
 
     global.AuroraApp = {
-      engine: state.engine,
+      // 始终暴露当前活动标签的引擎；起始页标签会在首次访问时惰性创建画布
+      get engine() { return ensureActiveEngine() || EMPTY_ENGINE; },
       navigate: navigate,
       openBuiltIn: function (key) {
-        if (key === 'start') showHome();
-        else { hideHome(); state.engine.loadBuiltIn(key); }
+        if (key === 'start') { showHome(); return; }
+        const engine = ensureActiveEngine();
+        if (!engine) return;
+        hideHome();
+        engine.loadBuiltIn(key);
       }
     };
   }
@@ -225,15 +243,20 @@
 
   /* ---------------- 视口 ---------------- */
 
-  function applyViewport() {
+  function viewportSize() {
     const stage = $('stage');
-    const engine = state.engine;
-    if (!engine || !stage) return;
     // 网页默认铺满内容区；选择固定宽度时才按该宽度居中显示
-    const availW = Math.max(320, stage.clientWidth);
-    const availH = Math.max(320, stage.clientHeight);
+    const availW = Math.max(320, stage ? stage.clientWidth : 1200);
+    const availH = Math.max(320, stage ? stage.clientHeight : 800);
     const width = state.desiredWidth ? Math.min(state.desiredWidth, availW) : availW;
-    engine.setViewport(width, availH);
+    return { width: width, height: availH };
+  }
+
+  function applyViewport() {
+    const engine = state.engine;
+    if (!engine) return;
+    const size = viewportSize();
+    engine.setViewport(size.width, size.height);
     updateMetrics();
   }
 
@@ -243,11 +266,15 @@
     const tab = {
       id: 'tab' + (state.tabSeq++),
       title: '新标签页',
-      url: 'about:start'
+      url: 'about:start',
+      engine: null,
+      container: null
     };
     state.tabs.push(tab);
     if (activate) {
       state.activeTabId = tab.id;
+      // 起始页标签尚未创建引擎，清空活动引擎引用，避免操作上一个标签的画布
+      state.engine = null;
       showHome();
     }
     renderTabs();
@@ -259,6 +286,84 @@
       if (state.tabs[i].id === state.activeTabId) return state.tabs[i];
     }
     return null;
+  }
+
+  // 按引擎反查标签页：异步加载完成时用来更新对应标签，而不是误改活动标签
+  function tabOfEngine(engine) {
+    for (let i = 0; i < state.tabs.length; i++) {
+      if (state.tabs[i].engine === engine) return state.tabs[i];
+    }
+    return null;
+  }
+
+  /** 为标签惰性创建独立画布与引擎；同一标签重复调用返回同一实例 */
+  function ensureEngine(tab) {
+    if (!tab) return null;
+    if (tab.engine) return tab.engine;
+    const wrap = $('canvas-wrap');
+    if (!wrap) return null;
+    const page = el('div', 'tab-page');
+    page.dataset.tab = tab.id;
+    page.hidden = true;
+    const canvas = document.createElement('canvas');
+    const overlay = document.createElement('canvas');
+    overlay.className = 'overlay';
+    page.appendChild(canvas);
+    page.appendChild(overlay);
+    wrap.appendChild(page);
+
+    // onLog 需要知道日志属于哪个引擎，用闭包把实例带回去
+    const engine = new global.Aurora.Engine(canvas, overlay, {
+      onUpdate: function (eng, opts) { handleUpdate(eng, opts); },
+      onLog: function (entry) { handleLog(entry, engine); }
+    });
+    tab.engine = engine;
+    tab.container = page;
+    const size = viewportSize();
+    engine.setViewport(size.width, size.height);
+    return engine;
+  }
+
+  function ensureActiveEngine() {
+    const tab = activeTab();
+    if (!tab) return null;
+    const engine = ensureEngine(tab);
+    if (engine) state.engine = engine;
+    return engine;
+  }
+
+  function currentEngine() {
+    return state.engine || EMPTY_ENGINE;
+  }
+
+  // 显示指定标签的画布并隐藏其余标签；起始页不显示任何画布
+  function showTabPage(tab) {
+    const wrap = $('canvas-wrap');
+    if (!wrap) return;
+    wrap.hidden = false;
+    state.tabs.forEach(function (t) {
+      if (t.container) t.container.hidden = t !== tab;
+    });
+  }
+
+  function hideAllTabPages() {
+    const wrap = $('canvas-wrap');
+    if (wrap) wrap.hidden = true;
+    state.tabs.forEach(function (t) {
+      if (t.container) t.container.hidden = true;
+    });
+  }
+
+  // 关闭标签时销毁对应引擎（停掉 rAF/定时器/消息监听）并移除画布
+  function destroyTab(tab) {
+    if (tab.engine) {
+      tab.engine.destroy();
+      tab.engine = null;
+    }
+    if (tab.container && tab.container.parentNode) {
+      tab.container.parentNode.removeChild(tab.container);
+    }
+    tab.container = null;
   }
 
   function renderTabs() {
@@ -289,36 +394,45 @@
     const tab = activeTab();
     renderTabs();
     if (!tab) return;
-    if (tab.url === 'about:start') {
+    closePopover();
+    // 每个标签各自持有引擎、滚动位置与历史栈，切回时直接复用，无需重新导航
+    state.engine = tab.engine;
+    if (tab.url === 'about:start' || !tab.engine) {
       showHome();
     } else {
       hideHome();
-      loadIntoEngine(tab.url);
+      applyViewport();
     }
+    refreshTabPanels(tab.engine);
+    updateAddress(currentEngine());
+    updateNav(currentEngine());
+    updateStarState();
   }
 
   function closeTab(id) {
     const index = state.tabs.findIndex(function (t) { return t.id === id; });
     if (index < 0) return;
-    const wasActive = state.tabs[index].id === state.activeTabId;
+    const tab = state.tabs[index];
+    const wasActive = tab.id === state.activeTabId;
     state.tabs.splice(index, 1);
+    destroyTab(tab);
     if (!state.tabs.length) {
+      state.engine = null;
       createTab(true);
       return;
     }
     if (wasActive) {
       const next = state.tabs[Math.min(index, state.tabs.length - 1)];
-      state.activeTabId = next.id;
-      renderTabs();
-      if (next.url === 'about:start') showHome();
-      else { hideHome(); loadIntoEngine(next.url); }
+      // 清空活动标记后走完整激活流程，恢复下一个标签的画布与面板
+      state.activeTabId = null;
+      state.engine = null;
+      activateTab(next.id);
     } else {
       renderTabs();
     }
   }
 
-  function syncTabFromEngine(engine) {
-    const tab = activeTab();
+  function syncTabMeta(tab, engine) {
     if (!tab || !engine.url || engine.url === 'about:start') return;
     tab.url = engine.url;
     const title = engine.title || hostOf(engine.url) || '新标签页';
@@ -326,6 +440,29 @@
       tab.title = title;
       renderTabs();
     }
+  }
+
+  // 切换标签时把共享的开发者工具面板同步为对应引擎的内容
+  function refreshTabPanels(engine) {
+    state.docRef = engine ? engine.doc : null;
+    state.selectedLine = null;
+    if (!engine || !engine.doc) {
+      $('dom-tree').innerHTML = '<div class="style-empty">暂无文档</div>';
+      $('console-list').innerHTML = '';
+      state.logsLen = 0;
+      $('style-panel').innerHTML = '<div class="style-empty">在 DOM 树中选择一个元素，或在画布中点击元素后再查看。</div>';
+      updateMetrics();
+      updateInfo(engine || EMPTY_ENGINE);
+      return;
+    }
+    rebuildDomTree(engine);
+    $('console-list').innerHTML = '';
+    state.logsLen = 0;
+    (engine.logs || []).forEach(renderLogLine);
+    state.logsLen = (engine.logs || []).length;
+    updateStylePanel(engine);
+    updateMetrics();
+    updateInfo(engine);
   }
 
   function bindTabs() {
@@ -340,13 +477,13 @@
   function showHome() {
     state.mode = 'home';
     $('home').hidden = false;
-    $('canvas-wrap').hidden = true;
+    hideAllTabPages();
     const tab = activeTab();
     if (tab) { tab.url = 'about:start'; tab.title = '新标签页'; }
     renderTabs();
     renderHome();
-    updateAddress(state.engine);
-    updateNav(state.engine);
+    updateAddress(EMPTY_ENGINE);
+    updateNav(EMPTY_ENGINE);
     updateStarState();
     const input = $('url');
     input.value = '';
@@ -356,7 +493,7 @@
   function hideHome() {
     state.mode = 'page';
     $('home').hidden = true;
-    $('canvas-wrap').hidden = false;
+    showTabPage(activeTab());
   }
 
   function renderHome() {
@@ -474,7 +611,6 @@
   }
 
   function navigate(value) {
-    const engine = state.engine;
     const text = String(value || '').trim();
     if (!text) return;
     if (!isLikelyUrl(text)) {
@@ -490,9 +626,12 @@
   function loadIntoEngine(url) {
     const input = $('url');
     if (input && document.activeElement !== input) input.value = url;
+    // 活动标签按需创建自己的画布与引擎，导航只影响该标签
+    const engine = ensureActiveEngine();
+    if (!engine) { hideProgress(); return; }
     showProgress();
     hideHome();
-    const result = state.engine.navigate(url);
+    const result = engine.navigate(url);
     if (result && typeof result.then === 'function') {
       result.then(hideProgress, hideProgress);
     } else {
@@ -501,14 +640,14 @@
   }
 
   function reload() {
-    const engine = state.engine;
+    const engine = currentEngine();
     if (state.mode === 'home') { renderHome(); return; }
     if (/^https?:/i.test(engine.url)) {
       loadIntoEngine(engine.url);
     } else if (engine.url === 'about:start') {
       showHome();
     } else if (engine.url.indexOf('aurora://') === 0) {
-      state.engine.loadBuiltIn(engine.url.slice('aurora://'.length));
+      engine.loadBuiltIn(engine.url.slice('aurora://'.length));
     } else {
       engine.load(engine.source, engine.url, { pushHistory: false });
     }
@@ -521,8 +660,6 @@
   }
 
   function bindToolbar() {
-    const engine = state.engine;
-
     $('address-form').addEventListener('submit', function (e) {
       e.preventDefault();
       const value = $('url').value.trim();
@@ -530,8 +667,9 @@
       $('url').blur();
     });
 
-    $('btn-back').addEventListener('click', function () { engine.goBack(); });
-    $('btn-forward').addEventListener('click', function () { engine.goForward(); });
+    // 前进/后退始终作用于当前活动标签的引擎，而不是初始化时捕获的实例
+    $('btn-back').addEventListener('click', function () { currentEngine().goBack(); });
+    $('btn-forward').addEventListener('click', function () { currentEngine().goForward(); });
     $('btn-reload').addEventListener('click', reload);
     $('btn-start').addEventListener('click', goHome);
     $('btn-home').addEventListener('click', goHome);
@@ -547,8 +685,10 @@
       const reader = new FileReader();
       showProgress();
       reader.onload = function () {
+        const target = ensureActiveEngine();
+        if (!target) { hideProgress(); return; }
         hideHome();
-        engine.load(String(reader.result), 'file://' + file.name).then(hideProgress, hideProgress);
+        target.load(String(reader.result), 'file://' + file.name).then(hideProgress, hideProgress);
       };
       reader.readAsText(file);
     });
@@ -596,13 +736,13 @@
   function updateStarState() {
     const btn = document.querySelector('.tool[data-tool="star"]');
     if (!btn) return;
-    const url = state.mode === 'home' ? '' : state.engine.url;
+    const url = state.mode === 'home' ? '' : currentEngine().url;
     const marked = !!url && state.favorites.some(function (f) { return f.url === url; });
     btn.classList.toggle('on', marked);
   }
 
   function toggleBookmark() {
-    const engine = state.engine;
+    const engine = currentEngine();
     if (state.mode === 'home' || !/^https?:|^file:/i.test(engine.url)) {
       toast('当前页面无法收藏');
       return;
@@ -624,9 +764,10 @@
   function toggleAdblock(anchor) {
     state.settings.adblock = !state.settings.adblock;
     STORAGE.set('aurora3.settings', state.settings);
-    state.adDoc = null;
+    // 每个标签的引擎各自记录是否已注入拦截样式，切换开关时统一复位
+    state.tabs.forEach(function (tab) { if (tab.engine) tab.engine._adblockApplied = false; });
     applyToolVisibility();
-    if (state.mode === 'page') state.engine.refresh();
+    if (state.mode === 'page') currentEngine().refresh();
     toast(state.settings.adblock ? '已开启网页广告拦截' : '已关闭网页广告拦截');
     if (state.pop && state.pop.kind === 'settings') {
       closePopover();
@@ -635,8 +776,8 @@
   }
 
   function applyAdblock(engine) {
-    if (!state.settings.adblock || !engine.doc || state.adDoc === engine.doc) return;
-    state.adDoc = engine.doc;
+    if (!state.settings.adblock || !engine.doc || engine._adblockApplied) return;
+    engine._adblockApplied = true;
     try {
       const sheet = global.Aurora.CSS.parse(AD_CSS);
       engine.sheets.push(sheet);
@@ -947,8 +1088,11 @@
         this.value = '';
         if (!key) return;
         closePopover();
-        if (key === 'start') showHome();
-        else { hideHome(); state.engine.loadBuiltIn(key); }
+        if (key === 'start') { showHome(); return; }
+        const engine = ensureActiveEngine();
+        if (!engine) return;
+        hideHome();
+        engine.loadBuiltIn(key);
       });
       sRow.appendChild(sampleSel);
       pop.appendChild(sRow);
@@ -961,9 +1105,11 @@
           '<!DOCTYPE html><html><head><title>测试页</title><style>body{font-family:-apple-system,"PingFang SC",sans-serif;padding:40px}h1{color:#2f6fed}</style></head><body><h1>Hello, Aurora!</h1><p>这是一段由自研内核渲染的 HTML。</p></body></html>');
         if (html != null) {
           closePopover();
+          const engine = ensureActiveEngine();
+          if (!engine) return;
           hideHome();
           showProgress();
-          state.engine.load(html, 'about:blank').then(hideProgress, hideProgress);
+          engine.load(html, 'about:blank').then(hideProgress, hideProgress);
         }
       });
       const file = el('button', 'btn', '打开文件');
@@ -1025,12 +1171,12 @@
     forward.disabled = state.mode === 'home' || !engine.canGoForward();
   }
 
-  function updateMetrics() {
-    const engine = state.engine;
-    if (!engine) return;
-    const stats = engine.stats || { style: 0, layout: 0, paint: 0, boxes: 0, nodes: 0 };
+  function updateMetrics(engine) {
+    const target = engine || state.engine;
+    if (!target) return;
+    const stats = target.stats || { style: 0, layout: 0, paint: 0, boxes: 0, nodes: 0 };
     state.metrics = {
-      viewport: engine.viewport.width + '×' + engine.viewport.height,
+      viewport: target.viewport.width + '×' + target.viewport.height,
       style: stats.style.toFixed(1),
       layout: stats.layout.toFixed(1),
       paint: stats.paint.toFixed(1),
@@ -1046,15 +1192,38 @@
     // 耗时的 DOM 树 / 样式面板留给脚本沙箱结果回来后的完整更新
     const light = !!(opts && opts.light);
     if (!light) applyAdblock(engine);
+    const active = engine === state.engine;
+
+    // 后台标签异步加载完成时，只更新它自己的标题与历史记录；
+    // 地址栏、开发者工具等共享 UI 要等切回该标签时再刷新
+    if (!active) {
+      syncTabMeta(tabOfEngine(engine), engine);
+      if (!light) recordVisit(engine);
+      return;
+    }
+
+    if (state.mode === 'home') {
+      // 直接调用 engine.navigate（自检或外部脚本）不经过地址栏流程，
+      // 用「是否是新文档」决定要不要退出起始页：
+      // 新文档才切换；回到起始页后旧文档迟到的图片/样式回调则直接忽略，
+      // 避免又把用户拉回上一个页面
+      if (!light && engine.doc && state.docRef !== engine.doc) {
+        hideHome();
+      } else {
+        return;
+      }
+    }
+
+    syncTabMeta(tabOfEngine(engine), engine);
+    if (!light) recordVisit(engine);
+
     updateAddress(engine);
     updateNav(engine);
-    updateMetrics();
+    updateMetrics(engine);
     updateStarState();
 
     if (engine.url === 'about:start') {
-      if (state.mode !== 'home') showHome();
-    } else if (state.mode === 'home' && engine.doc) {
-      hideHome();
+      showHome();
     }
 
     if (!light && state.docRef !== engine.doc) {
@@ -1067,8 +1236,6 @@
       updateStylePanel(engine);
     }
 
-    syncTabFromEngine(engine);
-    if (!light) recordVisit(engine);
     updateInfo(engine);
     if (!light) updateStylePanel(engine);
     document.title = (engine.title || 'Aurora') + ' · Aurora 内核';
@@ -1116,20 +1283,22 @@
       if (state.activeTabId) closeTab(state.activeTabId);
     } else if (e.key === '[') {
       e.preventDefault();
-      state.engine.goBack();
+      currentEngine().goBack();
     } else if (e.key === ']') {
       e.preventDefault();
-      state.engine.goForward();
+      currentEngine().goForward();
     }
   }
 
   /* ---------------- 控制台 ---------------- */
 
-  function handleLog(entry) {
+  function handleLog(entry, engine) {
+    // 后台标签的日志先留在各自引擎的 logs 里，切回该标签时再回放到控制台
+    if (engine && engine !== state.engine) return;
     if (state.logsLen === 0) $('console-list').innerHTML = '';
     renderLogLine(entry);
     state.logsLen++;
-    updateInfo(state.engine);
+    updateInfo(engine || currentEngine());
   }
 
   function renderLogLine(entry) {
@@ -1146,14 +1315,14 @@
   /* ---------------- 引擎信息 ---------------- */
 
   function updateInfo(engine) {
-    const stats = engine.stats;
+    const stats = engine.stats || { nodes: 0, boxes: 0, rules: 0, style: 0, layout: 0, paint: 0 };
     const cards = [
       ['DOM 节点', stats.nodes, ''],
       ['布局盒', stats.boxes, ''],
       ['样式规则', stats.rules, ''],
-      ['样式计算', stats.style.toFixed(1), 'ms'],
-      ['布局', stats.layout.toFixed(1), 'ms'],
-      ['绘制', stats.paint.toFixed(1), 'ms'],
+      ['样式计算', (stats.style || 0).toFixed(1), 'ms'],
+      ['布局', (stats.layout || 0).toFixed(1), 'ms'],
+      ['绘制', (stats.paint || 0).toFixed(1), 'ms'],
       ['文档高度', Math.round(engine.docHeight || 0), 'px'],
       ['滚动位置', Math.round(engine.scrollY || 0), 'px']
     ];

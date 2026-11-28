@@ -527,19 +527,20 @@ html, body {
 /* ---------- 页面画布 ---------- */
 
 .canvas-wrap {
-  position: relative;
-  max-width: 100%;
-  margin: 0 auto;
+  position: absolute;
+  inset: 0;
   display: flex;
   align-items: flex-start;
   justify-content: center;
-  overflow: auto;
+  overflow: hidden;
   background: #fff;
-  scrollbar-width: thin;
 }
 .canvas-wrap[hidden] { display: none; }
-.canvas-wrap canvas { display: block; background: #fff; }
-#overlay { position: absolute; top: 0; left: 0; pointer-events: none; background: transparent; }
+/* 每个标签页一对独立画布，切换标签时只切换 .tab-page 的显隐 */
+.tab-page { position: relative; flex: none; }
+.tab-page[hidden] { display: none; }
+.tab-page canvas { display: block; background: #fff; }
+.tab-page .overlay { position: absolute; top: 0; left: 0; pointer-events: none; background: transparent; }
 
 /* ---------- 浮层 ---------- */
 
