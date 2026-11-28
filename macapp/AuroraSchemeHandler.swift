@@ -51,6 +51,7 @@ final class AuroraSchemeHandler: NSObject, WKURLSchemeHandler {
         case "css": return "text/css"
         case "js", "mjs": return "application/javascript"
         case "json": return "application/json"
+        case "wasm": return "application/wasm"
         case "svg": return "image/svg+xml"
         case "png": return "image/png"
         case "jpg", "jpeg": return "image/jpeg"

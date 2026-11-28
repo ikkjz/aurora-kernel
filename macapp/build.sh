@@ -14,6 +14,10 @@ fi
 
 cp "$ROOT/index.html" "$APP/Contents/Resources/web/"
 cp -R "$ROOT/css" "$ROOT/js" "$APP/Contents/Resources/web/"
+# 先编译 C++/WASM 内核（无工具链时脚本自行跳过，运行时回退 JS）
+if [ -x "$ROOT/kernel/build-wasm.sh" ]; then
+  "$ROOT/kernel/build-wasm.sh" || true
+fi
 if [ -d "$ROOT/assets" ]; then
   cp -R "$ROOT/assets" "$APP/Contents/Resources/web/"
 fi

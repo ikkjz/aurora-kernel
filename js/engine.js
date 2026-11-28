@@ -203,6 +203,9 @@
       this.selectedElement = null;
       this.logs = [];
       this.stats = { parse: 0, style: 0, layout: 0, paint: 0, nodes: 0, boxes: 0, rules: 0, sandbox: 0, load: 0, htmlParse: 0, sheets: 0, docStyles: 0 };
+      // 计算后端：js 为纯 JS 实现；C++/WASM 迁移完成后切换为 wasm
+      this.backend = 'js';
+      this.wasmStatus = 'idle';
       this._refreshScheduled = false;
       this._hoverElement = null;
       this._fonts = new Set();
@@ -243,6 +246,30 @@
 
       this.setupCanvas();
       this.bindEvents();
+      this.probeWasmBackend();
+    }
+
+    /**
+     * 探测 C++/WASM 内核是否可用。
+     * 只更新状态，不改变当前渲染路径；加载失败时保持纯 JS，页面行为不变。
+     */
+    probeWasmBackend() {
+      const bridge = typeof global !== 'undefined' ? global.AuroraKernel : null;
+      if (!bridge || typeof bridge.load !== 'function') {
+        this.wasmStatus = 'unavailable';
+        return;
+      }
+      const self = this;
+      bridge.load().then(function (state) {
+        if (self._destroyed) return;
+        self.wasmStatus = state.status;
+        // 仅当 C++ 布局真正实现后才切换后端，避免出现「声称 wasm 实际仍走 JS」
+        if (state.status === 'ready' && state.layoutReady) {
+          self.backend = 'wasm';
+        }
+        self.log('info', '内核后端：' + self.backend +
+          (state.version ? '（wasm ABI ' + state.version + '）' : ''));
+      });
     }
 
     setJavaScriptEnabled(on) {
@@ -2110,7 +2137,9 @@
         docStyles: this.stats.docStyles,
         firstPaint: this.stats.firstPaint || 0,
         trace: (this._progTrace || []).join(' '),
-        sandboxMode: this.stats.sandboxMode || ''
+        sandboxMode: this.stats.sandboxMode || '',
+        backend: this.backend,
+        wasmStatus: this.wasmStatus
       };
     }
 
