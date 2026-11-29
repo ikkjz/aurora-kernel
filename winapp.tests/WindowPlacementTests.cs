@@ -76,6 +76,25 @@ public class WindowPlacementTests
         Assert.False(plan.Center);
     }
 
+    [Theory]
+    [InlineData(-900, 100, 0, 100)]
+    [InlineData(1820, 100, 920, 100)]
+    [InlineData(100, -620, 100, 0)]
+    [InlineData(100, 980, 100, 340)]
+    public void PartiallyVisibleSavedWindowIsClampedIntoVisibleArea(
+        double left, double top, double expectedLeft, double expectedTop)
+    {
+        var saved = new WindowRect(left, top, 1000, 700);
+        var plan = WindowPlacement.ToPlan(true, 1, saved, Screen, 900, 600, false);
+
+        Assert.False(plan.Center);
+        Assert.Equal((expectedLeft, expectedTop), (plan.Bounds.Left, plan.Bounds.Top));
+        Assert.True(plan.Bounds.Left >= Screen.Left);
+        Assert.True(plan.Bounds.Top >= Screen.Top);
+        Assert.True(plan.Bounds.Right <= Screen.Right);
+        Assert.True(plan.Bounds.Bottom <= Screen.Bottom);
+    }
+
     [Fact]
     public void ValidSavedWindowIsRemembered()
     {

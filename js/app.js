@@ -256,7 +256,9 @@
   function init() {
     state.settings = Object.assign({}, DEFAULT_SETTINGS, STORAGE.get('aurora3.settings', {}));
     if (!Array.isArray(state.settings.hiddenIcons)) state.settings.hiddenIcons = [];
-    state.favorites = STORAGE.get('aurora3.favs', null) || DEFAULT_FAVS.slice();
+    const savedFavorites = STORAGE.get('aurora3.favs', null);
+    state.favorites = Array.isArray(savedFavorites) ? savedFavorites : DEFAULT_FAVS.slice();
+    // 收藏是星号按钮的主数据；Windows 快捷方式是起始页投影，书签栏保持独立。
     // 一次性清理：移除旧版默认收藏中的知乎；Windows 快捷方式继续从收藏迁移。
     const cleaned = state.favorites.filter(function (f) { return f.url !== 'https://www.zhihu.com'; });
     if (cleaned.length !== state.favorites.length) {
@@ -594,6 +596,55 @@
     renderQuick();
   }
 
+  function normalizeShortcutUrl(value) {
+    let raw = String(value || '').trim();
+    if (!raw) return '';
+    if (!/^https?:\/\//i.test(raw)) {
+      if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) return '';
+      raw = 'https://' + raw;
+    }
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+      return parsed.href;
+    } catch (e) { return ''; }
+  }
+
+  function removeShortcutAt(index) {
+    const shortcut = state.shortcuts[index];
+    if (!shortcut) return;
+    state.shortcuts.splice(index, 1);
+    state.favorites = state.favorites.filter(function (fav) { return fav.url !== shortcut.url; });
+    STORAGE.set('aurora3.shortcuts', state.shortcuts);
+    STORAGE.set('aurora3.favs', state.favorites);
+    renderShortcuts();
+    updateStarState();
+    toast('已移除「' + (shortcut.name || hostOf(shortcut.url)) + '」');
+  }
+
+  function addShortcut(name, url) {
+    if (state.shortcuts.length >= 12) { toast('最多添加 12 个快捷方式'); return false; }
+    const normalizedUrl = normalizeShortcutUrl(url);
+    if (!normalizedUrl) { toast('请输入有效的 http(s) 网址'); return false; }
+    if (state.shortcuts.some(function (fav) { return fav.url === normalizedUrl; })) {
+      toast('该网址已在快捷方式中');
+      return false;
+    }
+    const existing = state.favorites.find(function (fav) { return fav.url === normalizedUrl; });
+    const item = {
+      name: String(name || '').trim() || (existing && existing.name) || hostOf(normalizedUrl),
+      url: normalizedUrl
+    };
+    if (!existing) state.favorites.push(item);
+    state.shortcuts.push(item);
+    STORAGE.set('aurora3.favs', state.favorites);
+    STORAGE.set('aurora3.shortcuts', state.shortcuts);
+    renderShortcuts();
+    updateStarState();
+    toast('已添加快捷方式「' + item.name + '」');
+    return true;
+  }
+
   function renderShortcuts() {
     const grid = $('shortcut-grid');
     if (!grid) return;
@@ -607,11 +658,7 @@
       btn.appendChild(el('span', 'lbl', fav.name));
       btn.addEventListener('click', function () { if (fav.url) navigate(fav.url); });
       tile.appendChild(btn);
-      tile.appendChild(removeButton(function () {
-        state.shortcuts.splice(index, 1);
-        STORAGE.set('aurora3.shortcuts', state.shortcuts);
-        renderShortcuts();
-      }));
+      tile.appendChild(removeButton(function () { removeShortcutAt(index); }));
       grid.appendChild(tile);
     });
     if (state.shortcuts.length < 12) {
@@ -629,21 +676,15 @@
       const name = el('input', 'txt');
       name.placeholder = '名称';
       const url = el('input', 'txt');
-      url.placeholder = 'https://example.com';
+      url.placeholder = 'example.com 或 https://example.com';
       const save = el('button', 'btn primary', '保存');
       save.type = 'button';
-      save.addEventListener('click', function () {
-        if (state.shortcuts.length >= 12) { toast('最多添加 12 个快捷方式'); return; }
-        let parsed;
-        try {
-          parsed = new URL(url.value.trim());
-          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('scheme');
-        } catch (e) { toast('请输入有效的 http(s) 网址'); return; }
-        state.shortcuts.push({ name: name.value.trim() || parsed.hostname, url: parsed.href });
-        STORAGE.set('aurora3.shortcuts', state.shortcuts);
-        closePopover();
-        renderShortcuts();
-      });
+      function doAdd() {
+        if (addShortcut(name.value, url.value)) closePopover();
+      }
+      save.addEventListener('click', doAdd);
+      name.addEventListener('keydown', function (e) { if (e.key === 'Enter') doAdd(); });
+      url.addEventListener('keydown', function (e) { if (e.key === 'Enter') doAdd(); });
       pop.appendChild(name); pop.appendChild(url); pop.appendChild(save);
       setTimeout(function () { name.focus(); }, 20);
     });
@@ -935,7 +976,7 @@
       case 'settings': openSettings(btn); break;
       case 'adblock': toggleAdblock(btn); break;
       case 'ai': openAI(btn); break;
-      case 'star': toggleBookmark(); break;
+      case 'star': toggleFavorite(); break;
       case 'toolbox': openToolbox(btn); break;
       case 'profile': openProfile(btn); break;
     }
@@ -956,8 +997,34 @@
     const btn = document.querySelector('.tool[data-tool="star"]');
     if (!btn) return;
     const url = state.mode === 'home' ? '' : currentEngine().url;
-    const marked = !!url && state.bookmarks.some(function (f) { return f.url === url; });
+    const marked = !!url && state.favorites.some(function (f) { return f.url === url; });
     btn.classList.toggle('on', marked);
+  }
+
+  function toggleFavorite() {
+    const engine = currentEngine();
+    if (state.mode === 'home' || !/^https?:|^file:|^aurora:/i.test(engine.url)) {
+      toast('当前页面无法收藏');
+      return;
+    }
+    const url = engine.url;
+    const index = state.favorites.findIndex(function (f) { return f.url === url; });
+    if (index >= 0) {
+      state.favorites.splice(index, 1);
+      state.shortcuts = state.shortcuts.filter(function (fav) { return fav.url !== url; });
+      toast('已取消收藏');
+    } else {
+      const item = { name: engine.title || hostOf(url), url: url };
+      state.favorites.unshift(item);
+      if (state.shortcuts.length < 12 && !state.shortcuts.some(function (fav) { return fav.url === url; })) {
+        state.shortcuts.unshift(item);
+      }
+      toast('已收藏到起始页');
+    }
+    STORAGE.set('aurora3.favs', state.favorites);
+    STORAGE.set('aurora3.shortcuts', state.shortcuts);
+    renderShortcuts();
+    updateStarState();
   }
 
   function toggleBookmark() {
