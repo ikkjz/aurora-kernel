@@ -121,7 +121,15 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
         core.Settings.IsStatusBarEnabled = true;
         core.Settings.IsBuiltInErrorPageEnabled = false;
         core.Settings.IsZoomControlEnabled = true;
-        core.Settings.UserAgent = DownloadManager.UserAgent;
+        // 不再硬编码过时的 Chrome/124：UA 跟随 WebView2 实际内核版本，末尾附加 Aurora 标识，
+        // 原生下载与 fetch 桥共用同一 UA，保证页面内外一致。
+        var versionMatch = System.Text.RegularExpressions.Regex.Match(
+            environment.BrowserVersionString ?? "", @"\d+(\.\d+)+");
+        var chromeVersion = versionMatch.Success ? versionMatch.Value : "124.0.0.0";
+        core.Settings.UserAgent =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
+            "Chrome/" + chromeVersion + " Safari/537.36 Aurora/1.0";
+        DownloadManager.UserAgent = core.Settings.UserAgent;
         core.SetVirtualHostNameToFolderMapping("aurora.local", owner.WebDirectory,
             CoreWebView2HostResourceAccessKind.Allow);
 

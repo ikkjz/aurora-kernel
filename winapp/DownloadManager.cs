@@ -61,6 +61,7 @@ public static class DownloadManager
         status?.Invoke("已下载：" + Path.GetFileName(target));
     }
 
-    public const string UserAgent =
+    // 默认回退 UA；启动时会被替换为 WebView2 真实内核版本 + Aurora 标识（见 BrowserTab）
+    public static string UserAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 }
