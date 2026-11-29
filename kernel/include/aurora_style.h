@@ -24,7 +24,11 @@ extern "C" {
 //       u16 specA
 //       u16 specB
 //       u16 specC
-//       u16 reserved
+//       u16 keyType         末段复合选择器的索引键：0=通用 1=id 2=class 3=tag
+//       u32 keyLen
+//       u8  keyBytes[keyLen] 键字符串；4 字节对齐，尾部零填充
+//                            （与 js/style.js buildRuleIndex 的末段取键规则一致，仅作候选预筛，
+//                             不会漏掉可匹配的规则）
 //     u32 declCount
 //     decl:
 //       u32 propLen

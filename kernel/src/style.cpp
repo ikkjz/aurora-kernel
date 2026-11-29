@@ -29,10 +29,12 @@ struct RuleEntry {
 
 struct SelEntry {
   uint32_t recAddr;
+  uint32_t keyOff;    // 相对规则表起始
+  uint32_t keyLen;
+  uint16_t keyType;   // 0=通用 1=id 2=class 3=tag
   uint16_t specA;
   uint16_t specB;
   uint16_t specC;
-  uint16_t reserved;
 };
 
 RuleEntry g_rules[MAX_RULES];
@@ -57,6 +59,28 @@ inline void wr32(uint8_t* p, uint32_t v) {
 }
 
 inline uint32_t pad4(uint32_t n) { return (n + 3u) & ~3u; }
+
+inline uint8_t lower(uint8_t c) {
+  return (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32) : c;
+}
+
+inline bool eqB(const uint8_t* a, uint32_t an, const uint8_t* b, uint32_t bn) {
+  if (an != bn) return false;
+  for (uint32_t i = 0; i < an; i++) if (a[i] != b[i]) return false;
+  return true;
+}
+
+inline bool eqCI(const uint8_t* a, uint32_t an, const uint8_t* b, uint32_t bn) {
+  if (an != bn) return false;
+  for (uint32_t i = 0; i < an; i++) if (lower(a[i]) != lower(b[i])) return false;
+  return true;
+}
+
+inline bool eqCILit(const uint8_t* a, uint32_t an, const char* lit, uint32_t ln) {
+  if (an != ln) return false;
+  for (uint32_t i = 0; i < ln; i++) if (lower(a[i]) != (uint8_t)lit[i]) return false;
+  return true;
+}
 
 // p 为空时只累计长度（用于容量探测）
 struct Out {
@@ -122,13 +146,18 @@ bool parseRules(uint32_t rulesPtr) {
       uint16_t a = rd16(p); p += 2;
       uint16_t b = rd16(p); p += 2;
       uint16_t c = rd16(p); p += 2;
-      p += 2;  // reserved
+      uint16_t kt = rd16(p); p += 2;
+      uint32_t keyLen = rd32(p); p += 4;
+      uint32_t keyOff = (uint32_t)(p - base);
+      p += pad4(keyLen);
       SelEntry& e = g_sels[g_selCount++];
       e.recAddr = rec;
+      e.keyOff = keyOff;
+      e.keyLen = keyLen;
+      e.keyType = kt;
       e.specA = a;
       e.specB = b;
       e.specC = c;
-      e.reserved = 0;
     }
     uint32_t declCount = rd32(p); p += 4;
     uint32_t declOff = (uint32_t)(p - base);
@@ -149,7 +178,44 @@ bool parseRules(uint32_t rulesPtr) {
   return true;
 }
 
-// 输出一条规则的全部声明，附带命中选择器的特异性与规则 order
+// 末段索引键预筛：只做“能否可能匹配”的判断，宁可多放行也不漏
+bool keyMatches(const uint8_t* domBase, const uint8_t* rulesBase,
+                const AuroraDomNode* node, const SelEntry& sel) {
+  if (sel.keyType == 0) return true;
+  const uint8_t* key = rulesBase + sel.keyOff;
+  uint32_t tn = sel.keyLen;
+
+  if (sel.keyType == 2) {  // class：在 " a b " 中做整词匹配
+    const uint8_t* s = domBase + node->classOff;
+    uint32_t n = node->classLen;
+    if (tn == 0 || n < tn) return false;
+    for (uint32_t i = 0; i + tn <= n; i++) {
+      if ((i == 0 || s[i - 1] == ' ') && (i + tn == n || s[i + tn] == ' ') &&
+          eqB(s + i, tn, key, tn)) return true;
+    }
+    return false;
+  }
+
+  if (sel.keyType == 3) {  // tag：大小写不敏感
+    return eqCI(domBase + node->tagOff, node->tagLen, key, tn);
+  }
+
+  // id：遍历属性表找 id
+  const uint8_t* attrs = domBase + node->attrOff;
+  for (uint32_t i = 0; i < node->attrCount; i++) {
+    const uint8_t* at = attrs + i * 16;
+    uint32_t nameOff = rd32(at);
+    uint32_t nameLen = rd32(at + 4);
+    if (eqCILit(domBase + nameOff, nameLen, "id", 2)) {
+      uint32_t valOff = rd32(at + 8);
+      uint32_t valLen = rd32(at + 12);
+      return eqB(domBase + valOff, valLen, key, tn);
+    }
+  }
+  return false;
+}
+
+
 uint32_t emitDecls(Out& out, const uint8_t* base, const RuleEntry& rule,
                    uint16_t specA, uint16_t specB, uint16_t specC) {
   const uint8_t* p = base + rule.declOff;
@@ -205,6 +271,9 @@ uint32_t cascade(uint32_t domPtr, uint32_t rulesPtr, uint32_t outPtr, uint32_t o
       continue;
     }
 
+    const AuroraDomNode* node =
+        (const AuroraDomNode*)(domBase + nodeOff + nodeId * NODE_SIZE);
+
     uint32_t headerPos = out.pos;
     out.u32(0);  // 声明数占位
 
@@ -219,6 +288,7 @@ uint32_t cascade(uint32_t domPtr, uint32_t rulesPtr, uint32_t outPtr, uint32_t o
       uint16_t specA = 0, specB = 0, specC = 0;
       for (uint32_t k = 0; k < rule.selCount; k++) {
         const SelEntry& sel = g_sels[rule.selOff + k];
+        if (!keyMatches(domBase, rulesBase, node, sel)) continue;
         uint32_t res = aurora_selector_matches(domPtr, nodeId, sel.recAddr);
         if (res == UNKNOWN) { unsupported = true; break; }
         if (res == 1) {

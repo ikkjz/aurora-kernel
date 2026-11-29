@@ -674,6 +674,16 @@
     if (typeof ex.aurora_style_ready === 'function' && ex.aurora_style_ready() !== 1) return null;
 
     // 1) 收集规则（只保留非伪元素选择器）并计算规则表字节数
+    function keyOfSel(sel) {
+      var parts = sel.parts;
+      if (!parts || !parts.length) return { t: 0, s: '' };
+      var c = parts[parts.length - 1].compound || {};
+      if (c.id) return { t: 1, s: c.id };
+      if (c.classes && c.classes.length) return { t: 2, s: c.classes[0] };
+      if (c.tag) return { t: 3, s: c.tag };
+      return { t: 0, s: '' };
+    }
+
     var plan = [];
     var total = 4;
     for (var i = 0; i < rules.length; i++) {
@@ -681,13 +691,17 @@
       var sels = rule.selectors;
       if (!sels || !sels.length) continue;
       var list = [];
+      var selBytes = 0;
       for (var k = 0; k < sels.length; k++) {
         var sel = sels[k];
         if (!sel || sel.pseudoElement) continue;
         var addr = matchCtx.map.get(sel);
         if (addr === undefined) return null;
         var spec = sel.specificity || [0, 0, 0];
-        list.push({ addr: addr, a: spec[0] | 0, b: spec[1] | 0, c: spec[2] | 0 });
+        var key = keyOfSel(sel);
+        var kb = key.s ? utf8Encode(key.s) : new Uint8Array(0);
+        list.push({ addr: addr, a: spec[0] | 0, b: spec[1] | 0, c: spec[2] | 0, kt: key.t, kb: kb });
+        selBytes += 16 + ((kb.length + 3) & ~3);
       }
       if (!list.length) continue;
       var decls = rule.declarations || [];
@@ -701,7 +715,7 @@
         vbytes.push(vb);
         declBytes += 4 + ((pb.length + 3) & ~3) + 4 + ((vb.length + 3) & ~3) + 4;
       }
-      total += 4 + 4 + list.length * 12 + 4 + declBytes;
+      total += 4 + 4 + selBytes + 4 + declBytes;
       plan.push({ order: rule._order | 0, sels: list, decls: decls, pbytes: pbytes, vbytes: vbytes });
     }
 
@@ -724,7 +738,8 @@
       for (var s = 0; s < pr.sels.length; s++) {
         var se = pr.sels[s];
         w32(se.addr);
-        w16(se.a); w16(se.b); w16(se.c); w16(0);
+        w16(se.a); w16(se.b); w16(se.c); w16(se.kt);
+        w32(se.kb.length); wb(se.kb); wp(((se.kb.length + 3) & ~3) - se.kb.length);
       }
       w32(pr.decls.length);
       for (var q = 0; q < pr.decls.length; q++) {
