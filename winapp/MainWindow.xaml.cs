@@ -15,6 +15,9 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<BrowserTab> tabs = [];
     private readonly DispatcherTimer sessionTimer = new() { Interval = TimeSpan.FromMilliseconds(800) };
     private readonly DispatcherTimer toastTimer = new() { Interval = TimeSpan.FromMilliseconds(2200) };
+    private readonly DispatcherTimer metricsTimer = new() { Interval = TimeSpan.FromSeconds(3) };
+    private readonly SessionSnapshot? initialSession;
+    private readonly SystemMetrics systemMetrics = new();
     private CoreWebView2Environment? environment;
     private BrowserTab? activeTab;
     private bool restoringSession;
@@ -25,6 +28,9 @@ public partial class MainWindow : Window
         InitializeComponent();
         DataContext = this;
         Title = "Aurora";
+        initialSession = SessionStore.Load();
+        RestoreWindowBounds(initialSession);
+        metricsTimer.Tick += (_, _) => InjectMetrics();
         sessionTimer.Tick += (_, _) =>
         {
             sessionTimer.Stop();
@@ -70,12 +76,11 @@ public partial class MainWindow : Window
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Aurora", "WebView2");
             environment = await CoreWebView2Environment.CreateAsync(null, userDataFolder);
             restoringSession = true;
-            var snapshot = SessionStore.Load();
+            var snapshot = initialSession;
             if (snapshot is not null)
             {
                 ThemeManager.Apply(snapshot.DarkMode);
                 UpdateThemeMenuItem();
-                RestoreWindowBounds(snapshot);
                 BrowserTab? restoredActive = null;
                 for (var i = 0; i < snapshot.Urls.Count && i < 50; i++)
                 {
@@ -93,6 +98,8 @@ public partial class MainWindow : Window
             restoringSession = false;
             if (tabs.Count == 0)
                 await CreateTabAsync();
+            metricsTimer.Start();
+            InjectMetrics();
         }
         catch (Exception ex)
         {
@@ -264,27 +271,45 @@ public partial class MainWindow : Window
 
     private void FocusContent() => activeTab?.WebView.Focus();
 
-    private void RestoreWindowBounds(SessionSnapshot snapshot)
+    private void RestoreWindowBounds(SessionSnapshot? snapshot)
     {
-        if (snapshot.Width >= MinWidth && snapshot.Height >= MinHeight)
+        var work = new WindowRect(SystemParameters.WorkArea.Left, SystemParameters.WorkArea.Top,
+            SystemParameters.WorkArea.Width, SystemParameters.WorkArea.Height);
+        var saved = snapshot is null ? default : new WindowRect(snapshot.Left, snapshot.Top, snapshot.Width, snapshot.Height);
+        var plan = WindowPlacement.ToPlan(snapshot is not null, snapshot?.PlacementVersion ?? 0,
+            saved, work, MinWidth, MinHeight, snapshot?.Maximized == true,
+            new WindowRect(SystemParameters.VirtualScreenLeft, SystemParameters.VirtualScreenTop,
+                SystemParameters.VirtualScreenWidth, SystemParameters.VirtualScreenHeight));
+        Left = plan.Bounds.Left;
+        Top = plan.Bounds.Top;
+        Width = plan.Bounds.Width;
+        Height = plan.Bounds.Height;
+        WindowState = plan.Maximized ? WindowState.Maximized : WindowState.Normal;
+    }
+
+    private void InjectMetrics()
+    {
+        var tab = activeTab;
+        if (tab is null || tab.Kind == AuroraPageKind.Web || tab.WebView.CoreWebView2?.Source is not { } source
+            || !Uri.TryCreate(source, UriKind.Absolute, out var uri) || uri.Scheme != "https" || uri.Host != "aurora.local")
+            return;
+        var metrics = systemMetrics.Next();
+        var json = System.Text.Json.JsonSerializer.Serialize(new
         {
-            Width = snapshot.Width;
-            Height = snapshot.Height;
-        }
-        var screenLeft = SystemParameters.VirtualScreenLeft;
-        var screenTop = SystemParameters.VirtualScreenTop;
-        var screenRight = screenLeft + SystemParameters.VirtualScreenWidth;
-        var screenBottom = screenTop + SystemParameters.VirtualScreenHeight;
-        var visible = snapshot.Left + Width > screenLeft + 40 && snapshot.Left < screenRight - 40
-                      && snapshot.Top + Height > screenTop + 40 && snapshot.Top < screenBottom - 40;
-        if (visible)
+            cpu = metrics.CpuPercent,
+            memAvailPct = metrics.MemoryAvailablePercent,
+            ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+        });
+        try
         {
-            WindowStartupLocation = WindowStartupLocation.Manual;
-            Left = snapshot.Left;
-            Top = snapshot.Top;
+            var script = "window.__auroraPerf=" + json + ";" +
+                "if(window.AuroraApp&&AuroraApp.engine&&typeof AuroraApp.engine.samplePerformance==='function'){AuroraApp.engine.samplePerformance(true);}";
+            _ = tab.WebView.CoreWebView2.ExecuteScriptAsync(script);
         }
-        if (snapshot.Maximized)
-            WindowState = WindowState.Maximized;
+        catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException)
+        {
+            // Metrics are advisory; a page unload must never interrupt the browser shell.
+        }
     }
 
     private void ScheduleSessionSave()
@@ -312,7 +337,8 @@ public partial class MainWindow : Window
                 Width = bounds.Width,
                 Height = bounds.Height,
                 Maximized = WindowState == WindowState.Maximized,
-                DarkMode = ThemeManager.IsDark
+                DarkMode = ThemeManager.IsDark,
+                PlacementVersion = 1
             });
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -323,6 +349,7 @@ public partial class MainWindow : Window
     private void Window_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
         sessionTimer.Stop();
+        metricsTimer.Stop();
         SaveSession();
     }
 

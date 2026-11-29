@@ -92,6 +92,9 @@
     tabSeq: 1,
     settings: DEFAULT_SETTINGS,
     favorites: [],
+    shortcuts: [],
+    bookmarks: [],
+    quicknote: '',
     recents: [],
     notifications: DEFAULT_NOTIFICATIONS.slice(),
     services: DEFAULT_SERVICES.slice(),
@@ -163,6 +166,60 @@
     return node;
   }
 
+  function iconFailures() {
+    const cache = STORAGE.get('aurora3.iconFail', {});
+    return cache && typeof cache === 'object' ? cache : {};
+  }
+
+  function faviconFor(url, name) {
+    let target;
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return avatar(name);
+      target = new URL('/favicon.ico', parsed.origin).href;
+    } catch (e) { return avatar(name); }
+    const failures = iconFailures();
+    if (Date.now() - (failures[new URL(url).hostname] || 0) < 7 * 24 * 3600 * 1000) return avatar(name);
+    const img = el('img', 'favicon');
+    img.alt = '';
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.referrerPolicy = 'no-referrer';
+    let settled = false;
+    const fail = function () {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const latest = iconFailures();
+      latest[new URL(url).hostname] = Date.now();
+      STORAGE.set('aurora3.iconFail', latest);
+      if (img.parentNode) img.parentNode.replaceChild(avatar(name), img);
+    };
+    const timer = setTimeout(fail, 4000);
+    img.addEventListener('load', function () { settled = true; clearTimeout(timer); }, { once: true });
+    img.addEventListener('error', fail, { once: true });
+    img.src = target;
+    return img;
+  }
+
+  function removeButton(container) {
+    const btn = el('button', 'remove-item', '×');
+    btn.type = 'button';
+    btn.title = '删除';
+    btn.addEventListener('click', function (e) { e.stopPropagation(); container(); });
+    return btn;
+  }
+
+  function bindStorage() {
+    window.addEventListener('storage', function (e) {
+      if (e.key === 'aurora3.quicknote') {
+        state.quicknote = STORAGE.get('aurora3.quicknote', '');
+        const note = $('quicknote');
+        if (note && note.value !== state.quicknote) note.value = state.quicknote;
+      }
+    });
+  }
+
   function toast(message) {
     const node = $('toast');
     if (!node) return;
@@ -181,11 +238,16 @@
         if (ctrl) ctrl.abort();
         reject(new Error('timeout'));
       }, timeout || 2500);
-      fetch(url, ctrl ? { signal: ctrl.signal } : undefined).then(function (res) {
-        clearTimeout(timer);
+      fetch(url, ctrl ? { signal: ctrl.signal, cache: 'no-store' } : { cache: 'no-store' }).then(function (res) {
         if (!res.ok) throw new Error('status ' + res.status);
         return res.json();
-      }).then(resolve, reject);
+      }).then(function (json) {
+        clearTimeout(timer);
+        resolve(json);
+      }, function (err) {
+        clearTimeout(timer);
+        reject(err);
+      });
     });
   }
 
@@ -195,13 +257,19 @@
     state.settings = Object.assign({}, DEFAULT_SETTINGS, STORAGE.get('aurora3.settings', {}));
     if (!Array.isArray(state.settings.hiddenIcons)) state.settings.hiddenIcons = [];
     state.favorites = STORAGE.get('aurora3.favs', null) || DEFAULT_FAVS.slice();
-    // 一次性清理：移除旧版默认收藏中的知乎
+    // 一次性清理：移除旧版默认收藏中的知乎；Windows 快捷方式继续从收藏迁移。
     const cleaned = state.favorites.filter(function (f) { return f.url !== 'https://www.zhihu.com'; });
     if (cleaned.length !== state.favorites.length) {
       state.favorites = cleaned;
       STORAGE.set('aurora3.favs', state.favorites);
     }
+    const savedShortcuts = STORAGE.get('aurora3.shortcuts', null);
+    state.shortcuts = Array.isArray(savedShortcuts) ? savedShortcuts : (state.favorites.slice());
+    const savedBookmarks = STORAGE.get('aurora3.bookmarks', []);
+    state.bookmarks = Array.isArray(savedBookmarks) ? savedBookmarks : [];
+    state.quicknote = STORAGE.get('aurora3.quicknote', '') || '';
     state.recents = STORAGE.get('aurora3.recent', null) || [];
+    bindStorage();
 
     bindTabs();
     bindToolbar();
@@ -288,6 +356,7 @@
     };
     state.tabs.push(tab);
     if (activate) {
+      state.tabs.forEach(function (item) { if (item.engine) item.engine.setActive(false); });
       state.activeTabId = tab.id;
       // 起始页标签尚未创建引擎，清空活动引擎引用，避免操作上一个标签的画布
       state.engine = null;
@@ -358,6 +427,7 @@
     if (!wrap) return;
     wrap.hidden = false;
     state.tabs.forEach(function (t) {
+      if (t.engine) t.engine.setActive(t === tab);
       if (t.container) t.container.hidden = t !== tab;
     });
   }
@@ -366,6 +436,7 @@
     const wrap = $('canvas-wrap');
     if (wrap) wrap.hidden = true;
     state.tabs.forEach(function (t) {
+      if (t.engine) t.engine.setActive(false);
       if (t.container) t.container.hidden = true;
     });
   }
@@ -416,6 +487,7 @@
     if (tab.url === 'about:start' || !tab.engine) {
       showHome();
     } else {
+      tab.engine.setActive(true);
       hideHome();
       applyViewport();
     }
@@ -509,106 +581,122 @@
   function hideHome() {
     state.mode = 'page';
     $('home').hidden = true;
-    showTabPage(activeTab());
+    const tab = activeTab();
+    if (tab && tab.engine) tab.engine.setActive(true);
+    showTabPage(tab);
   }
 
   function renderHome() {
-    renderFavorites();
+    renderShortcuts();
+    renderBookmarks();
     renderRecent();
     renderServices();
     renderQuick();
   }
 
-  /* 站点图标：自动抓取 favicon，失败回退首字母头像 */
-  function siteIcon(name, url) {
-    const wrap = el('span', 'avatar site');
-    let host = '';
-    try { host = new URL(url).host; } catch (e) { /* 非法 URL */ }
-    if (!host) {
-      wrap.classList.add('fb');
-      wrap.textContent = initialOf(name);
-      return wrap;
-    }
-    const img = document.createElement('img');
-    img.alt = '';
-    img.addEventListener('error', function () {
-      wrap.textContent = initialOf(name || host);
-      wrap.classList.add('fb');
-      if (img.parentNode === wrap) wrap.removeChild(img);
-    });
-    img.src = 'https://' + host + '/favicon.ico';
-    wrap.appendChild(img);
-    return wrap;
-  }
-
-  function renderFavorites() {
-    const grid = $('fav-grid');
+  function renderShortcuts() {
+    const grid = $('shortcut-grid');
     if (!grid) return;
     grid.innerHTML = '';
-    state.favorites.forEach(function (fav) {
-      const btn = el('button', 'fav-item');
+    state.shortcuts.forEach(function (fav, index) {
+      const tile = el('div', 'shortcut-item');
+      const btn = el('button', 'shortcut-link');
       btn.type = 'button';
-      btn.title = fav.url + '（悬停点 × 移除）';
-      btn.appendChild(siteIcon(fav.name, fav.url));
+      btn.title = fav.url;
+      btn.appendChild(faviconFor(fav.url, fav.name));
       btn.appendChild(el('span', 'lbl', fav.name));
-      const x = el('span', 'fav-x', '×');
-      x.title = '移除收藏';
-      x.addEventListener('click', function (e) {
-        e.stopPropagation();
-        state.favorites = state.favorites.filter(function (f) { return f !== fav; });
-        STORAGE.set('aurora3.favs', state.favorites);
-        renderFavorites();
-        toast('已移除「' + fav.name + '」');
-      });
-      btn.appendChild(x);
       btn.addEventListener('click', function () { if (fav.url) navigate(fav.url); });
-      grid.appendChild(btn);
+      tile.appendChild(btn);
+      tile.appendChild(removeButton(function () {
+        state.shortcuts.splice(index, 1);
+        STORAGE.set('aurora3.shortcuts', state.shortcuts);
+        renderShortcuts();
+      }));
+      grid.appendChild(tile);
     });
-    // 末位固定"添加"格子
-    const add = el('button', 'fav-item fav-add');
-    add.type = 'button';
-    add.title = '添加收藏';
-    add.appendChild(el('span', 'avatar add', '+'));
-    add.appendChild(el('span', 'lbl', '添加'));
-    add.addEventListener('click', function () { openAddFav(add); });
-    grid.appendChild(add);
+    if (state.shortcuts.length < 12) {
+      const add = el('button', 'shortcut-add', '+');
+      add.type = 'button';
+      add.title = '添加快捷方式';
+      add.addEventListener('click', function (e) { e.stopPropagation(); openShortcutForm(add); });
+      grid.appendChild(add);
+    }
   }
 
-  function openAddFav(anchor) {
-    togglePopover(anchor, 'addfav', function (pop) {
-      pop.appendChild(el('div', 'pop-title', '添加收藏'));
-      const urlIn = el('input', 'sel');
-      urlIn.type = 'text';
-      urlIn.placeholder = '网址，如 example.com';
-      const nameIn = el('input', 'sel');
-      nameIn.type = 'text';
-      nameIn.placeholder = '名称（可留空，默认用域名）';
-      const save = el('button', 'btn primary');
+  function openShortcutForm(anchor) {
+    togglePopover(anchor, 'shortcut-form', function (pop) {
+      pop.appendChild(el('div', 'pop-title', '添加快捷方式'));
+      const name = el('input', 'txt');
+      name.placeholder = '名称';
+      const url = el('input', 'txt');
+      url.placeholder = 'https://example.com';
+      const save = el('button', 'btn primary', '保存');
       save.type = 'button';
-      save.textContent = '添加';
-      function doAdd() {
-        let u = urlIn.value.trim();
-        if (!u) { toast('请输入网址'); return; }
-        if (!/^https?:\/\//i.test(u)) u = 'https://' + u;
-        let host = '';
-        try { host = new URL(u).host; } catch (e) { /* 非法 */ }
-        if (!host) { toast('网址无效'); return; }
-        if (state.favorites.some(function (f) { return f.url === u; })) { toast('该网址已在收藏中'); return; }
-        const name = nameIn.value.trim() || host;
-        state.favorites.push({ name: name, url: u });
-        STORAGE.set('aurora3.favs', state.favorites);
-        renderFavorites();
-        toast('已添加收藏「' + name + '」');
+      save.addEventListener('click', function () {
+        if (state.shortcuts.length >= 12) { toast('最多添加 12 个快捷方式'); return; }
+        let parsed;
+        try {
+          parsed = new URL(url.value.trim());
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('scheme');
+        } catch (e) { toast('请输入有效的 http(s) 网址'); return; }
+        state.shortcuts.push({ name: name.value.trim() || parsed.hostname, url: parsed.href });
+        STORAGE.set('aurora3.shortcuts', state.shortcuts);
         closePopover();
-      }
-      save.addEventListener('click', doAdd);
-      urlIn.addEventListener('keydown', function (e) { if (e.key === 'Enter') doAdd(); });
-      nameIn.addEventListener('keydown', function (e) { if (e.key === 'Enter') doAdd(); });
-      pop.appendChild(urlIn);
-      pop.appendChild(nameIn);
-      pop.appendChild(save);
-      setTimeout(function () { urlIn.focus(); }, 60);
+        renderShortcuts();
+      });
+      pop.appendChild(name); pop.appendChild(url); pop.appendChild(save);
+      setTimeout(function () { name.focus(); }, 20);
     });
+  }
+
+  function renderBookmarks() {
+    const bar = $('bookmarkbar');
+    if (!bar) return;
+    bar.innerHTML = '';
+    bar.hidden = !state.bookmarks.length;
+    state.bookmarks.forEach(function (mark) {
+      const item = el('div', 'bookmark');
+      const open = el('button', 'bookmark-open');
+      open.type = 'button';
+      open.title = mark.url;
+      open.appendChild(faviconFor(mark.url, mark.name));
+      open.appendChild(el('span', null, mark.name || hostOf(mark.url)));
+      open.addEventListener('click', function () { navigate(mark.url); });
+      item.appendChild(open);
+      item.appendChild(removeButton(function () { removeBookmark(mark.url); }));
+      bar.appendChild(item);
+    });
+    if (state.bookmarks.length) {
+      const all = el('button', 'bookmark-all', '管理');
+      all.type = 'button';
+      all.addEventListener('click', function (e) { e.stopPropagation(); openBookmarks(all); });
+      bar.appendChild(all);
+    }
+  }
+
+  function openBookmarks(anchor) {
+    togglePopover(anchor, 'bookmarks', function (pop) {
+      pop.appendChild(el('div', 'pop-title', '书签管理'));
+      if (!state.bookmarks.length) { pop.appendChild(el('div', 'pop-empty', '暂无书签，按 Ctrl+D 收藏当前页。')); return; }
+      state.bookmarks.forEach(function (mark) {
+        const row = el('div', 'bookmark-row');
+        const open = el('button', 'bookmark-open');
+        open.type = 'button';
+        open.appendChild(faviconFor(mark.url, mark.name));
+        open.appendChild(el('span', null, mark.name));
+        open.addEventListener('click', function () { navigate(mark.url); });
+        row.appendChild(open);
+        row.appendChild(removeButton(function () { removeBookmark(mark.url); closePopover(); openBookmarks(anchor); }));
+        pop.appendChild(row);
+      });
+    });
+  }
+
+  function removeBookmark(url) {
+    state.bookmarks = state.bookmarks.filter(function (b) { return b.url !== url; });
+    STORAGE.set('aurora3.bookmarks', state.bookmarks);
+    renderBookmarks();
+    updateStarState();
   }
 
   function renderRecent() {
@@ -624,7 +712,7 @@
       const btn = el('button', 'recent-item');
       btn.type = 'button';
       btn.title = item.url + (item.visits > 1 ? ' · 访问 ' + item.visits + ' 次' : '');
-      btn.appendChild(siteIcon(item.title || '', item.url));
+      btn.appendChild(faviconFor(item.url, item.title || hostOf(item.url)));
       btn.appendChild(el('span', 'lbl', hostOf(item.url)));
       if (item.visits > 1) btn.appendChild(el('span', 'cnt', item.visits + ' 次'));
       btn.addEventListener('click', function () { navigate(item.url); });
@@ -652,20 +740,26 @@
 
   function renderQuick() {
     const list = $('quick-list');
-    if (!list) return;
-    list.innerHTML = '';
-    state.quick.forEach(function (item) {
-      const btn = el('button', 'quick-tile');
-      btn.type = 'button';
-      btn.title = item.name;
-      btn.appendChild(el('span', 'qt-ico', item.glyph || initialOf(item.name)));
-      btn.appendChild(el('span', 'qt-lbl', item.name));
-      btn.addEventListener('click', function () {
-        if (item.url) navigate(item.url);
-        else toast('「' + item.name + '」快捷入口即将上线');
+    if (list) {
+      list.innerHTML = '';
+      state.quick.forEach(function (item) {
+        const btn = el('button', 'quick-tile');
+        btn.type = 'button';
+        btn.title = item.name;
+        btn.appendChild(el('span', 'qt-ico', item.glyph || initialOf(item.name)));
+        btn.appendChild(el('span', 'qt-lbl', item.name));
+        btn.addEventListener('click', function () {
+          if (item.url) navigate(item.url);
+          else toast('「' + item.name + '」快捷入口即将上线');
+        });
+        list.appendChild(btn);
       });
-      list.appendChild(btn);
-    });
+    }
+    const note = $('quicknote');
+    if (!note) return;
+    if (note.value !== state.quicknote) note.value = state.quicknote;
+    const status = $('note-status');
+    if (status) status.textContent = '已自动保存';
   }
 
   /* 外壳（WPF）历史是权威来源：按访问次数取前六名，本地未入库记录补位 */
@@ -685,6 +779,16 @@
   }
 
   function bindHome() {
+    const note = $('quicknote');
+    if (note) {
+      note.value = state.quicknote;
+      note.addEventListener('input', debounce(function () {
+        state.quicknote = note.value;
+        STORAGE.set('aurora3.quicknote', state.quicknote);
+        const status = $('note-status');
+        if (status) status.textContent = '已自动保存';
+      }, 400));
+    }
     $('home-search').addEventListener('submit', function (e) {
       e.preventDefault();
       const value = $('home-query').value.trim();
@@ -852,27 +956,27 @@
     const btn = document.querySelector('.tool[data-tool="star"]');
     if (!btn) return;
     const url = state.mode === 'home' ? '' : currentEngine().url;
-    const marked = !!url && state.favorites.some(function (f) { return f.url === url; });
+    const marked = !!url && state.bookmarks.some(function (f) { return f.url === url; });
     btn.classList.toggle('on', marked);
   }
 
   function toggleBookmark() {
     const engine = currentEngine();
-    if (state.mode === 'home' || !/^https?:|^file:/i.test(engine.url)) {
+    if (state.mode === 'home' || !/^https?:|^file:|^aurora:/i.test(engine.url)) {
       toast('当前页面无法收藏');
       return;
     }
     const url = engine.url;
-    const index = state.favorites.findIndex(function (f) { return f.url === url; });
+    const index = state.bookmarks.findIndex(function (f) { return f.url === url; });
     if (index >= 0) {
-      state.favorites.splice(index, 1);
-      toast('已取消收藏');
+      state.bookmarks.splice(index, 1);
+      toast('已移除书签');
     } else {
-      state.favorites.unshift({ name: engine.title || hostOf(url), url: url });
-      toast('已收藏到起始页');
+      state.bookmarks.unshift({ name: engine.title || hostOf(url), url: url, time: Date.now() });
+      toast('已添加书签');
     }
-    STORAGE.set('aurora3.favs', state.favorites);
-    renderFavorites();
+    STORAGE.set('aurora3.bookmarks', state.bookmarks);
+    renderBookmarks();
     updateStarState();
   }
 
@@ -1153,7 +1257,7 @@
 
       const items = [
         ['历史记录', function () { toast('已访问 ' + state.recents.length + ' 个页面'); closePopover(); }],
-        ['书签', function () { toast('起始页共有 ' + state.favorites.length + ' 个收藏'); closePopover(); }],
+        ['书签', function () { openBookmarks(anchor); }],
         ['设置', function () { openSettings(anchor); }],
         ['关于 Aurora', function () { toast('Aurora 内核 · 自研渲染引擎'); closePopover(); }]
       ];
@@ -1443,6 +1547,9 @@
       e.preventDefault();
       $('url').focus();
       $('url').select();
+    } else if (key === 'd') {
+      e.preventDefault();
+      toggleBookmark();
     } else if (key === 'r') {
       e.preventDefault();
       reload();
@@ -1497,6 +1604,10 @@
       ['样式计算', (stats.style || 0).toFixed(1), 'ms'],
       ['布局', (stats.layout || 0).toFixed(1), 'ms'],
       ['绘制', (stats.paint || 0).toFixed(1), 'ms'],
+      ['绘制带', stats.paintBands || 1, ''],
+      ['首带', (stats.paintFirstBandMs || 0).toFixed(1), 'ms'],
+      ['分步总耗时', (stats.paintTotalMs || 0).toFixed(1), 'ms'],
+      ['性能档位', engine.perf ? engine.perf.tier : 'balanced', ''],
       ['文档高度', Math.round(engine.docHeight || 0), 'px'],
       ['滚动位置', Math.round(engine.scrollY || 0), 'px']
     ];
@@ -1770,22 +1881,24 @@
 
   /** 天气：先用本地缓存立刻显示，再异步换成实时数据 */
   function initWeather() {
+    const box = $('weather');
+    if (box) box.addEventListener('click', function () { box.classList.remove('failed'); refreshWeather(true); });
     const cached = STORAGE.get('aurora3.weather', null);
     if (cached && cached.temp != null) {
       renderWeather(cached);
-      // 30 分钟内的数据够新，不必立刻再请求
       if (Date.now() - (cached.time || 0) < 30 * 60 * 1000) return;
     }
     refreshWeather();
-    setInterval(refreshWeather, 30 * 60 * 1000);
+    setInterval(function () { refreshWeather(); }, 30 * 60 * 1000);
   }
 
-  function refreshWeather() {
-    locateWeatherCity().then(function (loc) {
+  function refreshWeather(force) {
+    const box = $('weather');
+    if (box) { box.classList.remove('failed'); renderWeatherHint('获取中…'); }
+    return locateWeatherCity(force).then(function (loc) {
       const url = 'https://api.open-meteo.com/v1/forecast?latitude=' + loc.lat +
         '&longitude=' + loc.lon +
         '&current=temperature_2m,relative_humidity_2m,weather_code&timezone=auto';
-      // 城市名与天气并行请求：IP 服务返回的多是英文名，这里换成中文
       const cityName = localizeCityName(loc.city);
       return Promise.all([fetchJSON(url, 6000), cityName]).then(function (out) {
         const res = out[0];
@@ -1801,9 +1914,16 @@
         };
         STORAGE.set('aurora3.weather', data);
         renderWeather(data);
+        if (loc.source === 'fallback' && box) {
+          box.classList.add('failed');
+          renderWeatherHint('定位失败，点击重试');
+        }
+        if (box) box.title = 'IP 大致位置 · ' + loc.source + ' · 点击刷新';
       });
     }).catch(function () {
-      if (!STORAGE.get('aurora3.weather', null)) renderWeatherHint('获取失败');
+      const cached = STORAGE.get('aurora3.weather', null);
+      if (cached && cached.temp != null) renderWeather(cached);
+      if (box) { box.classList.add('failed'); renderWeatherHint('获取失败，点击重试'); }
     });
   }
 
@@ -1819,23 +1939,72 @@
     }, function () { return name; });
   }
 
-  /** 定位：自定义城市 > GPS（自动模式）> IP > 北京；缓存记录模式，切换后自动失效 */
-  function locateWeatherCity() {
+  /** 定位：自定义城市 > GPS（自动模式）> 多源 IP > 北京；缓存随定位模式失效。 */
+  function locateWeatherCity(force) {
     const mode = state.settings.geoMode || 'auto';
-    if (mode === 'city' && state.settings.geoCity && state.settings.geoCity.lat != null) {
-      const c = state.settings.geoCity;
-      return Promise.resolve({ lat: c.lat, lon: c.lon, city: c.name || '' });
+    if (mode === 'city' && state.settings.geoCity && validCoords(state.settings.geoCity.lat, state.settings.geoCity.lon)) {
+      const city = state.settings.geoCity;
+      return Promise.resolve({ lat: city.lat, lon: city.lon, city: city.name || '', source: 'city', mode: mode, time: Date.now() });
     }
     const cached = STORAGE.get('aurora3.geo', null);
-    if (cached && cached.time && cached.mode === mode && Date.now() - cached.time < 24 * 60 * 60 * 1000) {
-      return Promise.resolve(cached);
+    const cacheTTL = cached && cached.source === 'fallback' ? 60 * 60 * 1000 : 24 * 60 * 60 * 1000;
+    if (!force && cached && cached.mode === mode && validCoords(cached.lat, cached.lon) && cached.time
+        && Date.now() - cached.time < cacheTTL) return Promise.resolve(cached);
+    const sources = [
+      ['ipapi.co', 'https://ipapi.co/json/', function (j) {
+        return { lat: j.latitude, lon: j.longitude, city: j.city || j.region || '', region: j.region || '' };
+      }],
+      ['ipwho.is', 'https://ipwho.is/', function (j) {
+        if (!j || j.success === false) throw new Error('ipwho');
+        return { lat: j.latitude, lon: j.longitude, city: j.city || j.region || '', region: j.region || '' };
+      }],
+      ['ipinfo.io', 'https://ipinfo.io/json', function (j) {
+        const parts = String((j && j.loc) || '').split(',');
+        return { lat: Number(parts[0]), lon: Number(parts[1]), city: j.city || j.region || '', region: j.region || '' };
+      }]
+    ];
+    if (typeof window.__auroraNativeFetchResolve === 'function') {
+      sources.push(['ip.useragentinfo.com', 'https://ip.useragentinfo.com/json', function (j) {
+        return { city: j.city || j.province || j.region || '', region: j.province || '' };
+      }]);
+      sources.push(['pconline', 'https://whois.pconline.com.cn/ipJson.jsp?json=true', function (j) {
+        return { lat: Number(j.lat), lon: Number(j.lng), city: j.city || j.pro || j.addr || '', region: j.pro || '' };
+      }]);
     }
-    const chain = mode === 'ip' ? locateByIp() : locateByGps().then(reverseCityName).catch(locateByIp);
+    const deadline = Date.now() + 8000;
+    let ipChain = Promise.reject(new Error('no source'));
+    sources.forEach(function (source) {
+      ipChain = ipChain.catch(function () {
+        const remaining = deadline - Date.now();
+        if (remaining < 150) throw new Error('location budget');
+        return fetchJSON(source[1], Math.min(3500, remaining)).then(function (j) {
+          if (!j || j.error) throw new Error(source[0]);
+          const loc = source[2](j);
+          const geoBudget = deadline - Date.now();
+          if (!validCoords(loc.lat, loc.lon) && geoBudget < 150) throw new Error('location budget');
+          const withCoords = validCoords(loc.lat, loc.lon) ? Promise.resolve(loc)
+            : (loc.city ? geocodeCity(loc.city, Math.min(3500, geoBudget)) : Promise.reject(new Error('no coordinates')));
+          return withCoords.then(function (resolved) {
+            return Object.assign({}, resolved, { source: source[0], time: Date.now() });
+          });
+        });
+      });
+    });
+    const chain = mode === 'ip' ? ipChain : locateByGps().then(reverseCityName).catch(function () { return ipChain; });
     return chain.then(function (loc) {
       loc.mode = mode;
       loc.time = Date.now();
+      if (!loc.source) loc.source = 'gps';
       STORAGE.set('aurora3.geo', loc);
       return loc;
+    }, function () {
+      // 定位失败不永久缓存北京；同模式的旧定位在 24 小时内仍可使用。
+      if (cached && cached.mode === mode && validCoords(cached.lat, cached.lon)
+          && Date.now() - (cached.time || 0) < 24 * 3600 * 1000)
+        return Object.assign({}, cached, { source: 'fallback' });
+      const fallback = { lat: 39.9042, lon: 116.4074, city: '北京', region: '', source: 'fallback', mode: mode, time: Date.now() };
+      STORAGE.set('aurora3.geo', fallback);
+      return fallback;
     });
   }
 
@@ -1849,7 +2018,7 @@
     });
   }
 
-  /** GPS 坐标不带地名：免费反查中文城市名，失败则留空 */
+  /** GPS 坐标不带地名：免费反查中文城市名，失败则留空。 */
   function reverseCityName(loc) {
     return fetchJSON('https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=' +
       loc.lat + '&longitude=' + loc.lon + '&localityLanguage=zh', 4000).then(function (j) {
@@ -1858,29 +2027,17 @@
     }, function () { return loc; });
   }
 
-  /** IP 定位（免权限）：依次尝试免费服务，都失败就用北京 */
-  function locateByIp() {
-    const attempts = [
-      function () {
-        return fetchJSON('https://ipwho.is/', 4500).then(function (j) {
-          if (!j || j.success === false || j.latitude == null) throw new Error('ipwho');
-          return { lat: j.latitude, lon: j.longitude, city: j.city || j.region || '' };
-        });
-      },
-      function () {
-        return fetchJSON('https://ipinfo.io/json', 4500).then(function (j) {
-          const loc = j && String(j.loc || '').split(',');
-          if (!loc || loc.length !== 2) throw new Error('ipinfo');
-          return { lat: parseFloat(loc[0]), lon: parseFloat(loc[1]), city: j.city || j.region || '' };
-        });
-      }
-    ];
-    let chain = Promise.reject(new Error('no source'));
-    attempts.forEach(function (fn) { chain = chain.catch(fn); });
-    return chain.then(function (loc) {
-      return loc;
-    }, function () {
-      return { lat: 39.9042, lon: 116.4074, city: '北京' };
+  function validCoords(lat, lon) {
+    return typeof lat === 'number' && Number.isFinite(lat) && typeof lon === 'number' && Number.isFinite(lon)
+      && lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180;
+  }
+
+  function geocodeCity(city, timeout) {
+    return fetchJSON('https://geocoding-api.open-meteo.com/v1/search?name=' + encodeURIComponent(city) +
+      '&language=zh&count=1', timeout || 3500).then(function (j) {
+      const first = j && j.results && j.results[0];
+      if (!first || !validCoords(first.latitude, first.longitude)) throw new Error('geocode');
+      return { lat: first.latitude, lon: first.longitude, city: first.name || city };
     });
   }
 

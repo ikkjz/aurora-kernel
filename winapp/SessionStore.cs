@@ -9,8 +9,9 @@ public sealed class SessionSnapshot
     public int ActiveIndex { get; set; }
     public double Left { get; set; }
     public double Top { get; set; }
-    public double Width { get; set; } = 1380;
-    public double Height { get; set; } = 920;
+    public double Width { get; set; }
+    public double Height { get; set; }
+    public int PlacementVersion { get; set; }
     public bool Maximized { get; set; }
     public bool DarkMode { get; set; }
 }

@@ -52,7 +52,13 @@ winapp/BrowserTab.cs          标签页、本地协议映射与原生 fetch/字�
 open dist/Aurora.app
 ```
 
-### Windows
+### Windows 安装包（推荐）
+
+在 [Releases](https://github.com/ikkjz/aurora-kernel/releases) 下载 `Aurora-Setup-x.y.z-x64.exe`，运行后按向导安装到 `%LOCALAPPDATA%\Programs\Aurora`（无需管理员权限）。安装器创建开始菜单项，可选桌面快捷方式；可在“设置 → 应用 → 已安装的应用”中卸载 Aurora。
+
+需要 **Microsoft Edge WebView2 Runtime**。安装器检测缺失时会运行随包的 `MicrosoftEdgeWebview2Setup.exe`；若自动安装失败，请从 [微软官方页面](https://developer.microsoft.com/edge/webview2/) 安装。也提供便携 ZIP 和 `SHA256SUMS` 校验文件。
+
+### Windows 从源码运行
 
 要求：Windows 10/11 x64、.NET 8 SDK、Microsoft Edge WebView2 Runtime。
 
@@ -61,7 +67,15 @@ dotnet publish winapp/Aurora.Windows.csproj -c Release -r win-x64 --self-contain
 .\dist\windows-x64\Aurora.exe
 ```
 
-推送到 `feature/windows-app` 或 `main` 时，GitHub Actions 会在 Windows Runner 上自动构建并上传 `Aurora-Windows-x64` 压缩包；也可以在仓库的 **Actions** 页面手动运行 **Windows Build**。
+推送到 `windows` 分支时，GitHub Actions 会在 Windows Runner 上自动构建并上传 `Aurora-Windows-x64` 压缩包；也可以在仓库的 **Actions** 页面手动运行 **Windows Build**。
+
+### 发版（CHANGELOG 驱动）
+
+1. 将全部待发布代码与 `CHANGELOG.md` 放在**同一次 push**，把首节改成新版本：`## [1.2.0] - 2026-11-28`，下一行开始写该版本 Release 正文。
+2. Push 到 `windows` 后，`Windows Release` 自动解析版本与正文、运行单测、编译 WPF 与 Inno Setup 安装包，并创建 `v<版本>` Release。版本和说明不手工填写。
+3. 已存在的同版本 Release 会跳过，不覆盖。也可在 Actions 手动运行 `Windows Release`，勾选 `dry_run` 只构建、不发布。
+
+不要把代码和 CHANGELOG 拆成两次 push，否则可能先用旧代码创建新版本。安装包最终只能在 Windows Runner 生成；Linux 只做静态校验和单元测试。
 
 ## 自检与性能探针
 
@@ -90,6 +104,7 @@ AURORA_SNAPSHOT=/tmp/shot.png \
 - 沙箱里的 `localStorage` / `sessionStorage` / `document.cookie` 已按 origin 分区并持久化，但仍不是真实 HTTP Cookie（不随请求发送），也拿不到站点已有的登录态
 - 现代 CSS 尚未全覆盖（如 container queries、`@keyframes` 动画、部分 Grid 子特性）；`:has()`、`text-overflow: ellipsis`、`position: sticky`、`transition` 已支持
 - 没有多进程/多标签隔离，所有标签页共享同一个 Canvas 与主线程
+- 天气定位会向第三方 IP 服务发送请求，结果仅为出口 IP 的大致位置；国内网络下可能失败并回退北京
 - Windows 外壳需要 WebView2 Runtime；macOS 与 Windows 的下载行为、菜单细节和窗口特效可能略有差异
 
 ## 参与共建

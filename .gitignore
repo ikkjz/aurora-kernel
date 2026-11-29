@@ -5,6 +5,7 @@ build/
 .trae/
 .trae-html-share-packages/
 *.log
+node_modules/
 xcuserdata/
 .vs/
 bin/
