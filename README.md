@@ -38,9 +38,9 @@ macOS 外壳采用“共享 `WKProcessPool` + 多标签视图 + 后台休眠”�
 
 | 阶段 | 存活页面 | 休眠页面 | 观察内存 |
 | --- | ---: | ---: | ---: |
-| 创建完成 | 7 | 43 | 约 502 MB |
-| 稳定后 | 7 | 43 | 约 500 MB |
-| 唤醒最早标签后 | 7 | 43 | 约 503 MB |
+| 创建完成 | 7 | 43 | 约 661 MB |
+| 稳定后 | 7 | 43 | 约 594 MB |
+| 唤醒最早标签后 | 7 | 43 | 约 595 MB |
 
 内存数据采用“主进程 `phys_footprint` + WebKit 辅助进程 RSS”的自检观察口径，用于同机方案对比，不等同于统一口径的正式性能认证。真实网站的内存仍会随 DOM、图片、脚本和站点行为变化。
 
@@ -93,7 +93,13 @@ open dist/Aurora.app
 
 构建脚本会优先尝试 Zig，其次尝试 emsdk 来生成 `assets/kernel.wasm`。如果两者都不存在，会跳过 WASM 构建，应用仍可使用 JavaScript 内核运行。
 
-### Windows
+### Windows 安装包（推荐）
+
+在 [Releases](https://github.com/ikkjz/aurora-kernel/releases) 下载 `Aurora-Setup-x.y.z-x64.exe`，运行后按向导安装到 `%LOCALAPPDATA%\Programs\Aurora`（无需管理员权限）。安装器创建开始菜单项，可选桌面快捷方式；可在“设置 → 应用 → 已安装的应用”中卸载 Aurora。
+
+需要 **Microsoft Edge WebView2 Runtime**。安装器检测缺失时会运行随包的 `MicrosoftEdgeWebview2Setup.exe`；若自动安装失败，请从 [微软官方页面](https://developer.microsoft.com/edge/webview2/) 安装。也提供便携 ZIP 和 `SHA256SUMS` 校验文件。
+
+### Windows 从源码运行
 
 要求：Windows 10/11 x64、.NET 8 SDK、Microsoft Edge WebView2 Runtime。
 
@@ -102,7 +108,7 @@ dotnet publish winapp/Aurora.Windows.csproj -c Release -r win-x64 --self-contain
 .\dist\windows-x64\Aurora.exe
 ```
 
-推送到 `main` 或 `feature/windows-app` 且相关工作流监听路径发生变化时，GitHub Actions 会构建并上传 `Aurora-Windows-x64` 压缩包；也可以在 Actions 页面手动运行 **Windows Build**。
+推送到 `main` 会触发 **Build Installers**：Windows Runner 执行 JavaScript 语法检查、.NET 单测并构建 Inno Setup 安装包，macOS Runner 构建 DMG；两者都会作为 Actions Artifacts 上传。也可以在 Actions 页面手动运行。
 
 ### iOS
 
@@ -166,7 +172,8 @@ AURORA_DEBUG=1 ./dist/Aurora.app/Contents/MacOS/Aurora
 - 休眠唤醒属于重新加载：会恢复地址、滚动和可恢复历史，但不会保留完整 DOM、表单输入、WASM 实例或页面脚本堆。
 - 沙箱存储不等同于真实 HTTP Cookie，不能读取用户已有网站的登录态。
 - 50 标签数据来自本机固定演示页，不代表所有重型网站都能保持同样数值。
-- macOS、iOS、Windows 的平台能力和菜单细节仍存在差异。
+- 天气定位会向第三方 IP 服务发送请求，结果仅为出口 IP 的大致位置；国内网络下可能失败并回退北京。
+- macOS、iOS、Windows 的平台能力、菜单细节和下载行为仍存在差异。
 
 ## 参与共建
 

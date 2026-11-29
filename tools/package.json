@@ -1,0 +1,9 @@
+{
+  "name": "aurora-remote-checks",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "puppeteer-core": "^24.0.0",
+    "yaml": "^2.8.0"
+  }
+}

@@ -15,6 +15,9 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<BrowserTab> tabs = [];
     private readonly DispatcherTimer sessionTimer = new() { Interval = TimeSpan.FromMilliseconds(800) };
     private readonly DispatcherTimer toastTimer = new() { Interval = TimeSpan.FromMilliseconds(2200) };
+    private readonly DispatcherTimer metricsTimer = new() { Interval = TimeSpan.FromSeconds(3) };
+    private readonly SessionSnapshot? initialSession;
+    private readonly SystemMetrics systemMetrics = new();
     private CoreWebView2Environment? environment;
     private BrowserTab? activeTab;
     private bool restoringSession;
@@ -25,15 +28,20 @@ public partial class MainWindow : Window
         InitializeComponent();
         DataContext = this;
         Title = "Aurora";
+        initialSession = SessionStore.Load();
+        RestoreWindowBounds(initialSession);
+        metricsTimer.Tick += (_, _) => InjectMetrics();
         sessionTimer.Tick += (_, _) =>
         {
             sessionTimer.Stop();
             SaveSession();
         };
         toastTimer.Tick += (_, _) => Toast.Opacity = 0;
+        ThemeManager.Changed += dark => _ = SyncTabsThemeAsync(dark);
     }
 
     public ObservableCollection<BrowserTab> Tabs => tabs;
+    public ObservableCollection<HistoryEntry> Suggestions { get; } = [];
     public string WebDirectory => Path.Combine(AppContext.BaseDirectory, "web");
 
     public RelayCommand NewTabCommand { get; private set; } = null!;
@@ -68,25 +76,30 @@ public partial class MainWindow : Window
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Aurora", "WebView2");
             environment = await CoreWebView2Environment.CreateAsync(null, userDataFolder);
             restoringSession = true;
-            var snapshot = SessionStore.Load();
+            var snapshot = initialSession;
             if (snapshot is not null)
             {
-                RestoreWindowBounds(snapshot);
-                foreach (var text in snapshot.Urls.Take(50))
+                ThemeManager.Apply(snapshot.DarkMode);
+                UpdateThemeMenuItem();
+                BrowserTab? restoredActive = null;
+                for (var i = 0; i < snapshot.Urls.Count && i < 50; i++)
                 {
-                    var uri = UrlResolver.Resolve(text);
-                    if (uri is not null)
-                        await CreateTabAsync(uri, snapshot.Urls.IndexOf(text) == snapshot.ActiveIndex);
+                    var uri = UrlResolver.Resolve(snapshot.Urls[i]);
+                    if (uri is null)
+                        continue;
+                    var isActive = i == snapshot.ActiveIndex;
+                    await CreateTabAsync(uri, isActive);
+                    if (isActive)
+                        restoredActive = tabs[^1];
                 }
-                if (tabs.Count > 0)
-                {
-                    var index = Math.Clamp(snapshot.ActiveIndex, 0, tabs.Count - 1);
-                    ActivateTab(tabs[index]);
-                }
+                if (restoredActive is null && tabs.Count > 0)
+                    ActivateTab(tabs[Math.Clamp(snapshot.ActiveIndex, 0, tabs.Count - 1)]);
             }
             restoringSession = false;
             if (tabs.Count == 0)
                 await CreateTabAsync();
+            metricsTimer.Start();
+            InjectMetrics();
         }
         catch (Exception ex)
         {
@@ -104,7 +117,11 @@ public partial class MainWindow : Window
         var kind = UrlResolver.KindFor(uri);
         var tab = new BrowserTab(this, kind);
         tab.Changed += Tab_Changed;
-        tab.Finished += (_, _) => ScheduleSessionSave();
+        tab.Finished += (_, _) =>
+        {
+            ScheduleSessionSave();
+            RecordHistory(tab);
+        };
         ContentHost.Children.Add(tab.WebView);
         tabs.Add(tab);
         if (activate)
@@ -254,27 +271,45 @@ public partial class MainWindow : Window
 
     private void FocusContent() => activeTab?.WebView.Focus();
 
-    private void RestoreWindowBounds(SessionSnapshot snapshot)
+    private void RestoreWindowBounds(SessionSnapshot? snapshot)
     {
-        if (snapshot.Width >= MinWidth && snapshot.Height >= MinHeight)
+        var work = new WindowRect(SystemParameters.WorkArea.Left, SystemParameters.WorkArea.Top,
+            SystemParameters.WorkArea.Width, SystemParameters.WorkArea.Height);
+        var saved = snapshot is null ? default : new WindowRect(snapshot.Left, snapshot.Top, snapshot.Width, snapshot.Height);
+        var plan = WindowPlacement.ToPlan(snapshot is not null, snapshot?.PlacementVersion ?? 0,
+            saved, work, MinWidth, MinHeight, snapshot?.Maximized == true,
+            new WindowRect(SystemParameters.VirtualScreenLeft, SystemParameters.VirtualScreenTop,
+                SystemParameters.VirtualScreenWidth, SystemParameters.VirtualScreenHeight));
+        Left = plan.Bounds.Left;
+        Top = plan.Bounds.Top;
+        Width = plan.Bounds.Width;
+        Height = plan.Bounds.Height;
+        WindowState = plan.Maximized ? WindowState.Maximized : WindowState.Normal;
+    }
+
+    private void InjectMetrics()
+    {
+        var tab = activeTab;
+        if (tab is null || tab.Kind == AuroraPageKind.Web || tab.WebView.CoreWebView2?.Source is not { } source
+            || !Uri.TryCreate(source, UriKind.Absolute, out var uri) || uri.Scheme != "https" || uri.Host != "aurora.local")
+            return;
+        var metrics = systemMetrics.Next();
+        var json = System.Text.Json.JsonSerializer.Serialize(new
         {
-            Width = snapshot.Width;
-            Height = snapshot.Height;
-        }
-        var screenLeft = SystemParameters.VirtualScreenLeft;
-        var screenTop = SystemParameters.VirtualScreenTop;
-        var screenRight = screenLeft + SystemParameters.VirtualScreenWidth;
-        var screenBottom = screenTop + SystemParameters.VirtualScreenHeight;
-        var visible = snapshot.Left + Width > screenLeft + 40 && snapshot.Left < screenRight - 40
-                      && snapshot.Top + Height > screenTop + 40 && snapshot.Top < screenBottom - 40;
-        if (visible)
+            cpu = metrics.CpuPercent,
+            memAvailPct = metrics.MemoryAvailablePercent,
+            ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+        });
+        try
         {
-            WindowStartupLocation = WindowStartupLocation.Manual;
-            Left = snapshot.Left;
-            Top = snapshot.Top;
+            var script = "window.__auroraPerf=" + json + ";" +
+                "if(window.AuroraApp&&AuroraApp.engine&&typeof AuroraApp.engine.samplePerformance==='function'){AuroraApp.engine.samplePerformance(true);}";
+            _ = tab.WebView.CoreWebView2.ExecuteScriptAsync(script);
         }
-        if (snapshot.Maximized)
-            WindowState = WindowState.Maximized;
+        catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException)
+        {
+            // Metrics are advisory; a page unload must never interrupt the browser shell.
+        }
     }
 
     private void ScheduleSessionSave()
@@ -301,7 +336,9 @@ public partial class MainWindow : Window
                 Top = bounds.Top,
                 Width = bounds.Width,
                 Height = bounds.Height,
-                Maximized = WindowState == WindowState.Maximized
+                Maximized = WindowState == WindowState.Maximized,
+                DarkMode = ThemeManager.IsDark,
+                PlacementVersion = 1
             });
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -312,6 +349,7 @@ public partial class MainWindow : Window
     private void Window_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
         sessionTimer.Stop();
+        metricsTimer.Stop();
         SaveSession();
     }
 
@@ -319,16 +357,73 @@ public partial class MainWindow : Window
     {
         if (e.Key == Key.Enter)
         {
+            SuggestPopup.IsOpen = false;
             NavigateFromOmnibox(AddressBox.Text);
             FocusContent();
             e.Handled = true;
         }
         else if (e.Key == Key.Escape)
         {
+            SuggestPopup.IsOpen = false;
             AddressBox.Text = activeTab?.DisplayUrl ?? "";
             FocusContent();
             e.Handled = true;
         }
+    }
+
+    private void AddressBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (!AddressBox.IsKeyboardFocusWithin)
+        {
+            SuggestPopup.IsOpen = false;
+            return;
+        }
+        var text = AddressBox.Text.Trim();
+        Suggestions.Clear();
+        if (text.Length == 0)
+        {
+            SuggestPopup.IsOpen = false;
+            return;
+        }
+        foreach (var entry in HistoryStore.Query(text, 8))
+            Suggestions.Add(entry);
+        SuggestPopup.IsOpen = Suggestions.Count > 0;
+    }
+
+    private void Suggestion_Click(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: HistoryEntry entry })
+        {
+            SuggestPopup.IsOpen = false;
+            NavigateFromOmnibox(entry.Url);
+        }
+    }
+
+    private void Theme_Click(object sender, RoutedEventArgs e)
+    {
+        ThemeManager.Apply(!ThemeManager.IsDark);
+        UpdateThemeMenuItem();
+        ScheduleSessionSave();
+    }
+
+    /// 主题切换后同步所有标签页：网站走 prefers-color-scheme 模拟，Aurora 自有页面联动换肤。
+    private async Task SyncTabsThemeAsync(bool dark)
+    {
+        foreach (var tab in tabs)
+            await tab.ApplyShellThemeAsync(dark);
+    }
+
+    private void UpdateThemeMenuItem()
+    {
+        if (ThemeMenuItem is not null)
+            ThemeMenuItem.Header = ThemeManager.IsDark ? "浅色模式" : "深色模式";
+    }
+
+    private static void RecordHistory(BrowserTab tab)
+    {
+        var url = tab.DisplayUrl;
+        if (url.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+            HistoryStore.Add(url, tab.Title);
     }
 
     private void Tab_Click(object sender, MouseButtonEventArgs e)

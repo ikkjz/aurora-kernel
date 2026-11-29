@@ -15,7 +15,8 @@ public sealed class InputDialog : Window
         SizeToContent = SizeToContent.Height;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
         ResizeMode = ResizeMode.NoResize;
-        Background = Brushes.White;
+        Background = (Brush)Application.Current.Resources["CardBrush"]!;
+        Foreground = (Brush)Application.Current.Resources["TextBrush"]!;
         var panel = new StackPanel { Margin = new Thickness(20) };
         panel.Children.Add(new TextBlock { Text = prompt, TextWrapping = TextWrapping.Wrap });
         panel.Children.Add(input);

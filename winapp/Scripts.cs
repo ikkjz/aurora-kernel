@@ -7,6 +7,10 @@ public static class Scripts
           window.AuroraShell = {
             navigate: function (text) {
               window.chrome.webview.postMessage({ action: 'navigate', text: String(text) });
+            },
+            history: function (cb) {
+              window.__auroraHistoryCb = cb;
+              window.chrome.webview.postMessage({ action: 'history' });
             }
           };
         })();
@@ -75,10 +79,32 @@ public static class Scripts
             if (init && init.signal && init.signal.aborted) {
               return Promise.reject(new DOMException('Aborted', 'AbortError'));
             }
+            var method = init && init.method ? String(init.method).toUpperCase() : 'GET';
+            var headers = {};
+            var raw = init && init.headers;
+            if (raw) {
+              if (typeof Headers !== 'undefined' && raw instanceof Headers) {
+                raw.forEach(function (v, k) { headers[k] = String(v); });
+              } else if (Array.isArray(raw)) {
+                for (var i = 0; i < raw.length; i++) {
+                  if (raw[i] && raw[i].length >= 2) headers[String(raw[i][0])] = String(raw[i][1]);
+                }
+              } else {
+                for (var k2 in raw) {
+                  if (Object.prototype.hasOwnProperty.call(raw, k2)) headers[k2] = String(raw[k2]);
+                }
+              }
+            }
+            var body = null;
+            if (init && init.body != null && method !== 'GET' && method !== 'HEAD') {
+              if (typeof init.body === 'string') { body = init.body; }
+              else if (typeof URLSearchParams !== 'undefined' && init.body instanceof URLSearchParams) { body = init.body.toString(); }
+              else { try { body = String(init.body); } catch (e) { body = null; } }
+            }
             return new Promise(function (resolve, reject) {
               var id = 'f' + (++seq);
               pending[id] = { resolve: resolve, reject: reject, url: url };
-              native.postMessage({ action: 'fetch', id: id, url: url });
+              native.postMessage({ action: 'fetch', id: id, url: url, method: method, headers: headers, body: body });
             });
           };
         })();
@@ -136,6 +162,10 @@ public static class Scripts
           }, false);
         })();
         """;
+
+    /// <summary>文档创建前注入外壳当前主题值，js/app.js 启动时读取。</summary>
+    public static string ShellTheme(bool dark) =>
+        "window.__AURORA_SHELL_THEME__='" + (dark ? "dark" : "light") + "';";
 
     public static string HideChrome() => """
         (function () {

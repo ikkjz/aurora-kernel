@@ -7,8 +7,12 @@ assets/kernel.wasm
 .trae/
 .trae-html-share-packages/
 *.log
+node_modules/
 xcuserdata/
 .vs/
 bin/
 obj/
 TestResults/
+
+installer/Aurora-Setup.ps1
+installer/aurora.ico

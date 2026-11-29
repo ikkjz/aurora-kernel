@@ -180,6 +180,16 @@
       this.viewport = { width: 1200, height: 800 };
       this.dpr = window.devicePixelRatio || 1;
       this.images = new Map();
+      this.perf = new global.Aurora.Perf.Governor();
+      this.docGen = 0;
+      this._paintGen = 0;
+      this._paintSeq = 0;
+      this._paintRAF = null;
+      this._paintIdleResolvers = [];
+      this._active = true;
+      this._wheelRAF = null;
+      this._lastTransitionTick = 0;
+      this._paintCount = 0;
 
       this.doc = null;
       this.sheets = [];
@@ -287,7 +297,7 @@
     /* ---------------- 画布 ---------------- */
 
     setupCanvas() {
-      const dpr = window.devicePixelRatio || 1;
+      const dpr = Math.max(1, Math.min(window.devicePixelRatio || 1, this.perf.quality.dpr));
       this.dpr = dpr;
       const w = this.viewport.width;
       const h = this.viewport.height;
@@ -301,22 +311,18 @@
     }
 
     setViewport(width, height) {
-      const changed = this.viewport.width !== width || this.viewport.height !== height;
+      const nextWidth = Math.round(width);
+      const nextHeight = Math.round(height);
+      const changed = this.viewport.width !== nextWidth || this.viewport.height !== nextHeight;
       if (!changed) return;
-      const oldW = this.viewport.width;
       const oldH = this.viewport.height;
-      this.viewport.width = Math.round(width);
-      this.viewport.height = Math.round(height);
+      const ratioY = oldH ? this.scrollY / Math.max(1, this.docHeight || oldH) : 0;
+      this.viewport.width = nextWidth;
+      this.viewport.height = nextHeight;
+      global.Aurora.Paint.clearMeasureCache();
       if (this._dormant) return;
       this.setupCanvas();
-      if (this.doc) {
-        const ratioY = oldH ? (this.scrollY / Math.max(1, this.docHeight || oldH)) : 0;
-        this.refresh();
-        this.scrollY = Math.round(ratioY * Math.max(0, (this.layoutResult ? this.layoutResult.docHeight : this.viewport.height) - this.viewport.height));
-        this.scrollY = clamp(this.scrollY, 0, this.maxScrollY());
-        this.paint();
-        this.paintOverlay();
-      }
+      if (this.doc) this.refresh({ scrollRatio: ratioY });
     }
 
     setViewportWidth(width) {
@@ -329,6 +335,7 @@
       if (this._destroyed || this._dormant === dormant) return;
       this._dormant = dormant;
       if (dormant) {
+        this.setActive(false);
         this._suppressRefresh = false;
         this._dlCache = null;
         this.layoutResult = null;
@@ -340,12 +347,14 @@
         this._relayoutScheduled = false;
         this.images.forEach(function (img) { img.onload = null; img.onerror = null; });
         this.images = new Map();
+        global.Aurora.Paint.clearMeasureCache();
         [this.canvas, this.overlay, this.measureCanvas].forEach(function (c) {
           c.width = 1;
           c.height = 1;
         });
       } else {
         this.setupCanvas();
+        this.setActive(true);
         if (this.doc) {
           this.refresh();
           this.preloadImages();
@@ -436,6 +445,8 @@
       this.baseURL = /^https?:/i.test(url) ? url : location.href;
       // 文档代次：渐进渲染时旧文档迟到的样式回调不应写入新文档
       this._docGen = (this._docGen || 0) + 1;
+      this.docGen = this._docGen;
+      this.cancelProgressivePaint();
       const htmlT0 = performance.now();
       this.doc = global.Aurora.HTML.parse(html);
       this.stats.htmlParse = performance.now() - htmlT0;
@@ -1076,6 +1087,7 @@
             face.load().then(function (loaded) {
               document.fonts.add(loaded);
               self._fonts.add(family);
+              global.Aurora.Paint.clearMeasureCache();
               self.scheduleRefresh();
             }).catch(function (err) {
               self.log('warn', '字体加载失败: ' + family + '（' + ((err && err.message) || 'error') + '）');
@@ -1446,8 +1458,9 @@
 
     /* ---------------- 样式 / 布局 / 绘制 ---------------- */
 
-    refresh() {
-      if (!this.doc || this._dormant) return;
+    refresh(options) {
+      if (!this.doc || this._dormant || !this._active) return;
+      const opts = options || {};
       try {
         const t0 = performance.now();
         this.styleResult = global.Aurora.Style.computeAll(this.doc, this.sheets, this.viewport, this.state, { kernelStyle: this.useKernelStyle });
@@ -1474,13 +1487,20 @@
           }
         }
         const t2 = performance.now();
+        if (Number.isFinite(opts.scrollRatio)) {
+          const maxScroll = Math.max(0, this.layoutResult.docHeight - this.viewport.height);
+          this.scrollY = Math.round(clamp(opts.scrollRatio, 0, 1) * maxScroll);
+        }
         this.scrollY = clamp(this.scrollY, 0, this.maxScrollY());
         this.scrollX = 0;
-        this.paintFrame();
+        const previousTier = this.perf.tier;
+        this.perf.sample({ frameMs: this.stats.paintTotalMs || 0, boxes: this.layoutResult.boxCount });
+        if (this.perf.tier !== previousTier) this.setupCanvas();
+        this.paintProgressive();
         const t3 = performance.now();
         this.stats.style = t1 - t0;
         this.stats.layout = t2 - t1;
-        this.stats.paint = t3 - t2;
+        this.stats.paint = this.stats.paintFirstBandMs || 0;
         this.stats.rules = this.styleResult ? this.styleResult.ruleCount : 0;
         this.stats.boxes = this.layoutResult ? this.layoutResult.boxCount : 0;
         this.docHeight = this.layoutResult ? this.layoutResult.docHeight : 0;
@@ -1488,26 +1508,125 @@
         this.updateAddress();
         this.emitUpdate();
       } catch (err) {
-        this.log('error', '渲染失败: ' + err.message);
+        this.log('error', '渲染失败: ' + (err.stack || err.message));
         console.error(err);
       }
     }
 
-    // 选择绘制后端：useKernelPaint 开启且 C++ 成功生成 op 时走 display list，
-    // 否则回退纯 JS Paint.render。生成失败不抛错，自动回退保证视觉不受影响。
-    paintFrame() {
-      if (this._dormant || !this.layoutResult) return;
+    // 选择绘制后端：WASM Display List 与纯 JS 绘制共用整帧/分带契约
+    paintFrame(opts) {
+      if (this._dormant || !this.layoutResult || !this._active || this._destroyed) return;
       if (this.useKernelPaint) {
         const K = global.AuroraKernel;
         if (K && typeof K.recordDisplayList === 'function') {
           const ops = this._getDisplayListOps(K);
           if (ops && ops.length) {
-            global.Aurora.Paint.applyDisplayList(this.ctx, this.layoutResult, this, ops);
+            global.Aurora.Paint.applyDisplayList(this.ctx, this.layoutResult, this, ops, opts);
             return;
           }
         }
       }
-      global.Aurora.Paint.render(this.ctx, this.layoutResult, this);
+      global.Aurora.Paint.render(this.ctx, this.layoutResult, this, opts);
+    }
+
+    paint() {
+      if (!this.layoutResult || this._dormant || !this._active || this._destroyed) return;
+      this.cancelProgressivePaint();
+      this.paintFrame();
+      this._paintCount++;
+      this.stats.paintBands = 1;
+      this.stats.paintFirstBandMs = 0;
+      this.stats.paintTotalMs = 0;
+    }
+
+    cancelProgressivePaint() {
+      this._paintGen++;
+      if (this._paintRAF) {
+        cancelAnimationFrame(this._paintRAF);
+        this._paintRAF = null;
+      }
+      this._finishPaint();
+    }
+
+    _finishPaint() {
+      const resolvers = this._paintIdleResolvers;
+      this._paintIdleResolvers = [];
+      resolvers.forEach(function (resolve) { resolve(); });
+    }
+
+    whenPaintIdle() {
+      if (!this._paintRAF) return Promise.resolve();
+      const self = this;
+      return new Promise(function (resolve) { self._paintIdleResolvers.push(resolve); });
+    }
+
+    paintProgressive() {
+      if (!this.layoutResult || this._dormant || !this._active || this._destroyed) return;
+      this.cancelProgressivePaint();
+      const self = this;
+      const generation = ++this._paintGen;
+      const sequence = ++this._paintSeq;
+      const start = performance.now();
+      const bandHeight = this.perf.quality.bandHeight;
+      const totalBands = Math.max(1, Math.ceil(this.viewport.height / bandHeight));
+      let band = 0;
+      let firstMs = 0;
+      this.stats.paintBands = totalBands;
+      this.stats.paintTotalMs = 0;
+      this.stats.perfTier = this.perf.tier;
+
+      function drawBand() {
+        if (self._destroyed || self._dormant || !self._active || generation !== self._paintGen) return;
+        const t0 = performance.now();
+        const top = band * bandHeight;
+        self.paintFrame({
+          bandTop: top, bandBottom: Math.min(self.viewport.height, top + bandHeight), isLast: band === totalBands - 1
+        });
+        self._paintCount++;
+        const elapsed = performance.now() - t0;
+        if (band === 0) {
+          firstMs = elapsed;
+          self.stats.paintFirstBandMs = elapsed;
+        }
+        band++;
+        // 首带同步，后续每带独占一帧；避免多个单带都很快时累计成新的长任务。
+        if (band < totalBands) {
+          self._paintRAF = requestAnimationFrame(function () { self._paintRAF = null; drawBand(); });
+        } else {
+          self._paintRAF = null;
+          self.stats.paintTotalMs = performance.now() - start;
+          self._finishPaint();
+        }
+      }
+      drawBand();
+    }
+
+    samplePerformance(repaint) {
+      const previousTier = this.perf.tier;
+      this.perf.sample({ frameMs: this.stats.paintTotalMs || 0, boxes: this.stats.boxes || 0 });
+      this.stats.perfTier = this.perf.tier;
+      if (repaint !== false && previousTier !== this.perf.tier && this._active && !this._dormant && !this._destroyed) {
+        this.setupCanvas();
+        this.paintProgressive();
+      }
+      return this.perf.tier;
+    }
+
+    setActive(active) {
+      active = active !== false;
+      if (this._active === active) return;
+      this._active = active;
+      if (!active) {
+        this.cancelProgressivePaint();
+        this.stopCaretBlink();
+        if (this._transitionRAF) { cancelAnimationFrame(this._transitionRAF); this._transitionRAF = null; }
+        if (this._wheelRAF) { cancelAnimationFrame(this._wheelRAF); this._wheelRAF = null; }
+      } else {
+        this._suppressRefresh = false;
+        if (this.focusElement) this.startCaretBlink();
+        if (this._transitionAnims.size) this.scheduleTransitionTick();
+        this.scheduleRefresh();
+      }
     }
 
     // display list 缓存：op 列表按 styleResult/layoutResult 身份缓存。
@@ -1532,17 +1651,13 @@
       return ops;
     }
 
-    paint() {
-      this.paintFrame();
-    }
-
     scheduleRefresh() {
-      if (this._dormant || this._suppressRefresh || this._refreshScheduled) return;
+      if (this._dormant || !this._active || this._suppressRefresh || this._refreshScheduled) return;
       this._refreshScheduled = true;
       const self = this;
       requestAnimationFrame(function () {
         self._refreshScheduled = false;
-        if (self._destroyed || self._suppressRefresh) return;
+        if (self._destroyed || !self._active) return;
         self.refresh();
       });
     }
@@ -1617,12 +1732,22 @@
     }
 
     scheduleTransitionTick() {
-      if (this._transitionRAF) return;
+      if (this._transitionRAF || !this._active || this._destroyed) return;
       const self = this;
+      const interval = 1000 / this.perf.quality.fps;
+      const wait = Math.max(0, interval - (performance.now() - this._lastTransitionTick));
+      if (wait) {
+        this._transitionRAF = requestAnimationFrame(function () {
+          self._transitionRAF = null;
+          self.scheduleTransitionTick();
+        });
+        return;
+      }
       this._transitionRAF = requestAnimationFrame(function (ts) {
         self._transitionRAF = null;
-        if (self._destroyed) return;
-        self.tickTransitions(ts || performance.now());
+        self._lastTransitionTick = ts || performance.now();
+        if (self._destroyed || !self._active) return;
+        self.tickTransitions(self._lastTransitionTick);
       });
     }
 
@@ -1662,14 +1787,14 @@
 
     /** 只重排重绘、不重算样式：图片尺寸到位等场景走这里，省去整页样式计算 */
     relayout() {
-      if (!this.doc || !this.layoutResult) return;
+      if (!this.doc || !this.layoutResult || !this._active || this._destroyed) return;
       try {
         const t0 = performance.now();
         this.layoutResult = global.Aurora.Layout.layout(this.doc, this);
         const t1 = performance.now();
         this.scrollY = clamp(this.scrollY, 0, this.maxScrollY());
         this.scrollX = 0;
-        this.paintFrame();
+        this.paint();
         const t2 = performance.now();
         this.stats.layout = t1 - t0;
         this.stats.paint = t2 - t1;
@@ -1695,14 +1820,14 @@
         if (self._destroyed || self._dormant) { self._relayoutScheduled = false; return; }
         requestAnimationFrame(function () {
           self._relayoutScheduled = false;
-          if (self._destroyed || self._dormant) return;
+          if (self._destroyed || self._dormant || !self._active) return;
           self.relayout();
         });
       }, 60);
     }
 
     paintOverlay() {
-      if (this._dormant || !this.octx) return;
+      if (this._dormant || !this.octx || !this._active || this._destroyed) return;
       const w = this.viewport.width;
       const h = this.viewport.height;
       this.octx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
@@ -2149,10 +2274,21 @@
     }
 
     handleWheel(e) {
+      const self = this;
+      this._wheelDX = (this._wheelDX || 0) + e.deltaX;
+      this._wheelDY = (this._wheelDY || 0) + e.deltaY;
+      if (this._wheelRAF) return;
+      this._wheelRAF = requestAnimationFrame(function () {
+        self._wheelRAF = null;
+        if (!self._active || self._destroyed) return;
+        self.applyWheel(e, self._wheelDX, self._wheelDY);
+        self._wheelDX = self._wheelDY = 0;
+      });
+    }
+
+    applyWheel(e, dx, dy) {
       const pt = this.eventPoint(e);
       const hit = this.hitAt(pt.x, pt.y);
-      const dx = e.deltaX;
-      const dy = e.deltaY;
 
       if (hit && hit.box) {
         let box = hit.box;
@@ -2213,6 +2349,11 @@
         sheets: this.stats.sheets,
         docStyles: this.stats.docStyles,
         firstPaint: this.stats.firstPaint || 0,
+        paintBands: this.stats.paintBands || 0,
+        paintFirstBandMs: this.stats.paintFirstBandMs || 0,
+        paintTotalMs: this.stats.paintTotalMs || 0,
+        perfTier: this.perf.tier,
+        paintCount: this._paintCount,
         trace: (this._progTrace || []).join(' '),
         sandboxMode: this.stats.sandboxMode || '',
         backend: this.backend,
@@ -2228,6 +2369,7 @@
     destroy() {
       this._destroyed = true;
       this._suppressRefresh = true;
+      this.cancelProgressivePaint();
       if (this._transitionRAF) {
         cancelAnimationFrame(this._transitionRAF);
         this._transitionRAF = null;

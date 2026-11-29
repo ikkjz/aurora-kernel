@@ -1,0 +1,174 @@
+name: Build Installers
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows installer
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Read version from CHANGELOG
+        id: version
+        shell: pwsh
+        run: |
+          $version = (node tools/changelog.mjs version).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($version)) {
+            throw "Unable to read a version from CHANGELOG.md"
+          }
+          $numericVersion = ($version -split '-', 2)[0]
+          if ($numericVersion -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Unsupported assembly version: $version"
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "assembly_version=${numericVersion}.0" >> $env:GITHUB_OUTPUT
+
+      - name: Check JavaScript syntax
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Path js/*.js, tools/*.mjs -File
+          foreach ($file in $files) {
+            node --check $file.FullName
+            if ($LASTEXITCODE -ne 0) {
+              exit $LASTEXITCODE
+            }
+          }
+
+      - name: Test Windows application
+        run: dotnet test winapp.tests/Aurora.Windows.Tests.csproj -c Release
+
+      - name: Restore Windows application
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          ASSEMBLY_VERSION: ${{ steps.version.outputs.assembly_version }}
+        run: >-
+          dotnet restore winapp/Aurora.Windows.csproj
+          -r win-x64
+          -p:SelfContained=true
+          -p:Version=$env:VERSION
+          -p:AssemblyVersion=$env:ASSEMBLY_VERSION
+          -p:FileVersion=$env:ASSEMBLY_VERSION
+
+      - name: Build Windows application
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          ASSEMBLY_VERSION: ${{ steps.version.outputs.assembly_version }}
+        run: >-
+          dotnet build winapp/Aurora.Windows.csproj
+          -c Release
+          -r win-x64
+          --no-restore
+          -p:SelfContained=true
+          -p:Version=$env:VERSION
+          -p:AssemblyVersion=$env:ASSEMBLY_VERSION
+          -p:FileVersion=$env:ASSEMBLY_VERSION
+
+      - name: Publish Windows application
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          ASSEMBLY_VERSION: ${{ steps.version.outputs.assembly_version }}
+        run: >-
+          dotnet publish winapp/Aurora.Windows.csproj
+          -c Release
+          -r win-x64
+          --self-contained true
+          --no-restore
+          -o dist/windows-x64
+          -p:SelfContained=true
+          -p:Version=$env:VERSION
+          -p:AssemblyVersion=$env:ASSEMBLY_VERSION
+          -p:FileVersion=$env:ASSEMBLY_VERSION
+          -p:DebugType=None
+
+      - name: Verify Windows publish output
+        shell: pwsh
+        run: |
+          $required = @(
+            "dist/windows-x64/Aurora.exe",
+            "dist/windows-x64/web/index.html",
+            "dist/windows-x64/web/js/engine.js",
+            "dist/windows-x64/web/assets/aurora-logo.png"
+          )
+          foreach ($file in $required) {
+            if (-not (Test-Path $file)) {
+              throw "Missing build output: $file"
+            }
+          }
+
+      - name: Download WebView2 bootstrapper
+        shell: pwsh
+        run: |
+          Invoke-WebRequest `
+            -Uri "https://go.microsoft.com/fwlink/p/?LinkId=212470" `
+            -OutFile "dist/windows-x64/MicrosoftEdgeWebview2Setup.exe"
+
+      - name: Check Inno Setup script
+        run: node tools/check-iss.mjs
+
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+
+      - name: Build Windows installer
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            throw "Inno Setup compiler not found: $iscc"
+          }
+          & $iscc "/DMyVersion=$env:VERSION" installer/Aurora.iss
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+          $installer = "dist/Aurora-Setup-$env:VERSION-x64.exe"
+          if (-not (Test-Path $installer)) {
+            throw "Installer was not created: $installer"
+          }
+
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: Aurora-Windows-Setup
+          path: dist/Aurora-Setup-${{ steps.version.outputs.version }}-x64.exe
+          if-no-files-found: error
+
+  macos:
+    name: macOS installer
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build macOS application
+        run: bash macapp/build.sh
+
+      - name: Build macOS disk image
+        run: hdiutil create -volname "Aurora" -srcfolder "dist/Aurora.app" -ov -format UDZO "dist/Aurora-macos.dmg"
+
+      - name: Upload macOS installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: Aurora-macOS-DMG
+          path: dist/Aurora-macos.dmg
+          if-no-files-found: error

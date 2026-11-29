@@ -37,9 +37,9 @@ The test opened 50 `aurora://kernel?page=lab` tabs sequentially, waited for the 
 
 | Stage | Live | Hibernated | Observed memory |
 | --- | ---: | ---: | ---: |
-| Created | 7 | 43 | ~502 MB |
-| Settled | 7 | 43 | ~500 MB |
-| Oldest tab restored | 7 | 43 | ~503 MB |
+| Created | 7 | 43 | ~661 MB |
+| Settled | 7 | 43 | ~594 MB |
+| Oldest tab restored | 7 | 43 | ~595 MB |
 
 The self-test reports the main process `phys_footprint` plus WebKit helper-process RSS. It is intended for same-machine comparisons, not as a formal cross-platform benchmark. Real sites vary with DOM size, images, scripts, and page behavior.
 
@@ -92,7 +92,13 @@ open dist/Aurora.app
 
 The build script tries Zig first and emsdk second to produce `assets/kernel.wasm`. If neither is installed, it skips WASM compilation and the application continues with the JavaScript engine.
 
-### Windows
+### Windows installer (recommended)
+
+Download `Aurora-Setup-x.y.z-x64.exe` from [Releases](https://github.com/ikkjz/aurora-kernel/releases). It installs to `%LOCALAPPDATA%\Programs\Aurora` without administrator rights, creates a Start Menu entry and optionally a desktop shortcut. Uninstall from Windows Settings → Apps.
+
+Microsoft Edge WebView2 Runtime is required. The installer runs its bundled bootstrapper when the runtime is missing; if that fails, install it from [Microsoft](https://developer.microsoft.com/edge/webview2/). A portable ZIP and `SHA256SUMS` are also attached.
+
+### Windows from source
 
 Requirements: Windows 10/11 x64, .NET 8 SDK, and Microsoft Edge WebView2 Runtime.
 
@@ -101,7 +107,7 @@ dotnet publish winapp/Aurora.Windows.csproj -c Release -r win-x64 --self-contain
 .\dist\windows-x64\Aurora.exe
 ```
 
-Relevant pushes to `main` or `feature/windows-app` run the **Windows Build** workflow and upload an `Aurora-Windows-x64` archive. The workflow also supports manual dispatch.
+Pushes to `main` trigger **Build Installers**. The Windows runner checks JavaScript syntax, runs .NET tests, and builds an Inno Setup installer; the macOS runner builds a DMG. Both are uploaded as Actions Artifacts, and the workflow also supports manual dispatch.
 
 ### iOS
 
@@ -165,6 +171,7 @@ AURORA_DEBUG=1 ./dist/Aurora.app/Contents/MacOS/Aurora
 - Hibernated tabs reload on activation. URL, scrolling, and restorable history are recovered, but live DOM, form input, WASM instances, and script heaps are not preserved.
 - Sandbox storage is not equivalent to real HTTP cookies and cannot access existing website login sessions.
 - The 50-tab figures come from a fixed local demo page and do not guarantee the same result for every heavy website.
+- Weather location sends requests to third-party IP services and only approximates the egress IP location; it may fail on domestic networks and fall back to Beijing.
 - Platform capabilities, menu details, and download behavior still differ across macOS, iOS, and Windows.
 
 ## Contributing

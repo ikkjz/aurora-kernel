@@ -8,6 +8,20 @@
 
   function fontString(style) { return Layout.fontString(style); }
 
+  let measureCaches = new WeakMap();
+  function measureText(ctx, text) {
+    let cache = measureCaches.get(ctx);
+    if (!cache) { cache = new Map(); measureCaches.set(ctx, cache); }
+    const key = ctx.font + '\u0000' + text;
+    let value = cache.get(key);
+    if (value !== undefined) return value;
+    value = ctx.measureText(text).width;
+    if (cache.size >= 4096) cache.clear();
+    cache.set(key, value);
+    return value;
+  }
+  function clearMeasureCache() { measureCaches = new WeakMap(); }
+
   function radiusPx(value, base, style) {
     if (!value) return 0;
     const v = Style.resolveLength(value, { base: base, fontSize: style.fontSize });
@@ -100,7 +114,13 @@
     return { stops: stops };
   }
 
-  function paintGradient(ctx, x, y, w, h, value) {
+  function paintGradient(ctx, x, y, w, h, value, flatColor) {
+    if (flatColor) {
+      const gradient = /radial-gradient/i.test(value) ? parseRadialGradient(value) : parseLinearGradient(value);
+      ctx.fillStyle = gradient && gradient.stops.length ? gradient.stops[0].color : '#ffffff';
+      ctx.fillRect(x, y, w, h);
+      return true;
+    }
     if (/radial-gradient/i.test(value)) {
       const g = parseRadialGradient(value);
       if (!g) return false;
@@ -174,7 +194,7 @@
         ctx.beginPath();
         ctx.rect(bgX, bgY, bgW, bgH);
       }
-      if (box.style.boxShadow) {
+      if (box.style.boxShadow && engine.perf.quality.shadows) {
         const sh = box.style.boxShadow[0];
         ctx.shadowColor = sh.color;
         ctx.shadowBlur = sh.blur;
@@ -192,7 +212,7 @@
         ctx.save();
         ctx.clip();
         if (/gradient\(/i.test(bgImage)) {
-          paintGradient(ctx, bgX, bgY, bgW, bgH, bgImage);
+          paintGradient(ctx, bgX, bgY, bgW, bgH, bgImage, !engine.perf.quality.gradients);
         } else {
           paintBackgroundImage(ctx, box, x, y, engine);
         }
@@ -320,7 +340,21 @@
     }
   }
 
-  function svgShapePath(el) {
+  let pathCacheDocGen = -1;
+  let pathCache = new WeakMap();
+  let activePaintEngine = null;
+  function svgShapePath(el, engine) {
+    if (engine && pathCacheDocGen !== engine.docGen) {
+      pathCacheDocGen = engine.docGen;
+      pathCache = new WeakMap();
+    }
+    if (pathCache.has(el)) return pathCache.get(el);
+    const path = buildSvgShapePath(el);
+    if (engine && path) pathCache.set(el, path);
+    return path;
+  }
+
+  function buildSvgShapePath(el) {
     const tag = el.tagName;
     const attrs = el.attributes || {};
     try {
@@ -387,7 +421,7 @@
       return;
     }
 
-    const path = svgShapePath(el);
+    const path = svgShapePath(el, activePaintEngine);
     if (path) {
       if (fill && fill !== 'none') {
         ctx.fillStyle = fill;
@@ -502,8 +536,9 @@
 
   /* ---------------- 文字 ---------------- */
 
-  function paintTextFragment(ctx, frag, offX, offY) {
+  function paintTextFragment(ctx, frag, offX, offY, band) {
     if (!frag.text) return;
+    if (band && (frag.y + offY + frag.style.fontSize < band.top || frag.y + offY > band.bottom)) return;
     const style = frag.style;
     ctx.font = fontString(style);
     ctx.fillStyle = style.color;
@@ -516,7 +551,7 @@
       for (let i = 0; i < frag.text.length; i++) {
         const ch = frag.text[i];
         ctx.fillText(ch, cx, ty);
-        cx += ctx.measureText(ch).width + style.letterSpacing;
+        cx += measureText(ctx, ch).width + style.letterSpacing;
       }
     } else {
       ctx.fillText(frag.text, tx, ty);
@@ -547,9 +582,10 @@
     }
   }
 
-  function paintInlineDecorations(ctx, line, offX, offY) {
+  function paintInlineDecorations(ctx, line, offX, offY, band) {
     for (let i = 0; i < line.ranges.length; i++) {
       const r = line.ranges[i];
+      if (band && (r.y + offY + r.h < band.top || r.y + offY > band.bottom)) continue;
       const box = r.box;
       const s = box.style;
       const ib = box.inlineBorder || { left: 0, right: 0, top: 0, bottom: 0 };
@@ -591,7 +627,7 @@
     ctx.font = fontString(style);
     ctx.fillStyle = style.color;
     ctx.textBaseline = 'alphabetic';
-    const mw = ctx.measureText(text).width;
+    const mw = measureText(ctx, text).width;
     const lineTop = box.lines && box.lines.length ? box.lines[0].top : box.contentY;
     const baseline = box.lines && box.lines.length
       ? box.lines[0].baseline
@@ -668,7 +704,7 @@
     const showText = placeholder ? info.placeholder : text;
 
     if (info.tag === 'button' || info.type === 'submit' || info.type === 'button' || info.type === 'reset') {
-      const tw = ctx.measureText(showText).width;
+      const tw = measureText(ctx, showText).width;
       const tx = cx + (cw - tw) / 2;
       const ty = cy + ch / 2 + s.fontSize * 0.35;
       ctx.fillText(showText, tx, ty);
@@ -704,7 +740,7 @@
         const before = String(showText).slice(0, caretIndex);
         const caretLines = before.split('\n');
         const lastLine = caretLines[caretLines.length - 1];
-        const caretX = cx + 1 + ctx.measureText(lastLine).width;
+        const caretX = cx + 1 + measureText(ctx, lastLine).width;
         const caretY = cy + (caretLines.length - 1) * lh;
         drawCaret(ctx, caretX, caretY, s.fontSize, engine.caretVisible);
       }
@@ -718,7 +754,7 @@
     if (isFocused) {
       const caretIndex = el._caret != null ? el._caret : String(text).length;
       const before = String(text).slice(0, caretIndex);
-      const caretX = cx + 2 + ctx.measureText(before).width;
+      const caretX = cx + 2 + measureText(ctx, before).width;
       drawCaret(ctx, caretX, cy + (ch - s.fontSize * 1.2) / 2, s.fontSize, engine.caretVisible);
     }
     ctx.restore();
@@ -735,15 +771,21 @@
   // op kind（与 aurora_kernel.h AuroraOpKind 一致；kernel.js 解码后传入）
   const OP_FILL_RECT = 1, OP_FILL_TEXT = 2, OP_PUSH_CLIP = 4, OP_POP = 6, OP_CALLBACK = 7;
 
-  // 帧起始：与 render 完全一致的 dpr / 清屏 / 背景传播 / 视口裁剪，
-  // render 与 applyDisplayList 共享，保证两条路径像素一致。
-  function beginPaintFrame(ctx, layoutResult, engine) {
+  // render 与 WASM Display List 共用帧起始/结束，支持整帧与分带绘制
+  function beginPaintFrame(ctx, layoutResult, engine, opts) {
     const viewport = engine.viewport;
     const rootBox = layoutResult.rootBox;
     const dpr = engine.dpr || 1;
+    const bandTop = opts ? Math.max(0, opts.bandTop) : 0;
+    const bandBottom = opts ? Math.min(viewport.height, opts.bandBottom) : viewport.height;
+    activePaintEngine = engine;
 
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, viewport.width, viewport.height);
+    ctx.clearRect(0, bandTop, viewport.width, Math.max(0, bandBottom - bandTop));
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, bandTop, viewport.width, Math.max(0, bandBottom - bandTop));
+    ctx.clip();
 
     // 背景传播：html / body 背景绘制到画布
     let backdrop = '#ffffff';
@@ -761,32 +803,29 @@
       if (!htmlHasBg) backdrop = bodyBox.style.backgroundColor;
     }
     if (typeof backdrop === 'string' && /gradient\(/.test(htmlStyle.backgroundImage || '') && !(bodyBox && bodyBox.style.backgroundImage)) {
-      paintGradient(ctx, 0, 0, viewport.width, viewport.height, htmlStyle.backgroundImage);
+      paintGradient(ctx, 0, 0, viewport.width, viewport.height, htmlStyle.backgroundImage, !engine.perf.quality.gradients);
     } else {
       ctx.fillStyle = backdrop;
-      ctx.fillRect(0, 0, viewport.width, viewport.height);
+      ctx.fillRect(0, bandTop, viewport.width, Math.max(0, bandBottom - bandTop));
     }
-
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(0, 0, viewport.width, viewport.height);
-    ctx.clip();
   }
 
-  // 帧结束：文档滚动条 + restore（与 render 一致）
-  function endPaintFrame(ctx, layoutResult, engine) {
+  function endPaintFrame(ctx, layoutResult, engine, opts) {
     const viewport = engine.viewport;
+    ctx.restore();
+    // 文档滚动条只在末带绘制，放在带裁剪之外以覆盖完整视口
     const docH = layoutResult.docHeight;
-    if (docH > viewport.height + 1) {
+    if ((!opts || opts.isLast) && docH > viewport.height + 1) {
       paintScrollbar(ctx, viewport.width - 10, 0, 10, viewport.height, docH, viewport.height, false);
     }
-    ctx.restore();
   }
 
-  function render(ctx, layoutResult, engine) {
-    beginPaintFrame(ctx, layoutResult, engine);
+  function render(ctx, layoutResult, engine, opts) {
+    beginPaintFrame(ctx, layoutResult, engine, opts);
+    engine._paintBand = opts ? { top: opts.bandTop, bottom: opts.bandBottom, isLast: !!opts.isLast } : null;
     paintBox(ctx, layoutResult.rootBox, -(engine.scrollX || 0), -(engine.scrollY || 0), engine, 0);
-    endPaintFrame(ctx, layoutResult, engine);
+    engine._paintBand = null;
+    endPaintFrame(ctx, layoutResult, engine, opts);
   }
 
   // 把富盒树按 DFS 前序展平成数组，下标即 CALLBACK.arg0
@@ -804,8 +843,9 @@
   // P3-0 阶段所有盒走 CALLBACK，等价于 render 调一次 paintBox(root)，像素零差异。
   // simple 祖先不产生绘制期偏移（position/translate/sticky/overflow 均归 complex），
   // 故所有 CALLBACK 统一使用文档级偏移 (-scrollX, -scrollY)。
-  function applyDisplayList(ctx, layoutResult, engine, ops) {
-    beginPaintFrame(ctx, layoutResult, engine);
+  function applyDisplayList(ctx, layoutResult, engine, ops, opts) {
+    beginPaintFrame(ctx, layoutResult, engine, opts);
+    engine._paintBand = opts ? { top: opts.bandTop, bottom: opts.bandBottom, isLast: !!opts.isLast } : null;
     const offX = -(engine.scrollX || 0);
     const offY = -(engine.scrollY || 0);
     const flat = flattenBoxes(layoutResult.rootBox);
@@ -864,7 +904,8 @@
           break;
       }
     }
-    endPaintFrame(ctx, layoutResult, engine);
+    engine._paintBand = null;
+    endPaintFrame(ctx, layoutResult, engine, opts);
   }
 
   // 仅处理 translate 类变换：作为视觉偏移，不建立新的包含块
@@ -1037,9 +1078,12 @@
     const vw = engine.viewport.width;
     const vh = engine.viewport.height;
 
-    // 视口裁剪（叶子节点）
+    // 视口/绘制带裁剪（叶子节点；fixed 每带重画以保持层叠顺序）
+    const band = engine._paintBand;
+    const bandTop = band ? band.top : -2;
+    const bandBottom = band ? band.bottom : vh + 2;
     if (!box.fixed && depth > 2 && box.children.length === 0 && !box.lines) {
-      if (x + box.w < -2 || x > vw + 2 || y + box.h < -2 || y > vh + 2) return;
+      if (x + box.w < -2 || x > vw + 2 || y + box.h < bandTop || y > bandBottom) return;
     }
 
     ctx.save();
@@ -1084,7 +1128,7 @@
       // 行内装饰先于文字
       if (box.lines && box.type !== 'inline') {
         for (let i = 0; i < box.lines.length; i++) {
-          paintInlineDecorations(ctx, box.lines[i], childOffX, childOffY);
+          paintInlineDecorations(ctx, box.lines[i], childOffX, childOffY, band);
         }
       }
 
@@ -1099,7 +1143,7 @@
           for (let k = 0; k < line.fragments.length; k++) {
             const frag = line.fragments[k];
             if (frag.kind === 'text' && !frag.isSpace) {
-              paintTextFragment(ctx, frag, childOffX, childOffY);
+              paintTextFragment(ctx, frag, childOffX, childOffY, band);
             }
           }
         }
@@ -1184,7 +1228,7 @@
     const tag = box.element ? box.element.tagName.toLowerCase() : 'anon';
     ctx.font = '11px -apple-system, sans-serif';
     const label = tag + '  ' + Math.round(box.contentW) + ' × ' + Math.round(box.contentH);
-    const tw = ctx.measureText(label).width;
+    const tw = measureText(ctx, label).width;
     ctx.fillStyle = 'rgba(47, 111, 237, 0.92)';
     ctx.fillRect(box.contentX - scrollX, box.contentY - scrollY - 18, tw + 10, 17);
     ctx.fillStyle = '#fff';
@@ -1194,6 +1238,7 @@
   global.Aurora.Paint = {
     render: render,
     applyDisplayList: applyDisplayList,
+    clearMeasureCache: clearMeasureCache,
     highlightBox: highlightBox,
     roundedRectPath: roundedRectPath
   };
