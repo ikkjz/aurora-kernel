@@ -7,6 +7,10 @@ public static class Scripts
           window.AuroraShell = {
             navigate: function (text) {
               window.chrome.webview.postMessage({ action: 'navigate', text: String(text) });
+            },
+            history: function (cb) {
+              window.__auroraHistoryCb = cb;
+              window.chrome.webview.postMessage({ action: 'history' });
             }
           };
         })();
@@ -158,6 +162,10 @@ public static class Scripts
           }, false);
         })();
         """;
+
+    /// <summary>文档创建前注入外壳当前主题值，js/app.js 启动时读取。</summary>
+    public static string ShellTheme(bool dark) =>
+        "window.__AURORA_SHELL_THEME__='" + (dark ? "dark" : "light") + "';";
 
     public static string HideChrome() => """
         (function () {

@@ -31,6 +31,7 @@ public partial class MainWindow : Window
             SaveSession();
         };
         toastTimer.Tick += (_, _) => Toast.Opacity = 0;
+        ThemeManager.Changed += dark => _ = SyncTabsThemeAsync(dark);
     }
 
     public ObservableCollection<BrowserTab> Tabs => tabs;
@@ -376,6 +377,13 @@ public partial class MainWindow : Window
         ThemeManager.Apply(!ThemeManager.IsDark);
         UpdateThemeMenuItem();
         ScheduleSessionSave();
+    }
+
+    /// 主题切换后同步所有标签页：网站走 prefers-color-scheme 模拟，Aurora 自有页面联动换肤。
+    private async Task SyncTabsThemeAsync(bool dark)
+    {
+        foreach (var tab in tabs)
+            await tab.ApplyShellThemeAsync(dark);
     }
 
     private void UpdateThemeMenuItem()

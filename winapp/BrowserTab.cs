@@ -121,6 +121,7 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
 
         if (Kind != AuroraPageKind.Web)
         {
+            await core.AddScriptToExecuteOnDocumentCreatedAsync(Scripts.ShellTheme(ThemeManager.IsDark));
             await core.AddScriptToExecuteOnDocumentCreatedAsync(Scripts.HideChrome());
             await core.AddScriptToExecuteOnDocumentCreatedAsync(Scripts.FetchBridge);
             if (Kind == AuroraPageKind.Start)
@@ -143,8 +144,36 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
         core.NewWindowRequested += Core_NewWindowRequested;
         core.DownloadStarting += Core_DownloadStarting;
         core.WebMessageReceived += Core_WebMessageReceived;
+        core.PermissionRequested += Core_PermissionRequested;
         core.ProcessFailed += Core_ProcessFailed;
         webView.KeyDown += WebView_KeyDown;
+
+        await ApplyShellThemeAsync(ThemeManager.IsDark);
+    }
+
+    /// <summary>
+    /// 主题联动：通过 CDP 模拟 prefers-color-scheme——只有自身支持深浅色切换的网站会跟随，
+    /// 不支持的网站保持原样（不做任何强制反色）；Aurora 自有页面额外调用 AuroraSetTheme。
+    /// </summary>
+    public async Task ApplyShellThemeAsync(bool dark)
+    {
+        if (webView.CoreWebView2 is not { } core)
+            return;
+        var value = dark ? "dark" : "light";
+        webView.DefaultBackgroundColor = dark
+            ? System.Drawing.Color.FromArgb(0x17, 0x1B, 0x22)
+            : System.Drawing.Color.White;
+        try
+        {
+            await core.CallDevToolsProtocolMethodAsync("Emulation.setEmulatedMedia",
+                "{\"features\":[{\"name\":\"prefers-color-scheme\",\"value\":\"" + value + "\"}]}");
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine("setEmulatedMedia failed: " + ex.Message);
+        }
+        if (Kind != AuroraPageKind.Web)
+            await core.ExecuteScriptAsync("window.AuroraSetTheme && AuroraSetTheme('" + value + "');");
     }
 
     public void Navigate(Uri uri)
@@ -397,10 +426,33 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
             }
             else if (action == "font" && id is not null && Uri.TryCreate(url, UriKind.Absolute, out var fontUri))
                 _ = FetchAsync(id, fontUri, null, null, null, true);
+            else if (action == "history")
+                _ = ReplyHistoryAsync((CoreWebView2)sender!);
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException or KeyNotFoundException)
         {
         }
+    }
+
+    /// 回应起始页的历史查询：外壳 HistoryStore 按访问次数取前六名。
+    private static async Task ReplyHistoryAsync(CoreWebView2 core)
+    {
+        var list = HistoryStore.TopByVisits(6).Select(item => new
+        {
+            url = item.Url,
+            title = item.Title,
+            visits = Math.Max(1, item.Visits),
+            time = new DateTimeOffset(item.LastVisit).ToUnixTimeMilliseconds()
+        }).ToList();
+        var json = JsonSerializer.Serialize(list);
+        await core.ExecuteScriptAsync("window.__auroraHistoryCb && __auroraHistoryCb(" + json + ");");
+    }
+
+    // 定位权限只对 Aurora 自有页面自动放行（起始页天气），第三方站点保持默认询问。
+    private void Core_PermissionRequested(object? sender, CoreWebView2PermissionRequestedEventArgs e)
+    {
+        if (e.PermissionKind == CoreWebView2PermissionKind.Geolocation && Kind != AuroraPageKind.Web)
+            e.State = CoreWebView2PermissionState.Allow;
     }
 
     private async Task FetchAsync(string id, Uri uri, string? method, Dictionary<string, string>? headers, string? body, bool binary)

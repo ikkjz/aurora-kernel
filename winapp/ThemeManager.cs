@@ -1,3 +1,4 @@
+using System;
 using System.IO;
 using System.Security;
 using System.Windows;
@@ -10,6 +11,9 @@ namespace Aurora.Windows;
 public static class ThemeManager
 {
     public static bool IsDark { get; private set; }
+
+    /// 主题切换事件：MainWindow 订阅后同步所有标签页。
+    public static event Action<bool>? Changed;
 
     private static readonly (string Key, Color Light, Color Dark)[] Palette =
     [
@@ -37,6 +41,7 @@ public static class ThemeManager
             return;
         foreach (var (key, light, darkColor) in Palette)
             app.Resources[key] = new SolidColorBrush(dark ? darkColor : light);
+        Changed?.Invoke(dark);
     }
 
     /// 读取系统设置里的"深色应用模式"，作为首次启动的默认值。
