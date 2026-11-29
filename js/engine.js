@@ -208,6 +208,8 @@
       this.wasmStatus = 'idle';
       // P3：是否走 C++ display list 绘制。默认关（纯 JS 绘制）；探针可开启做逐像素对照。
       this.useKernelPaint = false;
+      // P4-1：是否走 C++ 样式级联。默认关（纯 JS 级联）；探针可开启做逐属性对照。
+      this.useKernelStyle = false;
       // display list 缓存：{ styleResult, layoutResult, ops }，仅静态/滚动等不变结构的重绘命中
       this._dlCache = null;
       this._refreshScheduled = false;
@@ -1416,7 +1418,7 @@
       if (!this.doc) return;
       try {
         const t0 = performance.now();
-        this.styleResult = global.Aurora.Style.computeAll(this.doc, this.sheets, this.viewport, this.state);
+        this.styleResult = global.Aurora.Style.computeAll(this.doc, this.sheets, this.viewport, this.state, { kernelStyle: this.useKernelStyle });
         // 样式重算会覆盖 el._style：立刻把进行中/新触发的过渡值写回，再交给布局
         this.syncTransitions();
         const t1 = performance.now();

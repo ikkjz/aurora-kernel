@@ -700,11 +700,17 @@
     return matchesJs(el, selector, state);
   }
 
+  /** P4-1：供样式级联复用当前 DOM 快照与选择器地址表；null 表示未准备 */
+  function getMatchContext() {
+    return matchCtx;
+  }
+
   global.Aurora.Selector = {
     parseSelector: parseSelector,
     parseList: parseList,
     matches: matches,
     prepare: prepare,
+    getMatchContext: getMatchContext,
     matchCompound: matchCompound
   };
 })(window);

@@ -34,8 +34,10 @@ final class WeakScriptHandler: NSObject, WKScriptMessageHandler {
 final class AuroraKernelBridge: NSObject, WKScriptMessageHandler {
     weak var webView: WKWebView?
 
+    // 自定义 UA：保留真实 WebKit 内核标识，产品标识为 Aurora（不再对外报 Safari）。
+    // WKWebView 的 customUserAgent 与原生 fetch 请求头都用这一份，保证两端一致。
     static let userAgent =
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Aurora/1.0"
 
     func userContentController(_ userContentController: WKUserContentController,
                                didReceive message: WKScriptMessage) {

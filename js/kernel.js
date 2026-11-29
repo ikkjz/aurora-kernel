@@ -21,6 +21,7 @@
     mediaReady: false,   // C++ 媒体查询求值是否可用（P1b）
     selectorReady: false, // C++ 选择器解析是否可用（P1c）
     matchReady: false,    // C++ 选择器匹配是否可用（P1c-2）
+    styleReady: false,    // C++ 样式级联是否可用（P4-1，默认渲染仍走 JS）
     layoutTreeReady: false, // C++ 盒树 / 块级布局是否可用（P2a，仅用于对照）
     layoutInlineReady: false, // C++ 行内布局是否可用（P2b，仅用于对照）
     flexReady: false,     // C++ flex 布局是否可用（P2c-1，仅用于对照）
@@ -652,6 +653,125 @@
     return addrs;
   }
 
+  /* ---------------- 样式级联桥（P4-1） ---------------- */
+
+  function styleReady() {
+    var ex = state.exports;
+    if (!ex || typeof ex.aurora_style_ready !== 'function') return false;
+    return ex.aurora_style_ready() === 1;
+  }
+
+  /**
+   * 把规则表写入 wasm，调用 C++ 级联，返回按 nodeId 索引的声明数组。
+   * matchCtx 来自 Aurora.Selector.getMatchContext()（含 selector→记录地址映射）。
+   * 返回 { byNode, count } 或 null（调用方回退 JS）。
+   */
+  function styleCascade(matchCtx, rules) {
+    var ex = state.exports;
+    var mem = ex && ex.memory;
+    if (!mem || !matchCtx || !rules) return null;
+    if (typeof ex.aurora_style_cascade !== 'function') return null;
+    if (typeof ex.aurora_style_ready === 'function' && ex.aurora_style_ready() !== 1) return null;
+
+    // 1) 收集规则（只保留非伪元素选择器）并计算规则表字节数
+    var plan = [];
+    var total = 4;
+    for (var i = 0; i < rules.length; i++) {
+      var rule = rules[i];
+      var sels = rule.selectors;
+      if (!sels || !sels.length) continue;
+      var list = [];
+      for (var k = 0; k < sels.length; k++) {
+        var sel = sels[k];
+        if (!sel || sel.pseudoElement) continue;
+        var addr = matchCtx.map.get(sel);
+        if (addr === undefined) return null;
+        var spec = sel.specificity || [0, 0, 0];
+        list.push({ addr: addr, a: spec[0] | 0, b: spec[1] | 0, c: spec[2] | 0 });
+      }
+      if (!list.length) continue;
+      var decls = rule.declarations || [];
+      var pbytes = [];
+      var vbytes = [];
+      var declBytes = 0;
+      for (var d = 0; d < decls.length; d++) {
+        var pb = utf8Encode(String(decls[d].property == null ? '' : decls[d].property));
+        var vb = utf8Encode(String(decls[d].value == null ? '' : decls[d].value));
+        pbytes.push(pb);
+        vbytes.push(vb);
+        declBytes += 4 + ((pb.length + 3) & ~3) + 4 + ((vb.length + 3) & ~3) + 4;
+      }
+      total += 4 + 4 + list.length * 12 + 4 + declBytes;
+      plan.push({ order: rule._order | 0, sels: list, decls: decls, pbytes: pbytes, vbytes: vbytes });
+    }
+
+    var tableAddr = arenaAlloc(total);
+    if (!tableAddr) return null;
+
+    var heap = new Uint8Array(mem.buffer);
+    var view = new DataView(mem.buffer);
+    var p = tableAddr;
+    function w32(v) { view.setUint32(p, v >>> 0, true); p += 4; }
+    function w16(v) { view.setUint16(p, v & 0xFFFF, true); p += 2; }
+    function wb(b) { heap.set(b, p); p += b.length; }
+    function wp(n) { p += n; }
+
+    w32(plan.length);
+    for (var r = 0; r < plan.length; r++) {
+      var pr = plan[r];
+      w32(pr.order);
+      w32(pr.sels.length);
+      for (var s = 0; s < pr.sels.length; s++) {
+        var se = pr.sels[s];
+        w32(se.addr);
+        w16(se.a); w16(se.b); w16(se.c); w16(0);
+      }
+      w32(pr.decls.length);
+      for (var q = 0; q < pr.decls.length; q++) {
+        var pb2 = pr.pbytes[q];
+        var vb2 = pr.vbytes[q];
+        w32(pb2.length); wb(pb2); wp(((pb2.length + 3) & ~3) - pb2.length);
+        w32(vb2.length); wb(vb2); wp(((vb2.length + 3) & ~3) - vb2.length);
+        heap[p] = pr.decls[q].important ? 1 : 0; p += 4;
+      }
+    }
+
+    // 2) 先探测所需输出字节数，再精确分配
+    var need = ex.aurora_style_cascade(matchCtx.addr, tableAddr, 0, 0) >>> 0;
+    if (!need) return null;
+    var outAddr = arenaAlloc(need);
+    if (!outAddr) return null;
+    var got = ex.aurora_style_cascade(matchCtx.addr, tableAddr, outAddr, need) >>> 0;
+    if (got !== need) return null;
+
+    // 3) 解码为按 nodeId 索引的声明数组；null 表示该节点需回退 JS
+    heap = new Uint8Array(mem.buffer);
+    var rp = outAddr;
+    var count = u32At(heap, rp); rp += 4;
+    var byNode = new Array(count);
+    for (var n = 0; n < count; n++) {
+      var dc = u32At(heap, rp); rp += 4;
+      if (dc === 0xFFFFFFFF) { byNode[n] = null; continue; }
+      var arr = new Array(dc);
+      for (var j = 0; j < dc; j++) {
+        var pl = u32At(heap, rp); rp += 4;
+        var prop = utf8Decode(heap, rp, pl); rp += (pl + 3) & ~3;
+        var vl = u32At(heap, rp); rp += 4;
+        var value = utf8Decode(heap, rp, vl); rp += (vl + 3) & ~3;
+        var imp = heap[rp] !== 0;
+        var inlineFlag = heap[rp + 1] !== 0;
+        var sa = heap[rp + 2] | (heap[rp + 3] << 8);
+        var sb = heap[rp + 4] | (heap[rp + 5] << 8);
+        var sc = heap[rp + 6] | (heap[rp + 7] << 8);
+        var ord = u32At(heap, rp + 8);
+        rp += 12;
+        arr[j] = { prop: prop, value: value, important: imp, spec: [sa, sb, sc], order: ord, inline: inlineFlag };
+      }
+      byNode[n] = arr;
+    }
+    return { byNode: byNode, count: count };
+  }
+
   // 返回 true / false；null 表示无法判定（调用方回退 JS）
   function selectorMatches(domAddr, nodeId, selAddr) {
     var ex = state.exports;
@@ -722,6 +842,8 @@
             exports.aurora_selector_ready() === 1;
           state.matchReady = typeof exports.aurora_match_ready === 'function' &&
             exports.aurora_match_ready() === 1;
+          state.styleReady = typeof exports.aurora_style_ready === 'function' &&
+            exports.aurora_style_ready() === 1;
           state.layoutTreeReady = typeof exports.aurora_layout_tree_ready === 'function' &&
             exports.aurora_layout_tree_ready() === 1;
           state.layoutInlineReady = typeof exports.aurora_layout_inline_ready === 'function' &&
@@ -1697,6 +1819,7 @@
         mediaReady: state.mediaReady,
         selectorReady: state.selectorReady,
         matchReady: state.matchReady,
+        styleReady: state.styleReady,
         error: state.error
       };
     },
@@ -1714,6 +1837,10 @@
     selectorSerialize: selectorSerialize,
     /** C++ 选择器匹配；返回 null 表示无法判定（调用方回退 JS） */
     selectorMatches: selectorMatches,
+    /** P4-1：C++ 样式级联；返回 { byNode, count } 或 null */
+    styleCascade: styleCascade,
+    /** P4-1：C++ 样式级联是否就绪 */
+    styleReady: styleReady,
     /** C++ 盒树 + 块级布局（P2a 对照用）；返回 null 表示不可用 */
     layoutTree: layoutTree,
     /** C++ 行内布局（P2b 对照用）；输入为 Aurora.Layout.inlineSnapshot 的结果 */

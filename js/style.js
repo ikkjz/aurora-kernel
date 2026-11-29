@@ -758,37 +758,51 @@
   }
 
   function computeStyle(el, parentStyle, ctx, pseudoName, pseudoSink) {
-    const rules = ctx.index ? candidatesFor(el, ctx.index) : ctx.rules;
     const state = ctx.state;
     const declared = []; // {prop, value, important, spec, order, inline}
 
-    for (let i = 0; i < rules.length; i++) {
-      const rule = rules[i];
-      const sels = rule.selectors;
-      for (let k = 0; k < sels.length; k++) {
-        const pe = sels[k].pseudoElement || null;
-        // 普通规则与伪元素规则分开：主样式只取非伪元素规则
-        if (pe !== (pseudoName || null)) {
-          // 主样式阶段顺带记录匹配到的伪元素，避免为每个元素都额外做两次级联
-          if (!pseudoName && pe && pseudoSink && !pseudoSink[pe] &&
-              global.Aurora.Selector.matches(el, sels[k], state)) {
-            pseudoSink[pe] = true;
+    // P4-1：主样式阶段优先取 C++ 级联结果；不支持/未命中的元素回退完整 JS 级联
+    let kernelDecls = null;
+    if (ctx.useKernelCascade && !pseudoName && ctx.matchCtx && ctx.kernelDecls) {
+      const id = ctx.matchCtx.ids.get(el);
+      if (id !== undefined) {
+        const arr = ctx.kernelDecls.byNode[id];
+        if (arr) kernelDecls = arr;
+      }
+    }
+
+    if (kernelDecls) {
+      for (let i = 0; i < kernelDecls.length; i++) declared.push(kernelDecls[i]);
+    } else {
+      const rules = ctx.index ? candidatesFor(el, ctx.index) : ctx.rules;
+      for (let i = 0; i < rules.length; i++) {
+        const rule = rules[i];
+        const sels = rule.selectors;
+        for (let k = 0; k < sels.length; k++) {
+          const pe = sels[k].pseudoElement || null;
+          // 普通规则与伪元素规则分开：主样式只取非伪元素规则
+          if (pe !== (pseudoName || null)) {
+            // 主样式阶段顺带记录匹配到的伪元素，避免为每个元素都额外做两次级联
+            if (!pseudoName && pe && pseudoSink && !pseudoSink[pe] &&
+                global.Aurora.Selector.matches(el, sels[k], state)) {
+              pseudoSink[pe] = true;
+            }
+            continue;
           }
-          continue;
-        }
-        if (global.Aurora.Selector.matches(el, sels[k], state)) {
-          for (let d = 0; d < rule.declarations.length; d++) {
-            const decl = rule.declarations[d];
-            declared.push({
-              prop: decl.property,
-              value: decl.value,
-              important: decl.important,
-              spec: sels[k].specificity,
-              order: rule._order,
-              inline: false
-            });
+          if (global.Aurora.Selector.matches(el, sels[k], state)) {
+            for (let d = 0; d < rule.declarations.length; d++) {
+              const decl = rule.declarations[d];
+              declared.push({
+                prop: decl.property,
+                value: decl.value,
+                important: decl.important,
+                spec: sels[k].specificity,
+                order: rule._order,
+                inline: false
+              });
+            }
+            break;
           }
-          break;
         }
       }
     }
@@ -1317,6 +1331,23 @@
       global.Aurora.Selector.prepare(doc, rules, ctx.state);
     }
 
+    // P4-1：可选的 C++ 级联。默认关（opts.kernelStyle / AURORA_STYLE_BACKEND==='kernel' 开启）。
+    // 含伪元素规则的文档整体回退 JS，保证逐属性零差异。
+    if ((opts.kernelStyle === true || global.AURORA_STYLE_BACKEND === 'kernel') && !ctx.hasPseudo &&
+        global.Aurora.Selector && global.Aurora.Selector.getMatchContext &&
+        global.AuroraKernel && global.AuroraKernel.styleCascade &&
+        global.AuroraKernel.styleReady && global.AuroraKernel.styleReady()) {
+      const mc = global.Aurora.Selector.getMatchContext();
+      if (mc) {
+        const cascaded = global.AuroraKernel.styleCascade(mc, rules);
+        if (cascaded) {
+          ctx.kernelDecls = cascaded;
+          ctx.matchCtx = mc;
+          ctx.useKernelCascade = true;
+        }
+      }
+    }
+
     let nodeCount = 0;
     let ruleCount = rules.length;
     // 记录带过渡的元素，供引擎在样式重算后做过渡动画（避免动画期全量遍历 DOM）
@@ -1381,6 +1412,7 @@
       nodeCount: nodeCount,
       transitionElements: transitionElements,
       transitionCount: transitionCount,
+      kernelStyle: !!ctx.useKernelCascade,
       time: t1 - t0,
       getStyle: function (el) { return el._style; }
     };

@@ -109,8 +109,9 @@ enum LocalStartPage {
 
 /// 注入到起始页的脚本：隐藏网页自带 chrome、把首页导航交回原生
 enum IOSScripts {
+    // 自定义 UA：与 macOS 版一致，保留真实 WebKit 内核标识，产品标识为 Aurora。
     static let userAgent =
-        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Aurora/1.0 Mobile/15E148"
 
     static let hideChrome = """
     (function () {
