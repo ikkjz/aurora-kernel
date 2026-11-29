@@ -279,6 +279,7 @@
                             <MenuItem Header="后退" Click="Back_Click" />
                             <MenuItem Header="前进" Click="Forward_Click" />
                             <MenuItem Header="重新加载" Click="Reload_Click" />
+                            <MenuItem Header="翻译此页" Click="Translate_Click" />
                             <Separator />
                             <MenuItem Header="开发者工具" Click="DevTools_Click" InputGestureText="Ctrl+Shift+I" />
                             <MenuItem Header="下载目录" Click="Downloads_Click" />

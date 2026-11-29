@@ -23,6 +23,21 @@ public partial class MainWindow : Window
     private bool restoringSession;
     private int navigationGeneration;
 
+    /// <summary>
+    /// 后台标签休眠预算：只保留活动标签与最近使用的若干标签为活动状态，其余挂起以回收内存。
+    /// 对标 macOS 版：AURORA_HIBERNATION=0 关闭休眠；AURORA_LIVE_TABS=N 覆盖数量；默认 7。
+    /// </summary>
+    private static readonly int LiveTabLimit = ReadLiveTabLimit();
+
+    private static int ReadLiveTabLimit()
+    {
+        var env = Environment.GetEnvironmentVariables();
+        if (string.Equals(env["AURORA_HIBERNATION"] as string, "0", StringComparison.Ordinal))
+            return int.MaxValue;
+        var raw = env["AURORA_LIVE_TABS"] as string;
+        return int.TryParse(raw, out var value) ? Math.Max(1, value) : 7;
+    }
+
     public MainWindow()
     {
         InitializeComponent();
@@ -100,6 +115,8 @@ public partial class MainWindow : Window
                 await CreateTabAsync();
             metricsTimer.Start();
             InjectMetrics();
+            if (App.SelfTest)
+                _ = RunSelfTestAsync();
         }
         catch (Exception ex)
         {
@@ -147,12 +164,36 @@ public partial class MainWindow : Window
     private void ActivateTab(BrowserTab tab)
     {
         activeTab = tab;
+        tab.ActivatedAt = DateTime.UtcNow;
+        tab.Resume();
         foreach (var item in tabs)
         {
             item.IsActive = ReferenceEquals(item, tab);
             item.WebView.Visibility = ReferenceEquals(item, tab) ? Visibility.Visible : Visibility.Collapsed;
         }
         UpdateChrome();
+        _ = EnforceLiveTabLimitAsync();
+    }
+
+    /// <summary>
+    /// 保留活动标签与最近使用的 LiveTabLimit 个标签为活动状态，其余后台标签挂起渲染进程以回收内存。
+    /// 正在加载的标签不挂起，避免打断导航。
+    /// </summary>
+    private async Task EnforceLiveTabLimitAsync()
+    {
+        if (activeTab is null || LiveTabLimit == int.MaxValue)
+            return;
+        var order = tabs
+            .OrderByDescending(t => ReferenceEquals(t, activeTab) ? DateTime.MaxValue : t.ActivatedAt)
+            .ToList();
+        for (var i = 0; i < order.Count; i++)
+        {
+            var tab = order[i];
+            if (i < LiveTabLimit)
+                tab.Resume();
+            else if (!ReferenceEquals(tab, activeTab))
+                await tab.TrySuspendAsync();
+        }
     }
 
     private void CloseTab(BrowserTab tab)
@@ -500,6 +541,118 @@ public partial class MainWindow : Window
             return;
         menu.PlacementTarget = button;
         menu.IsOpen = true;
+    }
+
+    /// <summary>
+    /// 翻译当前页：对标 iOS 版 WebTranslationURLBuilder，用百度网页翻译 transpage 接口，
+    /// 拦截本机/局域网地址与非 HTTPS 地址，结果在当前标签内打开。
+    /// </summary>
+    private void TranslateThisPage()
+    {
+        var tab = activeTab;
+        if (tab is null)
+            return;
+        var raw = tab.DisplayUrl;
+        if (!Uri.TryCreate(raw, UriKind.Absolute, out var source)
+            || source.Scheme is not ("http" or "https")
+            || string.IsNullOrEmpty(source.Host))
+        {
+            ShowToast("当前页面不支持翻译");
+            return;
+        }
+        var host = source.Host.ToLowerInvariant();
+        if (host is "localhost" or "127.0.0.1" or "::1" || host.EndsWith(".local", StringComparison.OrdinalIgnoreCase)
+            || host == "aurora.local")
+        {
+            ShowToast("翻译服务无法访问本机或局域网页面");
+            return;
+        }
+        if (source.Scheme == Uri.UriSchemeHttp)
+        {
+            ShowToast("百度网页翻译仅支持 HTTPS，请打开网页的 HTTPS 版本");
+            return;
+        }
+        var query = Uri.EscapeDataString(source.AbsoluteUri);
+        var target = new Uri("https://fanyi.baidu.com/transpage?query=" + query
+            + "&source=url&ie=utf8&from=auto&to=zh&render=1");
+        tab.Navigate(target);
+        ShowToast("正在翻译此页…");
+    }
+
+    private void Translate_Click(object sender, RoutedEventArgs e) => TranslateThisPage();
+
+    /// <summary>
+    /// 外壳自测：对标 macOS SelfTest。批量创建标签→触发后台休眠→统计活动/挂起数→
+    /// 激活一个挂起标签验证恢复→把 JSON 报告写入文件（供 CI/命令行读取）。
+    /// 触发：Aurora.exe --selftest；可选环境变量 AURORA_SELFTEST_TABS / AURORA_SELFTEST_URL / AURORA_SELFTEST_OUT。
+    /// </summary>
+    private async Task RunSelfTestAsync()
+    {
+        var env = Environment.GetEnvironmentVariables();
+        var count = int.TryParse(env["AURORA_SELFTEST_TABS"] as string, out var c) ? Math.Clamp(c, 1, 30) : 10;
+        var urlRaw = env["AURORA_SELFTEST_URL"] as string;
+        var target = UrlResolver.Resolve(string.IsNullOrWhiteSpace(urlRaw) ? "aurora://kernel?page=typeset" : urlRaw!);
+        var outRaw = env["AURORA_SELFTEST_OUT"] as string;
+        var outPath = string.IsNullOrWhiteSpace(outRaw)
+            ? Path.Combine(Path.GetTempPath(), "aurora-selftest.json")
+            : outRaw!;
+
+        var created = new List<BrowserTab>();
+        string? error = null;
+        try
+        {
+            for (var i = 0; i < count && target is not null; i++)
+                created.Add(await CreateTabAsync(target, false));
+            if (created.Count > 0)
+                ActivateTab(created[^1]);
+
+            await Task.Delay(2500);
+            await EnforceLiveTabLimitAsync();
+            await Task.Delay(600);
+
+            var suspended = tabs.Count(t => t.IsSuspended);
+            var live = tabs.Count - suspended;
+
+            var victim = tabs.FirstOrDefault(t => t.IsSuspended);
+            var restoreOk = true;
+            if (victim is not null)
+            {
+                ActivateTab(victim);
+                await Task.Delay(400);
+                restoreOk = !victim.IsSuspended;
+            }
+
+            var report = new
+            {
+                ok = error is null && restoreOk,
+                requested = count,
+                created = created.Count,
+                totalTabs = tabs.Count,
+                liveTabLimit = LiveTabLimit == int.MaxValue ? "disabled" : LiveTabLimit.ToString(),
+                live,
+                suspended,
+                restoreOk,
+                error,
+                ts = DateTimeOffset.UtcNow.ToString("o")
+            };
+            var json = System.Text.Json.JsonSerializer.Serialize(report,
+                new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
+            File.WriteAllText(outPath, json);
+            Trace.WriteLine("[AuroraSelfTest] " + json.Replace('\n', ' '));
+            ShowToast($"自测完成：活动 {live} / 挂起 {suspended} / 恢复 {(restoreOk ? "OK" : "FAIL")}");
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            try
+            {
+                File.WriteAllText(outPath, System.Text.Json.JsonSerializer.Serialize(
+                    new { ok = false, error, ts = DateTimeOffset.UtcNow.ToString("o") },
+                    new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+            }
+            catch (IOException) { }
+            ShowToast("自测失败：" + ex.Message);
+        }
     }
 
     public void ShowToast(string message)

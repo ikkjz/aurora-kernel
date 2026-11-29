@@ -30,6 +30,12 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
     private double zoomFactor = 1.0;
     private string title = "新标签页";
     private ImageSource? favicon;
+    private bool isSuspended;
+
+    /// <summary>最近一次被激活的时间，用于后台标签休眠时按"最近使用"排序保留活动标签。</summary>
+    public DateTime ActivatedAt { get; set; } = DateTime.UtcNow;
+
+    public bool IsSuspended => isSuspended;
 
     public BrowserTab(MainWindow owner, AuroraPageKind kind)
     {
@@ -178,6 +184,7 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
 
     public void Navigate(Uri uri)
     {
+        EnsureResumed();
         if (uri.Scheme is "http" or "https" && DownloadManager.IsLikelyDownload(uri))
         {
             _ = DownloadDirectly(uri);
@@ -194,6 +201,7 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
 
     public void Reload()
     {
+        EnsureResumed();
         if (showingErrorPage && Uri.TryCreate(lastRequestedUrl, UriKind.Absolute, out var failedUri))
         {
             Navigate(failedUri);
@@ -203,20 +211,22 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
         webView.CoreWebView2.Reload();
     }
 
-    public void GoBack() => webView.CoreWebView2?.GoBack();
-    public void GoForward() => webView.CoreWebView2?.GoForward();
+    public void GoBack() { EnsureResumed(); webView.CoreWebView2?.GoBack(); }
+    public void GoForward() { EnsureResumed(); webView.CoreWebView2?.GoForward(); }
     public void OpenDevTools() => webView.CoreWebView2?.OpenDevToolsWindow();
 
     public async Task FindAsync(string query)
     {
         if (string.IsNullOrWhiteSpace(query))
             return;
+        EnsureResumed();
         var script = $"window.find({JsonSerializer.Serialize(query)}, false, false, true, false, true, false);";
         await webView.CoreWebView2.ExecuteScriptAsync(script);
     }
 
     public async Task SetZoomAsync(double factor)
     {
+        EnsureResumed();
         zoomFactor = Math.Clamp(factor, 0.3, 3.0);
         var script = $"document.documentElement.style.zoom='{zoomFactor.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)}';";
         await webView.CoreWebView2.ExecuteScriptAsync(script);
@@ -224,8 +234,53 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
 
     public async Task ResetZoomAsync()
     {
+        EnsureResumed();
         zoomFactor = 1.0;
         await webView.CoreWebView2.ExecuteScriptAsync("document.documentElement.style.zoom='1';");
+    }
+
+    /* ---------------- 后台标签休眠 / 内存回收 ----------------
+       对标 macOS 版 fc39bc0：非活动标签挂起渲染进程以降低内存占用，
+       切回时即时恢复。WebView2 的 Suspend/Resume 保留页面状态与滚动位置，
+       无需像 mac 那样销毁 WKWebView 再重建。 */
+
+    /// <summary>尝试挂起该标签的渲染进程；正在加载或已挂起时跳过并返回 false。</summary>
+    public async Task<bool> TrySuspendAsync()
+    {
+        if (isSuspended || IsLoading || webView.CoreWebView2 is not { } core)
+            return false;
+        try
+        {
+            var ok = await core.TrySuspendAsync();
+            isSuspended = ok;
+            return ok;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>恢复已挂起的标签（同步调用，切回活动标签前执行）。</summary>
+    public void Resume()
+    {
+        if (!isSuspended)
+            return;
+        try
+        {
+            webView.CoreWebView2?.Resume();
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException)
+        {
+        }
+        isSuspended = false;
+    }
+
+    /// <summary>任何用户交互（导航、重载、前进后退、查找、缩放）前先解除挂起。</summary>
+    private void EnsureResumed()
+    {
+        if (isSuspended)
+            Resume();
     }
 
     private async Task DownloadDirectly(Uri uri)
