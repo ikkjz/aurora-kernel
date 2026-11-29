@@ -25,6 +25,8 @@
     layoutInlineReady: false, // C++ 行内布局是否可用（P2b，仅用于对照）
     flexReady: false,     // C++ flex 布局是否可用（P2c-1，仅用于对照）
     fullReady: false,     // C++ 整树（含行内）布局是否可用（P2b 集成，仅用于对照）
+    paintReady: false,    // C++ 绘制指令生成是否可用（P3，默认渲染仍走 JS）
+    diag: '',             // 最近一次 layoutFull/recordDisplayList 失败原因（探针诊断用）
     error: '',
     instance: null,
     exports: null
@@ -728,6 +730,8 @@
             exports.aurora_layout_flex_ready() === 1;
           state.fullReady = typeof exports.aurora_layout_full_ready === 'function' &&
             exports.aurora_layout_full_ready() === 1;
+          state.paintReady = typeof exports.aurora_paint_ready === 'function' &&
+            exports.aurora_paint_ready() === 1;
           state.status = state.layoutReady ? 'ready' : 'js-fallback';
           notify();
           resolve(state);
@@ -745,9 +749,21 @@
   /* ---------------- 布局盒树桥（P2a） ---------------- */
 
   var LT_HEADER_SIZE = 32;
-  var LT_FULL_HEADER_SIZE = 48;
+  var LT_FULL_HEADER_SIZE = 64;   // P3：末尾追加 paintMetaOff/Count（原 56）
   var LT_INLINE_ENTRY_SIZE = 16;
   var LT_NODE_SIZE = 148;
+  var TABLE_META_SIZE = 16;
+  var PAINT_META_SIZE = 56;       // AuroraPaintStyle，与 aurora_paint.h 一致
+  var OP_SIZE = 44;               // AuroraDisplayOp
+  // op kind（与 aurora_kernel.h AuroraOpKind 一致）
+  var OP_FILL_RECT = 1, OP_FILL_TEXT = 2, OP_PUSH_CLIP = 4, OP_POP = 6, OP_CALLBACK = 7;
+  // AuroraPaintStyle.flags 位（与 aurora_paint.h 一致）
+  var PAINT_COMPLEX = 0x0001, PAINT_HAS_BG = 0x0002, PAINT_HAS_BORDER = 0x0004,
+      PAINT_HAS_TEXT = 0x0008, PAINT_VIS_HIDDEN = 0x0010, PAINT_IS_TEXT = 0x0020,
+      PAINT_IS_ANON = 0x0040, PAINT_IS_INLINE = 0x0080, PAINT_OVERFLOW = 0x0100,
+      PAINT_OPACITY = 0x0200, PAINT_POSITIONED = 0x0400, PAINT_IS_CONTROL = 0x0800,
+      PAINT_IS_IMAGE = 0x1000, PAINT_HAS_RADII = 0x2000, PAINT_HAS_BG_IMAGE = 0x4000,
+      PAINT_HAS_SHADOW = 0x8000;
   var LEN_AUTO = 0;
   var LEN_PX = 1;
   var LEN_PERCENT = 2;
@@ -873,10 +889,107 @@
     return ltFlexAlignCode(a);
   }
 
+  // P3：判定一个已布局富盒能否走原生绘制（simple），返回 AuroraPaintStyle.flags。
+  // complex 盒由 C++ 写 CALLBACK，交 JS paintBox 绘制整子树，保证像素零差异。
+  // 判定保守：paintBox 中有特殊处理的特性一律归 complex；原生路径覆盖
+  // 「纯色背景 + 纯色边框 + plain 行内文字」的块级盒；行内装饰与其它复杂特性仍走回调。
+  function pxValue(v) {
+    if (v == null) return 0;
+    if (typeof v === 'number') return v;
+    var n = parseFloat(String(v));
+    return isNaN(n) ? 0 : n;
+  }
+  // 行内容器是否含「行内装饰」：inline 子盒带背景或边框（由 paintInlineDecorations 绘制）。
+  // 含装饰的容器必须归 complex，交由 paintBox 正确绘制；plain 容器可走原生文字。
+  function hasDecoratedInline(box) {
+    if (!box.lines) return false;
+    for (var li = 0; li < box.lines.length; li++) {
+      var ln = box.lines[li];
+      if (!ln.ranges) continue;
+      for (var ri = 0; ri < ln.ranges.length; ri++) {
+        var rb = ln.ranges[ri] && ln.ranges[ri].box;
+        if (!rb || !rb.style) continue;
+        var sd = rb.style;
+        if (sd.backgroundColor && sd.backgroundColor !== 'transparent') return true;
+        if (sd.border) {
+          var ss = ['top', 'right', 'bottom', 'left'];
+          for (var s = 0; s < 4; s++) {
+            if (sd.border[ss[s]] && sd.border[ss[s]].width > 0) return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+  function paintFlagsForBox(box, st) {
+    var f = 0;
+    var s = st || (box && box.style);
+    if (!box || !s) return PAINT_COMPLEX;
+    var complex = false;
+    if (box.anonymous) f |= PAINT_IS_ANON;
+    if (box.type === 'inline') f |= PAINT_IS_INLINE;
+    if (box.type === 'control') f |= PAINT_IS_CONTROL;
+    if (box.type === 'image') f |= PAINT_IS_IMAGE;
+
+    if (s.visibility === 'hidden') { f |= PAINT_VIS_HIDDEN; complex = true; }
+    if (s.opacity != null && Math.abs(Number(s.opacity) - 1) > 1e-9) { f |= PAINT_OPACITY; complex = true; }
+    var pos = s.position;
+    if (pos && pos !== 'static') { f |= PAINT_POSITIONED; complex = true; }
+    if (s.translate) complex = true;
+    if (s.float && s.float !== 'none') complex = true;
+    if (s.clip || s.clipPath) complex = true;
+    if ((s.overflowX && s.overflowX !== 'visible') ||
+        (s.overflowY && s.overflowY !== 'visible')) { f |= PAINT_OVERFLOW; complex = true; }
+
+    var br = s.borderRadius || {};
+    if (pxValue(br.tl) || pxValue(br.tr) || pxValue(br.br) || pxValue(br.bl)) { f |= PAINT_HAS_RADII; complex = true; }
+    if (s.boxShadow && s.boxShadow.length) { f |= PAINT_HAS_SHADOW; complex = true; }
+    var bgi = s.backgroundImage;
+    if (bgi && bgi !== 'none' && bgi !== 'transparent') { f |= PAINT_HAS_BG_IMAGE; complex = true; }
+    if (s.backgroundClip && s.backgroundClip !== 'border-box') complex = true;
+
+    if (s.display === 'list-item') complex = true;
+    var bt = box.type;
+    if (bt !== 'block' && bt !== 'flex' && bt !== 'cell') complex = true;
+
+    var hasBorder = false;
+    var bd = s.border || {};
+    var sides = ['top', 'right', 'bottom', 'left'];
+    for (var si = 0; si < 4; si++) {
+      var e = bd[sides[si]] || {};
+      if (e.width > 0) {
+        if (e.style !== 'solid' || !e.color || e.color === 'transparent') complex = true;
+        else hasBorder = true;
+      }
+    }
+
+    // 行内容器：仅当无行内装饰（inline 子盒背景/边框）时可走原生文字；
+    // 否则归 complex，由 paintBox 的 paintInlineDecorations 正确绘制。
+    if (box.lines && box.lines.length) {
+      if (hasDecoratedInline(box)) complex = true;
+      else f |= PAINT_HAS_TEXT;
+    } else {
+      var ch = box.children || [];
+      for (var ci = 0; ci < ch.length; ci++) {
+        var ct = ch[ci].type;
+        if (ct === 'inline-block' || ct === 'br') { complex = true; break; }
+      }
+    }
+
+    if (s.letterSpacing) complex = true;
+    if (s.textDecorationLine && s.textDecorationLine !== 'none') complex = true;
+
+    if (complex) f |= PAINT_COMPLEX;
+    if (s.backgroundColor && s.backgroundColor !== 'transparent') f |= PAINT_HAS_BG;
+    if (hasBorder) f |= PAINT_HAS_BORDER;
+    return f;
+  }
+
   // 把当前 DOM + 计算样式序列化为 ABI 输入；返回 null 表示无法序列化。
   // withFlex 为 true 时追加 AuroraFlexStyle 表（header.reserved2/3 挂接）。
-  // withFull 为 true 时使用 AuroraLtFullHeader（40 字节头，末尾 8 字节放行内表偏移/条数）。
-  function ltSerialize(doc, engine, withFlex, withFull) {
+  // withFull 为 true 时使用 AuroraLtFullHeader（64 字节头，含 table / paint 表偏移）。
+  // withPaint 为 true 时追加 AuroraPaintStyle 表（P3，按节点 id 索引）。
+  function ltSerialize(doc, engine, withFlex, withFull, withPaint) {
     if (!doc || !engine || !engine.viewport) return null;
     var rootEl = doc.documentElement || (doc.children && doc.children[0]);
     if (!rootEl) return null;
@@ -904,6 +1017,21 @@
     }
     var count = list.length;
     if (!count) return null;
+
+    // P3：绘制样式表按「盒的 DFS 前序扁平索引」编写（与 CALLBACK.arg0 / gFlatIndex 一致），
+    // 而非元素 id —— 因为持有文字/lines 的匿名盒没有对应元素，必须为每个盒（含匿名盒）
+    // 都写一条样式，C++ 才能对其判定 simple/complex 并发射原生 op。
+    var paintBoxes = null;
+    var paintCount = 0;
+    if (withFull && withPaint && rootEl._box) {
+      paintBoxes = [];
+      (function walk(b) {
+        paintBoxes.push(b);
+        var ch = b.children || [];
+        for (var i = 0; i < ch.length; i++) walk(ch[i]);
+      })(rootEl._box);
+      paintCount = paintBoxes.length;
+    }
 
     var meta = new Array(count);
     for (var i = 0; i < count; i++) {
@@ -938,10 +1066,20 @@
     }
 
     var flexOff = 0;
+    var tableOff = 0;
+    var paintOff = 0;
     var size = headerSize + count * LT_NODE_SIZE;
     if (withFlex) {
       flexOff = (size + 7) & ~7;
       size = flexOff + count * FLEX_META_SIZE;
+    }
+    if (withFull) {
+      tableOff = (size + 7) & ~7;
+      size = tableOff + count * TABLE_META_SIZE;
+    }
+    if (withFull && withPaint) {
+      paintOff = (size + 7) & ~7;
+      size = paintOff + paintCount * PAINT_META_SIZE;
     }
     var addr = arenaAlloc(size);
     if (!addr) return null;
@@ -958,10 +1096,14 @@
     view.setUint32(addr + 24, flexOff, true);   // reserved2：flex 样式表偏移
     view.setUint32(addr + 28, withFlex ? count : 0, true); // reserved3：flex 样式表条数
     if (withFull) {
-      view.setUint32(addr + 32, 0, true);      // inlineTableOff：由 layoutFull 回填
+      view.setUint32(addr + 32, 0, true);      // inlineTableOff：由 attachInlineData 回填
       view.setUint32(addr + 36, 0, true);      // inlineTableCount
       view.setUint32(addr + 40, 0, true);      // textWidthOff
       view.setUint32(addr + 44, 0, true);      // textWidthCount
+      view.setUint32(addr + 48, 0, true);      // tableMetaOff
+      view.setUint32(addr + 52, 0, true);      // tableMetaCount
+      view.setUint32(addr + 56, withPaint ? paintOff : 0, true);   // paintMetaOff
+      view.setUint32(addr + 60, withPaint ? paintCount : 0, true); // paintMetaCount（盒数，非元素数）
     }
 
     function putLen(p, L) {
@@ -1041,7 +1183,53 @@
         putLen(fp + 32, ltLength(st3.columnGap, 'gap', st3, ctx));
       }
     }
-    return { addr: addr, count: count, list: list, headerSize: headerSize };
+    // table 样式表：按节点 id 索引；文本节点保持全零
+    if (withFull) {
+      for (var t = 0; t < count; t++) {
+        var tm = meta[t];
+        if (tm.isText) continue;
+        var st4 = tm.st;
+        var tp = addr + tableOff + t * TABLE_META_SIZE;
+        view.setUint8(tp + 0, st4.borderCollapse === 'collapse' ? 1 : 0);
+        var va = st4.verticalAlign || 'top';
+        view.setUint8(tp + 1, va === 'middle' ? 1 : va === 'bottom' ? 2 : 0);
+        view.setUint8(tp + 2, 0);
+        view.setUint8(tp + 3, 0);
+        var bs = parseFloat(String(st4.borderSpacing || '2').split(/\s+/)[0]) || 0;
+        view.setFloat32(tp + 4, bs, true);
+        view.setUint32(tp + 8, 0, true);
+        view.setUint32(tp + 12, 0, true);
+      }
+    }
+    // P3 绘制样式表：按盒的 DFS 前序扁平索引（paintBoxes）编写，与 CALLBACK.arg0 /
+    // C++ gFlatIndex 一致——每个盒（含持有文字的匿名盒）都有一条样式。
+    // simple 盒由 C++ 写原生 FILL_RECT/FILL_TEXT；complex 盒写 CALLBACK 由 JS paintBox
+    // 绘制整子树，保证像素零差异。颜色字段不打包：执行器直接从 JS 富盒取色。
+    if (withFull && withPaint) {
+      for (var pi = 0; pi < paintCount; pi++) {
+        var pp = addr + paintOff + pi * PAINT_META_SIZE;
+        for (var pz = 0; pz < PAINT_META_SIZE; pz++) view.setUint8(pp + pz, 0);
+        var box = paintBoxes[pi];
+        var flags = paintFlagsForBox(box, box && box.style);
+        view.setUint32(pp + 0, flags, true);
+        // zIndex：auto 用 INT32_MIN 哨兵（C++ effectiveZOf 视为 0），供 positioned 子盒排序
+        var st = box && box.style;
+        var zIdx = -2147483648;            // INT32_MIN
+        var pk = 0;
+        if (st && st.position && st.position !== 'static') {
+          if (st.zIndex != null && st.zIndex !== 'auto') {
+            var zn = parseInt(st.zIndex, 10);
+            if (!isNaN(zn)) zIdx = zn;
+          }
+          pk = st.position === 'relative' ? 1 : st.position === 'absolute' ? 2
+             : st.position === 'fixed' ? 3 : st.position === 'sticky' ? 4 : 0;
+        }
+        view.setInt32(pp + 48, zIdx, true);
+        view.setUint8(pp + 52, pk, true);
+      }
+    }
+    return { addr: addr, count: count, list: list, headerSize: headerSize,
+             tableOff: tableOff, paintOff: paintOff };
   }
 
   // C++ 盒树 + 块级布局；返回 { boxes: [...] }，null 表示不可用（调用方回退 JS）
@@ -1106,23 +1294,13 @@
 
   /* ---------------- 整树布局桥（P2b 集成） ---------------- */
 
-  // C++ 整树布局：盒树 + flex + 行内格式化。
-  // 调用前需先执行 Aurora.Layout.layout 以生成行盒（inlineSnapshot 依赖 box.lines）。
-  // 返回 { count, boxes }；null 表示不可用（调用方回退 JS）。
-  function layoutFull(doc, engine) {
-    var ex = state.exports;
-    if (!ex || typeof ex.aurora_layout_full !== 'function') return null;
-    if (!state.fullReady) return null;
+  // 整树（full）输入的公共前段：收集行内容器快照 + 文本固有宽度，
+  // 分配并写入条目表 / 行内负载 / 文本宽度表，回填 header 偏移（32~52）。
+  // layoutFull 与 recordDisplayList 共用，保证两端构建的盒树完全一致，
+  // 从而 CALLBACK.arg0（DFS 扁平索引）与 JS rootBox 展平下标对齐。
+  function attachInlineData(built, rootBox, rootEl, engine, ex) {
     var Layout = global.Aurora && global.Aurora.Layout;
-    if (!Layout || typeof Layout.inlineSnapshot !== 'function') return null;
-
-    var rootEl = doc && (doc.documentElement || (doc.children && doc.children[0]));
-    var rootBox = rootEl && rootEl._box;
-    if (!rootBox) return null;   // 尚未执行 JS 布局
-
-    var built = ltSerialize(doc, engine, true, true);
-    if (!built) return null;
-
+    if (!Layout || typeof Layout.inlineSnapshot !== 'function') return false;
     var idOf = new Map();
     for (var i = 0; i < built.list.length; i++) idOf.set(built.list[i].el, i);
 
@@ -1169,7 +1347,7 @@
       }
       for (var j = 0; j < box.children.length; j++) walk(box.children[j]);
     })(rootBox);
-    if (fail) return null;
+    if (fail) { state.diag = 'inline-snapshot-fail'; return false; }
 
     // 条目表与行内负载单独分配；dataOff 均相对输入基址
     var payloadBytes = 0;
@@ -1177,16 +1355,12 @@
       var sz = ltInlinePayloadSize(entries[q].snap);
       payloadBytes += (sz + 3) & ~3;
     }
-    var cap = built.count * 2 + 16;
-
     var entryAddr = entries.length ? arenaAlloc(entries.length * LT_INLINE_ENTRY_SIZE) : 0;
-    if (entries.length && !entryAddr) return null;
+    if (entries.length && !entryAddr) { state.diag = 'inline-arena-entry'; return false; }
     var payloadAddr = payloadBytes ? arenaAlloc(payloadBytes) : 0;
-    if (payloadBytes && !payloadAddr) return null;
+    if (payloadBytes && !payloadAddr) { state.diag = 'inline-arena-payload'; return false; }
     var textWidthAddr = arenaAlloc(built.count * 4);
-    if (!textWidthAddr) return null;
-    var outAddr = arenaAlloc(cap * 40);
-    if (!outAddr) return null;
+    if (!textWidthAddr) { state.diag = 'inline-arena-textwidth'; return false; }
 
     var mem = ex.memory;
     var view = new DataView(mem.buffer);
@@ -1194,7 +1368,10 @@
     for (var tw = 0; tw < built.count; tw++) twf[tw] = textWidths[tw];
     view.setUint32(built.addr + 40, textWidthAddr - built.addr, true);
     view.setUint32(built.addr + 44, built.count, true);
-
+    if (built.tableOff) {
+      view.setUint32(built.addr + 48, built.tableOff, true);
+      view.setUint32(built.addr + 52, built.count, true);
+    }
     var off = 0;
     for (var e = 0; e < entries.length; e++) {
       var ent = entries[e];
@@ -1209,10 +1386,90 @@
     }
     view.setUint32(built.addr + 32, entries.length ? entryAddr - built.addr : 0, true);
     view.setUint32(built.addr + 36, entries.length, true);
+    return true;
+  }
 
+  // C++ 整树布局：盒树 + flex + 行内格式化。
+  // 调用前需先执行 Aurora.Layout.layout 以生成行盒（inlineSnapshot 依赖 box.lines）。
+  // 返回 { count, boxes }；null 表示不可用（调用方回退 JS）。
+  function layoutFull(doc, engine) {
+    var ex = state.exports;
+    state.diag = '';
+    if (!ex || typeof ex.aurora_layout_full !== 'function') { state.diag = 'no-export'; return null; }
+    if (!state.fullReady) { state.diag = 'not-ready'; return null; }
+    var rootEl = doc && (doc.documentElement || (doc.children && doc.children[0]));
+    var rootBox = rootEl && rootEl._box;
+    if (!rootBox) { state.diag = 'no-rootBox'; return null; }   // 尚未执行 JS 布局
+
+    var built = ltSerialize(doc, engine, true, true);
+    if (!built) { state.diag = state.diag || 'ltSerialize-null'; return null; }
+    if (!attachInlineData(built, rootBox, rootEl, engine, ex)) { state.diag = state.diag || 'attach-false'; return null; }
+
+    var cap = built.count * 2 + 16;
+    var outAddr = arenaAlloc(cap * 40);
+    if (!outAddr) { state.diag = 'arena-out'; return null; }
     var written = ex.aurora_layout_full(built.addr, outAddr, cap) >>> 0;
-    if (!written || written > cap) return null;
+    if (!written || written > cap) { state.diag = 'cpp-returned-' + written; return null; }
     return decodeBoxes(ex.memory, built.list, outAddr, written);
+  }
+
+  // 解码 44 字节的 AuroraDisplayOp 数组
+  function decodeOps(mem, outAddr, written) {
+    var view = new DataView(mem.buffer);
+    var ops = [];
+    for (var i = 0; i < written; i++) {
+      var p = outAddr + i * OP_SIZE;
+      ops.push({
+        kind: view.getUint16(p, true),
+        flags: view.getUint16(p + 2, true),
+        arg0: view.getUint32(p + 4, true),
+        arg1: view.getUint32(p + 8, true),
+        x: view.getFloat32(p + 12, true),
+        y: view.getFloat32(p + 16, true),
+        w: view.getFloat32(p + 20, true),
+        h: view.getFloat32(p + 24, true),
+        a: view.getFloat32(p + 28, true),
+        b: view.getFloat32(p + 32, true),
+        c: view.getFloat32(p + 36, true),
+        d: view.getFloat32(p + 40, true)
+      });
+    }
+    return { count: written, ops: ops };
+  }
+
+  /* ---------------- 绘制指令桥（P3） ---------------- */
+
+  // C++ 生成扁平绘制指令列表。内部完成盒树构建与布局（与 layoutFull 同一棵树），
+  // 遍历生成 AuroraDisplayOp 数组；返回 { count, ops }，null 表示回退 JS。
+  // 调用前需先执行 Aurora.Layout.layout（attachInlineData 依赖 box.lines）。
+  function recordDisplayList(doc, engine) {
+    var ex = state.exports;
+    state.diag = '';
+    if (!ex || typeof ex.aurora_record_display_list !== 'function') { state.diag = 'no-export'; return null; }
+    if (!state.paintReady || !state.fullReady) { state.diag = 'not-ready'; return null; }
+    var rootEl = doc && (doc.documentElement || (doc.children && doc.children[0]));
+    var rootBox = rootEl && rootEl._box;
+    if (!rootBox) { state.diag = 'no-rootBox'; return null; }   // 尚未执行 JS 布局
+
+    // 附带 paint 表（withPaint=true），C++ 据此决定 simple/complex
+    var built = ltSerialize(doc, engine, true, true, true);
+    if (!built) { state.diag = state.diag || 'ltSerialize-null'; return null; }
+    if (!attachInlineData(built, rootBox, rootEl, engine, ex)) { state.diag = state.diag || 'attach-false'; return null; }
+
+    // op 数上界：simple 盒最多背景(1)+边框(4)+文字片段；留足余量，不足则 C++ 置 gFail 返回 0
+    var cap = built.count * 8 + 256;
+    var outAddr = arenaAlloc(cap * OP_SIZE);
+    if (!outAddr) { state.diag = 'arena-out'; return null; }
+    var written = ex.aurora_record_display_list(built.addr, outAddr, cap) >>> 0;
+    if (!written || written > cap) { state.diag = 'cpp-returned-' + written; return null; }
+    return decodeOps(ex.memory, outAddr, written);
+  }
+
+  // 诊断：C++ prepareLayout 最近一次失败阶段码（0=成功）。仅探针用。
+  function paintDebugStage() {
+    var ex = state.exports;
+    if (!ex || typeof ex.aurora_paint_debug_stage !== 'function') return -1;
+    return ex.aurora_paint_debug_stage();
   }
 
   /* ---------------- 行内布局桥（P2b-1） ---------------- */
@@ -1434,7 +1691,9 @@
         layoutInlineReady: state.layoutInlineReady,
         flexReady: state.flexReady,
         fullReady: state.fullReady,
+        paintReady: state.paintReady,
         cssReady: state.cssReady,
+        diag: state.diag,
         mediaReady: state.mediaReady,
         selectorReady: state.selectorReady,
         matchReady: state.matchReady,
@@ -1463,6 +1722,10 @@
     layoutFlex: layoutFlex,
     /** C++ 整树布局（P2b 集成对照用）；需先执行 Aurora.Layout.layout */
     layoutFull: layoutFull,
+    /** P3：C++ 生成扁平绘制指令列表；需先执行 Aurora.Layout.layout。返回 {count,ops} 或 null */
+    recordDisplayList: recordDisplayList,
+    /** 诊断：C++ prepareLayout 失败阶段码（0=成功），探针用 */
+    paintDebugStage: paintDebugStage,
     /** 线性内存视图：后续迁移布局时，JS 直接写入节点表 */
     memory: function () {
       if (!state.exports || !state.exports.memory) return null;

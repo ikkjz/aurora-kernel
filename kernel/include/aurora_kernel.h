@@ -49,7 +49,8 @@ enum AuroraOpKind {
   AURORA_OP_DRAW_IMAGE = 3,
   AURORA_OP_PUSH_CLIP = 4,
   AURORA_OP_PUSH_TRANSFORM = 5,
-  AURORA_OP_POP = 6
+  AURORA_OP_POP = 6,
+  AURORA_OP_CALLBACK = 7   // P3：复杂盒由 JS 回调绘制整棵子树，arg0=盒的 DFS 扁平索引
 };
 
 typedef struct AuroraDisplayOp {
@@ -91,12 +92,14 @@ uint32_t aurora_layout(const AuroraLayoutInput* input,
 // 布局能力就绪标志：1 表示 C++ 布局已可用，JS 才切换后端；P0 返回 0
 int aurora_layout_ready(void);
 
-// 绘制指令生成：返回写入指令数；0 表示未实现
-uint32_t aurora_record_display_list(const AuroraLayoutInput* input,
-                                    const AuroraBox* boxes,
-                                    uint32_t boxCount,
-                                    AuroraDisplayOp* outOps,
+// 绘制指令生成（P3）：input 为 aurora_layout_full 同款序列化输入（含绘制样式表），
+// 内部完成盒树构建与布局后遍历生成扁平 op；返回写入指令数，0 表示不可用（JS 回退）。
+uint32_t aurora_record_display_list(uint32_t inputPtr,
+                                    uint32_t outOpsPtr,
                                     uint32_t outCapacity);
+
+// 绘制能力就绪标志：1 表示 C++ display list 生成可用；未启用时返回 0
+int aurora_paint_ready(void);
 
 #ifdef __cplusplus
 }

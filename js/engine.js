@@ -206,6 +206,10 @@
       // 计算后端：js 为纯 JS 实现；C++/WASM 迁移完成后切换为 wasm
       this.backend = 'js';
       this.wasmStatus = 'idle';
+      // P3：是否走 C++ display list 绘制。默认关（纯 JS 绘制）；探针可开启做逐像素对照。
+      this.useKernelPaint = false;
+      // display list 缓存：{ styleResult, layoutResult, ops }，仅静态/滚动等不变结构的重绘命中
+      this._dlCache = null;
       this._refreshScheduled = false;
       this._hoverElement = null;
       this._fonts = new Set();
@@ -1438,7 +1442,7 @@
         const t2 = performance.now();
         this.scrollY = clamp(this.scrollY, 0, this.maxScrollY());
         this.scrollX = 0;
-        global.Aurora.Paint.render(this.ctx, this.layoutResult, this);
+        this.paintFrame();
         const t3 = performance.now();
         this.stats.style = t1 - t0;
         this.stats.layout = t2 - t1;
@@ -1455,9 +1459,47 @@
       }
     }
 
-    paint() {
+    // 选择绘制后端：useKernelPaint 开启且 C++ 成功生成 op 时走 display list，
+    // 否则回退纯 JS Paint.render。生成失败不抛错，自动回退保证视觉不受影响。
+    paintFrame() {
       if (!this.layoutResult) return;
+      if (this.useKernelPaint) {
+        const K = global.AuroraKernel;
+        if (K && typeof K.recordDisplayList === 'function') {
+          const ops = this._getDisplayListOps(K);
+          if (ops && ops.length) {
+            global.Aurora.Paint.applyDisplayList(this.ctx, this.layoutResult, this, ops);
+            return;
+          }
+        }
+      }
       global.Aurora.Paint.render(this.ctx, this.layoutResult, this);
+    }
+
+    // display list 缓存：op 列表按 styleResult/layoutResult 身份缓存。
+    // 原生 op 的执行器从 JS 富盒实时取色/取几何（颜色不 baked 进 op），故颜色类过渡
+    // 命中缓存仍正确；但 opacity/translate 等会改变 simple/complex 判定的属性在过渡
+    // 期间必须重建，因此 _transitionAnims 非空时绕过缓存、每帧重建，保证逐像素正确。
+    // 命中场景：静态页、滚动、悬停等不改变样式/布局结构的重绘。
+    _getDisplayListOps(K) {
+      const transitioning = !!(this._transitionAnims && this._transitionAnims.size);
+      if (!transitioning && this._dlCache &&
+          this._dlCache.styleResult === this.styleResult &&
+          this._dlCache.layoutResult === this.layoutResult) {
+        return this._dlCache.ops;
+      }
+      const dl = K.recordDisplayList(this.doc, this);
+      const ops = dl && dl.ops;
+      if (!transitioning && ops && ops.length) {
+        this._dlCache = { styleResult: this.styleResult, layoutResult: this.layoutResult, ops: ops };
+      } else if (transitioning) {
+        this._dlCache = null;   // 过渡期间不保留旧缓存，结束后下帧重建
+      }
+      return ops;
+    }
+
+    paint() {
+      this.paintFrame();
     }
 
     scheduleRefresh() {
@@ -1476,6 +1518,7 @@
     resetTransitions() {
       this._transitionPresented = new Map();
       this._transitionAnims = new Map();
+      this._dlCache = null;   // 文档切换/状态重置，丢弃旧 display list
       if (this._transitionRAF) {
         cancelAnimationFrame(this._transitionRAF);
         this._transitionRAF = null;
@@ -1592,7 +1635,7 @@
         const t1 = performance.now();
         this.scrollY = clamp(this.scrollY, 0, this.maxScrollY());
         this.scrollX = 0;
-        global.Aurora.Paint.render(this.ctx, this.layoutResult, this);
+        this.paintFrame();
         const t2 = performance.now();
         this.stats.layout = t1 - t0;
         this.stats.paint = t2 - t1;

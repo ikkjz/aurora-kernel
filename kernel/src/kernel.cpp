@@ -36,17 +36,7 @@ int aurora_layout_ready(void) {
   return 0;
 }
 
-uint32_t aurora_record_display_list(const AuroraLayoutInput* input,
-                                    const AuroraBox* boxes,
-                                    uint32_t boxCount,
-                                    AuroraDisplayOp* outOps,
-                                    uint32_t outCapacity) {
-  (void)input;
-  (void)boxes;
-  (void)boxCount;
-  (void)outOps;
-  (void)outCapacity;
-  return 0;
-}
+// aurora_record_display_list / aurora_paint_ready 的实现见 layout_tree.cpp
+// （P3：需访问盒树与绘制样式表，与布局共用 prepareLayout）。
 
 } // extern "C"

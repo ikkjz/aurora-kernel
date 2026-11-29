@@ -4,6 +4,7 @@
 #include "aurora_layout_inline.h"
 #include "aurora_layout_inline_core.h"
 #include "aurora_kernel.h"
+#include "aurora_paint.h"
 
 // P2a：盒树构建 + 块级流式布局的 C++ 实现。
 // P2c-1：在同一套盒树 / 块级核心上新增 flex 容器布局（layoutFlex）。
@@ -86,6 +87,29 @@ const float* gTextWidths = 0;             // 按节点 id 索引的文本固有�
 uint32_t gTextWidthCount = 0;
 bool gInlineEnabled = false;
 
+// table 扩展：仅 aurora_layout_full 启用
+const AuroraTableStyle* gTableMeta = 0;
+uint32_t gTableMetaCount = 0;
+
+// P3 绘制扩展：仅 aurora_record_display_list 启用（full 模式下附带绘制样式表）
+const AuroraPaintStyle* gPaintMeta = 0;
+uint32_t gPaintMetaCount = 0;
+bool gPaintEnabled = false;
+// 容错：若 C++ 布局失败但盒树已构建，则强制所有盒走 JS 回调（几何用 JS 富盒，保证像素正确）
+bool gPaintForceComplex = false;
+// 诊断：prepareLayout 最近一次返回 -1 的阶段码（探针定位用，0=未失败）
+int32_t gDbgStage = 0;
+
+// P3 绘制 walker 的全局状态（声明在 paintMetaOf 之前：paintMetaOf 按 gFlatIndex 取样式）。
+// 盒的 DFS 前序扁平索引：与 writeBoxes 输出顺序严格一致，
+// CALLBACK.arg0 即 aurora_layout_full 返回的 boxes[] 下标（也等于 JS rootBox DFS 展平下标）。
+static int32_t gFlatIndex[MAX_BOXES];
+// 遍历环保护：tolerant 模式会绕过 checkTree（盒树结构不满足 C++ 布局不变式），
+// 此时父子链接仍由 buildElement 构建（正常无环），但若输入损坏出现坏链/环，
+// 用「调用代数」标记已访问盒，保证 assignFlatIndices / walkPaint 不会死循环。
+static uint32_t gPaintVisitGen[MAX_BOXES];
+static uint32_t gPaintGen = 0;
+
 // 行内盒片段映射用的临时表（一次行内格式化内的原子条目数远小于该上限）
 const uint32_t MAX_RUN_ATOMS = 512;
 const uint32_t MAX_RUN_ITEMS = 8192;
@@ -122,6 +146,24 @@ const AuroraFlexStyle* flexMetaOf(int32_t idx) {
   const Box& b = gBoxes[idx];
   if (!b.hasNode || b.nodeId >= gFlexMetaCount) return 0;
   return &gFlexMeta[b.nodeId];
+}
+
+const AuroraTableStyle* tableMetaOf(int32_t idx) {
+  if (!gTableMeta) return 0;
+  const Box& b = gBoxes[idx];
+  if (!b.hasNode || b.nodeId >= gTableMetaCount) return 0;
+  return &gTableMeta[b.nodeId];
+}
+
+// 绘制样式按盒的 DFS 前序扁平索引（gFlatIndex）取，而非节点 id：
+// 持有文字/lines 的匿名盒没有节点，必须能取到样式才能判定 simple/complex。
+// gFlatIndex 由 assignFlatIndices 在 walkPaint 前填好，未赋值盒视为无样式（complex）。
+const AuroraPaintStyle* paintMetaOf(int32_t idx) {
+  if (!gPaintMeta) return 0;
+  if (idx < 0 || idx >= gCount) return 0;
+  int32_t fi = gFlatIndex[idx];
+  if (fi < 0 || (uint32_t)fi >= gPaintMetaCount) return 0;
+  return &gPaintMeta[fi];
 }
 
 inline bool hasFlag(uint16_t flags, uint16_t bit) { return (flags & bit) != 0; }
@@ -391,7 +433,10 @@ Edge resolveEdge(const AuroraLength& L, double base) {
 void layoutBox(int32_t idx, double cbx, double cby, double cbw, bool hasCbH, double cbh,
                double forcedW, bool flexItem, bool shrinkToFit);
 void layoutFlex(int32_t idx);
-void layoutAnon(int32_t idx, double cbx, double cby, double cbw, double forcedW);
+void layoutTable(int32_t idx);
+void collectTableRows(int32_t idx, int32_t* out, uint32_t cap, uint32_t& n);
+void layoutAnon(int32_t idx, double cbx, double cby, double cbw, double forcedW,
+                bool hasCbH, double cbh);
 void layoutInlineContainer(int32_t idx);
 void shiftBox(int32_t idx, double dx, double dy);
 double intrinsicWidth(int32_t idx, double vpW);
@@ -460,7 +505,7 @@ void layoutBlockLike(int32_t idx, double cbx, double cby, double cbw, bool hasCb
     double ml0 = mL.autoFlag ? 0 : mL.px;
     double mr0 = mR.autoFlag ? 0 : mR.px;
     // inline-block / 行内流里的块级原子盒按 shrink-to-fit 取固有宽度（与 JS 一致）
-    if (shrinkToFit || box.type == BT_INLINE_BLOCK) {
+    if (shrinkToFit || box.type == BT_INLINE_BLOCK || box.type == BT_TABLE) {
       double avail = cbw - ml0 - mr0 - padH - borH;
       if (avail < 0) avail = 0;
       double mc = intrinsicWidth(idx, gViewportW) - padH - borH;
@@ -542,6 +587,10 @@ void layoutBlockLike(int32_t idx, double cbx, double cby, double cbw, bool hasCb
     // flex 容器：子项由 layoutFlex 自行定位（含主轴分配、换行、对齐）
     layoutFlex(idx);
     if (gFail) return;
+  } else if (box.type == BT_TABLE) {
+    // table 容器：列宽分配、行高对齐、group 范围由 layoutTable 完成
+    layoutTable(idx);
+    if (gFail) return;
   } else if (gInlineEnabled && hasInlineChildrenBox(idx)) {
     // 行内容器（作为 flex 项的行内元素等）：几何已定，只做行内格式化
     layoutInlineContainer(idx);
@@ -554,7 +603,9 @@ void layoutBlockLike(int32_t idx, double cbx, double cby, double cbw, bool hasCb
       Box& child = gBoxes[c];
       bool allowed = child.type == BT_BLOCK ||
                      (gFlexEnabled && child.type == BT_FLEX) ||
-                     (gInlineEnabled && child.type == BT_ANON);
+                     (gInlineEnabled && child.type == BT_ANON) ||
+                     (gInlineEnabled && (child.type == BT_TABLE || child.type == BT_ROW ||
+                                         child.type == BT_CELL || child.type == BT_GROUP));
       if (!allowed) {
         gFail = true;
         return;
@@ -596,11 +647,13 @@ void layoutBox(int32_t idx, double cbx, double cby, double cbw, bool hasCbH, dou
                double forcedW, bool flexItem, bool shrinkToFit) {
   Box& box = gBoxes[idx];
   if (box.type == BT_ANON) {
-    layoutAnon(idx, cbx, cby, cbw, forcedW);
+    layoutAnon(idx, cbx, cby, cbw, forcedW, hasCbH, cbh);
     return;
   }
   bool allowed = box.type == BT_BLOCK || (gFlexEnabled && box.type == BT_FLEX) ||
-                 (gInlineEnabled && (box.type == BT_INLINE || box.type == BT_INLINE_BLOCK));
+                 (gInlineEnabled && (box.type == BT_INLINE || box.type == BT_INLINE_BLOCK)) ||
+                 (gInlineEnabled && (box.type == BT_TABLE || box.type == BT_CELL ||
+                                     box.type == BT_ROW || box.type == BT_GROUP));
   if (!allowed) {
     gFail = true;
     return;
@@ -700,7 +753,8 @@ bool placeRunAtoms(int32_t idx, const AuroraLtInlineHeader* h) {
 }
 
 // 匿名行盒：无盒模型，铺满包含块内容区，仅做行内格式化
-void layoutAnon(int32_t idx, double cbx, double cby, double cbw, double forcedW) {
+void layoutAnon(int32_t idx, double cbx, double cby, double cbw, double forcedW,
+                bool hasCbH, double cbh) {
   Box& box = gBoxes[idx];
   const AuroraLtInlineHeader* h = containerPayload(idx);
   if (!h) { gFail = true; return; }
@@ -731,7 +785,36 @@ void layoutAnon(int32_t idx, double cbx, double cby, double cbw, double forcedW)
   double bottom = (double)aurora_inline_core::lastContentBottom();
   if (bottom < box.cY) bottom = box.cY;
   box.contentBottom = bottom;
-  box.cH = bottom - box.cY;
+  double contentH = bottom - box.cY;
+
+  // JS 匿名盒的样式原型继承父元素，height/minHeight/maxHeight 因而仍然生效。
+  // C++ 匿名盒没有独立节点，这里读取最近的元素祖先同步这部分几何。
+  const AuroraLtNode* inherited = 0;
+  for (int32_t p = box.parent; p >= 0; p = gBoxes[p].parent) {
+    if (gBoxes[p].hasNode) { inherited = &gNodes[gBoxes[p].nodeId]; break; }
+  }
+  if (inherited) {
+    if (inherited->height.kind == AURORA_LEN_PX ||
+        (inherited->height.kind == AURORA_LEN_PERCENT && hasCbH)) {
+      double hp = 0;
+      if (!resolvePx(inherited->height, cbh, hasCbH, hp)) { gFail = true; return; }
+      contentH = maxZero(hp);
+      box.definiteH = 1;
+    }
+    if (inherited->minHeight.kind == AURORA_LEN_PX ||
+        (inherited->minHeight.kind == AURORA_LEN_PERCENT && hasCbH)) {
+      double v = 0;
+      if (!resolvePx(inherited->minHeight, cbh, hasCbH, v)) { gFail = true; return; }
+      if (contentH < v) contentH = v;
+    }
+    if (inherited->maxHeight.kind == AURORA_LEN_PX ||
+        (inherited->maxHeight.kind == AURORA_LEN_PERCENT && hasCbH)) {
+      double v = 0;
+      if (!resolvePx(inherited->maxHeight, cbh, hasCbH, v)) { gFail = true; return; }
+      if (contentH > v) contentH = v;
+    }
+  }
+  box.cH = maxZero(contentH);
   box.h = box.cH;
 }
 
@@ -825,6 +908,42 @@ double intrinsicWidth(int32_t idx, double vpW) {
 
   double width = 0;
   bool decided = false;
+
+  // table 的固有宽度优先于显式宽度（对应 JS maxContentWidth 的 box.type === 'table' 分支）
+  if (b.type == BT_TABLE) {
+    const AuroraTableStyle* ts = tableMetaOf(idx);
+    double spacing = 0;
+    if (ts && ts->borderCollapse == AURORA_TABLE_SEPARATE) spacing = ts->borderSpacing;
+    int32_t rows[256];
+    uint32_t nrows = 0;
+    collectTableRows(idx, rows, 256, nrows);
+    if (gFail) return 0;
+    uint32_t cols = 0;
+    for (uint32_t r = 0; r < nrows; r++) {
+      uint32_t cnt = 0;
+      for (int32_t c = gBoxes[rows[r]].firstChild; c >= 0; c = gBoxes[c].nextSibling) {
+        if (gBoxes[c].type == BT_CELL) cnt++;
+      }
+      if (cnt > cols) cols = cnt;
+    }
+    double tw[256];
+    for (uint32_t i = 0; i < cols && i < 256; i++) tw[i] = 0;
+    for (uint32_t r = 0; r < nrows; r++) {
+      uint32_t col = 0;
+      for (int32_t c = gBoxes[rows[r]].firstChild; c >= 0; c = gBoxes[c].nextSibling) {
+        if (gBoxes[c].type != BT_CELL) continue;
+        double cw = intrinsicWidth(c, vpW);
+        if (gFail) return 0;
+        if (col < 256 && cw > tw[col]) tw[col] = cw;
+        col++;
+      }
+    }
+    double sum = 0;
+    for (uint32_t i = 0; i < cols && i < 256; i++) sum += tw[i];
+    b.maxW = maxZero(sum + spacing * (cols + 1) + padH);
+    return b.maxW;
+  }
+
   if (np && (np->width.kind == AURORA_LEN_PX || np->width.kind == AURORA_LEN_PERCENT)) {
     double wp = 0;
     if (!resolvePx(np->width, vpW, true, wp)) { gFail = true; return 0; }
@@ -849,7 +968,7 @@ double intrinsicWidth(int32_t idx, double vpW) {
       }
       double content = inlineSum > blockMax ? inlineSum : blockMax;
       width = content + padH;
-    } else if (b.type == BT_BLOCK || b.type == BT_FLEX) {
+    } else if (b.type == BT_BLOCK || b.type == BT_FLEX || b.type == BT_CELL) {
       bool row = false;
       if (b.type == BT_FLEX) {
         const AuroraFlexStyle* fm = flexMetaOf(idx);
@@ -953,6 +1072,180 @@ FlexBaseRes flexBaseOf(int32_t idx, double cbw) {
 const AuroraFlexStyle* itemMetaOf(int32_t it, const AuroraFlexStyle* containerMeta) {
   if (gBoxes[it].hasNode) return flexMetaOf(it);
   return containerMeta;
+}
+
+// 对应 JS layoutFlex：按举措逐条移植 row / column 两个分支。
+
+/* ---------------- table 布局（P2c-2） ---------------- */
+
+// 收集 table 下的所有行（row 直接子或 group 下的 row），对应 JS collectRows
+void collectTableRows(int32_t idx, int32_t* out, uint32_t cap, uint32_t& n) {
+  for (int32_t c = gBoxes[idx].firstChild; c >= 0; c = gBoxes[c].nextSibling) {
+    uint8_t t = gBoxes[c].type;
+    if (t == BT_ROW) {
+      if (n >= cap) { gFail = true; return; }
+      out[n++] = c;
+    } else if (t == BT_GROUP) {
+      collectTableRows(c, out, cap, n);
+      if (gFail) return;
+    }
+  }
+}
+
+// 对应 JS layoutTable：列宽分配、逐 cell 布局、行高对齐、group 范围
+void layoutTable(int32_t idx) {
+  Box& box = gBoxes[idx];
+  const AuroraTableStyle* ts = tableMetaOf(idx);
+  if (!ts) { gFail = true; return; }
+  double spacing = ts->borderCollapse == AURORA_TABLE_COLLAPSE ? 0 : ts->borderSpacing;
+
+  // 1. 收集行
+  int32_t rows[256];
+  uint32_t nrows = 0;
+  collectTableRows(idx, rows, 256, nrows);
+  if (gFail || nrows == 0) { box.contentBottom = box.cY; return; }
+
+  // 2. 列宽：每列 = 该列所有 cell 的固有宽度最大值（对应 JS tableColumns）
+  uint32_t cols = 0;
+  for (uint32_t r = 0; r < nrows; r++) {
+    uint32_t cnt = 0;
+    for (int32_t c = gBoxes[rows[r]].firstChild; c >= 0; c = gBoxes[c].nextSibling) {
+      if (gBoxes[c].type == BT_CELL) cnt++;
+    }
+    if (cnt > cols) cols = cnt;
+  }
+  if (cols == 0) { box.contentBottom = box.cY; return; }
+  if (cols > 256) { gFail = true; return; }
+
+  double widths[256];
+  for (uint32_t i = 0; i < cols; i++) widths[i] = 0;
+  for (uint32_t r = 0; r < nrows; r++) {
+    uint32_t col = 0;
+    for (int32_t c = gBoxes[rows[r]].firstChild; c >= 0; c = gBoxes[c].nextSibling) {
+      if (gBoxes[c].type != BT_CELL) continue;
+      double cw = intrinsicWidth(c, gViewportW);
+      if (gFail) return;
+      if (col < cols && cw > widths[col]) widths[col] = cw;
+      col++;
+    }
+  }
+
+  // 3. 多余空间均分（对应 JS layoutTable 的 extra 分配）
+  double intrinsic = 0;
+  for (uint32_t i = 0; i < cols; i++) intrinsic += widths[i];
+  intrinsic += spacing * (cols + 1);
+  if (box.cW > intrinsic && cols > 0) {
+    double extra = box.cW - intrinsic;
+    for (uint32_t i = 0; i < cols; i++) widths[i] += extra / cols;
+  }
+
+  // 4. 逐行布局
+  double y = box.cY + spacing;
+  for (uint32_t r = 0; r < nrows; r++) {
+    int32_t rowIdx = rows[r];
+    Box& row = gBoxes[rowIdx];
+
+    // 收集该行的 cell
+    int32_t cells[256];
+    uint32_t ncells = 0;
+    for (int32_t c = row.firstChild; c >= 0; c = gBoxes[c].nextSibling) {
+      if (gBoxes[c].type == BT_CELL) {
+        if (ncells >= 256) { gFail = true; return; }
+        cells[ncells++] = c;
+      }
+    }
+
+    double x = box.cX + spacing;
+    double rowH = 0;
+
+    // 4a. 逐 cell 布局（对应 JS layoutBox + originX/originY）
+    for (uint32_t c = 0; c < ncells; c++) {
+      int32_t ci = cells[c];
+      double colW = c < cols ? widths[c] :
+                    (box.cW - spacing * (ncells + 1)) / (ncells > 0 ? ncells : 1);
+
+      // 解析 cell 的 padding + border 水平总和（对应 JS edges.p + edges.b）
+      const AuroraLtNode& cn = gNodes[gBoxes[ci].nodeId];
+      Edge pL = resolveEdge(cn.padding[3], colW);
+      Edge pR = resolveEdge(cn.padding[1], colW);
+      if (!pL.ok || !pR.ok) { gFail = true; return; }
+      double padH = maxZero(pL.px) + maxZero(pR.px) +
+                    maxZero(cn.border[3]) + maxZero(cn.border[1]);
+      double forcedW = colW - padH;
+      if (forcedW < 0) forcedW = 0;
+
+      // JS 通过 originX/originY 直接在最终位置布局 cell；这里用包含块原点抵消
+      // 固定外边距，避免事后平移把嵌套 table 的 row/group 内容坐标也一并移动。
+      Edge mL = resolveEdge(cn.margin[3], colW);
+      Edge mT = resolveEdge(cn.margin[0], colW);
+      if (!mL.ok || !mT.ok) { gFail = true; return; }
+      double originX = x - (mL.autoFlag ? 0 : mL.px);
+      double originY = y - mT.px;
+      layoutBox(ci, originX, originY, colW, false, 0.0, forcedW, false, false);
+      if (gFail) return;
+
+      Box& cell = gBoxes[ci];
+      rowH = rowH > cell.h ? rowH : cell.h;
+      x += colW + spacing;
+    }
+
+    // 4b. 行高对齐（对应 JS 第二遍 vertical-align 处理）
+    for (uint32_t c = 0; c < ncells; c++) {
+      int32_t ci = cells[c];
+      Box& cell = gBoxes[ci];
+      double extra = rowH - cell.h;
+      if (extra > 0) {
+        const AuroraLtNode& cn = gNodes[cell.nodeId];
+        Edge pT = resolveEdge(cn.padding[0], 0);
+        Edge pB = resolveEdge(cn.padding[2], 0);
+        if (!pT.ok || !pB.ok) { gFail = true; return; }
+        double padVB = maxZero(pT.px) + maxZero(pB.px) +
+                       maxZero(cn.border[0]) + maxZero(cn.border[2]);
+        cell.h = rowH;
+        cell.cH = rowH - padVB > 0 ? rowH - padVB : 0;
+
+        // vertical-align: middle / bottom → 移动子内容
+        const AuroraTableStyle* cts = tableMetaOf(ci);
+        uint8_t va = cts ? cts->verticalAlign : AURORA_CELL_VA_TOP;
+        if (va == AURORA_CELL_VA_MIDDLE) {
+          for (int32_t ch = cell.firstChild; ch >= 0; ch = gBoxes[ch].nextSibling) {
+            shiftBox(ch, 0, extra / 2);
+          }
+        } else if (va == AURORA_CELL_VA_BOTTOM) {
+          for (int32_t ch = cell.firstChild; ch >= 0; ch = gBoxes[ch].nextSibling) {
+            shiftBox(ch, 0, extra);
+          }
+        }
+      }
+    }
+
+    // 4c. 行几何
+    row.x = box.cX;
+    row.y = y;
+    row.w = box.cW;
+    row.h = rowH;
+    y += rowH + spacing;
+  }
+
+  // 5. 分组盒（thead/tbody/tfoot）范围
+  for (int32_t c = box.firstChild; c >= 0; c = gBoxes[c].nextSibling) {
+    if (gBoxes[c].type != BT_GROUP) continue;
+    Box& grp = gBoxes[c];
+    int32_t groupRows[256];
+    uint32_t gn = 0;
+    collectTableRows(c, groupRows, 256, gn);
+    if (gFail) return;
+    if (gn > 0) {
+      double top = gBoxes[groupRows[0]].y;
+      double bot = gBoxes[groupRows[gn - 1]].y + gBoxes[groupRows[gn - 1]].h;
+      grp.x = box.cX;
+      grp.y = top;
+      grp.w = box.cW;
+      grp.h = bot - top;
+    }
+  }
+
+  box.contentBottom = y;
 }
 
 // 对应 JS layoutFlex：按举措逐条移植 row / column 两个分支。
@@ -1303,18 +1596,43 @@ bool checkBlockLike(int32_t idx) {
   if (b.type == BT_ANON) return checkAnon(idx);
   if (!b.hasNode) return false;
   bool allowed = b.type == BT_BLOCK || (gFlexEnabled && b.type == BT_FLEX) ||
-                 (gInlineEnabled && (b.type == BT_INLINE || b.type == BT_INLINE_BLOCK));
+                 (gInlineEnabled && (b.type == BT_INLINE || b.type == BT_INLINE_BLOCK)) ||
+                 (gInlineEnabled && (b.type == BT_TABLE || b.type == BT_ROW ||
+                                     b.type == BT_CELL || b.type == BT_GROUP));
   if (!allowed) return false;
   const AuroraLtNode& n = gNodes[b.nodeId];
   if (n.nodeKind != AURORA_LT_NODE_ELEMENT) return false;
   if (hasFlag(n.flags, kBadFlags)) return false;
-  // 行内元素作为行内容器时，子盒是行内级；否则子盒是块级或匿名行盒
+  // 行内元素作为行内容器时，子盒是行内级
   if (b.type == BT_INLINE) {
     for (int32_t c = b.firstChild; c >= 0; c = gBoxes[c].nextSibling) {
       if (!checkInlineChild(c)) return false;
     }
     return true;
   }
+  // table 结构的子盒类型约束
+  if (b.type == BT_TABLE) {
+    for (int32_t c = b.firstChild; c >= 0; c = gBoxes[c].nextSibling) {
+      if (gBoxes[c].type != BT_ROW && gBoxes[c].type != BT_GROUP) return false;
+      if (!checkBlockLike(c)) return false;
+    }
+    return true;
+  }
+  if (b.type == BT_GROUP) {
+    for (int32_t c = b.firstChild; c >= 0; c = gBoxes[c].nextSibling) {
+      if (gBoxes[c].type != BT_ROW) return false;
+      if (!checkBlockLike(c)) return false;
+    }
+    return true;
+  }
+  if (b.type == BT_ROW) {
+    for (int32_t c = b.firstChild; c >= 0; c = gBoxes[c].nextSibling) {
+      if (gBoxes[c].type != BT_CELL) return false;
+      if (!checkBlockLike(c)) return false;
+    }
+    return true;
+  }
+  // 块级 / flex / cell 的子盒：块级、flex、匿名行盒、或嵌套 table
   for (int32_t c = b.firstChild; c >= 0; c = gBoxes[c].nextSibling) {
     if (!checkBlockLike(c)) return false;
   }
@@ -1347,39 +1665,185 @@ uint32_t writeBoxes(int32_t idx, AuroraBox* out, uint32_t capacity, uint32_t& po
   return pos;
 }
 
+/* ---------------- P3：绘制指令生成（Display List） ---------------- */
+
+// gFlatIndex / gPaintVisitGen / gPaintGen 的声明见文件顶部全局区
+// （paintMetaOf 需前向引用 gFlatIndex，故必须在其前声明）。
+
+// 进入下一轮遍历代数：assignFlatIndices 与 walkPaint 各用一代，
+// 避免前者的访问标记被后者误判为「已访问」而整树跳过。
+static void nextPaintGen() {
+  gPaintGen++;
+  if (gPaintGen == 0) {
+    for (uint32_t i = 0; i < MAX_BOXES; i++) gPaintVisitGen[i] = 0;
+    gPaintGen = 1;
+  }
+}
+
+static void assignFlatIndices(int32_t idx, uint32_t& counter) {
+  if (idx < 0 || (uint32_t)idx >= MAX_BOXES || gFail) return;
+  if (gPaintVisitGen[idx] == gPaintGen) return;   // 已访问：存在环，跳过
+  gPaintVisitGen[idx] = gPaintGen;
+  if (counter >= MAX_BOXES) { gFail = true; return; }
+  gFlatIndex[idx] = (int32_t)counter;
+  counter++;
+  for (int32_t c = gBoxes[idx].firstChild; c >= 0; c = gBoxes[c].nextSibling) {
+    assignFlatIndices(c, counter);
+  }
+}
+
+// 子树最大 z-index（对应 js/paint.js 的 effectiveZ），用于定位子盒排序。
+// JS 把 z-index:auto 写成 INT32_MIN 哨兵，此处视为 0。
+static int32_t effectiveZOf(int32_t idx) {
+  int32_t z = 0;
+  const AuroraPaintStyle* pm = paintMetaOf(idx);
+  if (pm && pm->positionKind != 0 && pm->zIndex != INT32_MIN) z = pm->zIndex;
+  for (int32_t c = gBoxes[idx].firstChild; c >= 0; c = gBoxes[c].nextSibling) {
+    int32_t cz = effectiveZOf(c);
+    if (cz > z) z = cz;
+  }
+  return z;
+}
+
+static inline void putOp(AuroraDisplayOp* out, uint32_t cap, uint32_t& pos,
+                         uint16_t kind, uint32_t arg0, uint32_t arg1,
+                         float x, float y, float w, float h,
+                         float a, float b, float c, float d) {
+  if (pos >= cap) { gFail = true; return; }
+  AuroraDisplayOp& op = out[pos++];
+  op.kind = kind;
+  op.flags = 0;
+  op.arg0 = arg0;
+  op.arg1 = arg1;
+  op.x = x; op.y = y; op.width = w; op.height = h;
+  op.a = a; op.b = b; op.c = c; op.d = d;
+}
+
+// 复刻 js/paint.js paintBox 的绘制顺序：
+//   背景/边框 → overflow clip → normal 子盒 → 文字 → control → positioned 子盒（按 z 排序）。
+// complex 盒写一个 CALLBACK 并跳过子树——由 JS 执行器调 paintBox 递归绘制整子树，
+// 保证像素零差异，且不会与 C++ 递归重复绘制。
+// simple 盒由 C++ 写原生 op（P3-1 实现 FILL_RECT / FILL_TEXT）；P3-0 全 complex，
+// simple 分支暂不触发，仅保留递归骨架保证顺序正确。
+static void walkPaint(int32_t idx, AuroraDisplayOp* out, uint32_t cap, uint32_t& pos) {
+  if (idx < 0 || (uint32_t)idx >= MAX_BOXES || gFail) return;
+  if (gPaintVisitGen[idx] == gPaintGen) return;   // 环保护
+  gPaintVisitGen[idx] = gPaintGen;
+  const Box& b = gBoxes[idx];
+  const AuroraPaintStyle* pm = paintMetaOf(idx);
+  bool complex = gPaintForceComplex || (pm == 0) || ((pm->flags & AURORA_PAINT_COMPLEX) != 0);
+
+  if (complex) {
+    // arg0 = 该盒的 DFS 扁平索引，JS 执行器据此找到富盒调 paintBox
+    putOp(out, cap, pos, AURORA_OP_CALLBACK, (uint32_t)gFlatIndex[idx], 0,
+          0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    return;   // 跳过子树：避免重复绘制
+  }
+
+  // simple 盒：原生 FILL_RECT（纯色背景 + 最多 4 条纯色边框）。
+  // 执行器从 JS 富盒取色（避免颜色打包往返引入差异），几何取自本盒；
+  // 为严格逐像素一致，执行器实际用 JS 富盒几何重算矩形，本 op 的 x/y/w/h 仅作调试参考。
+  // 文字 / 行内装饰：本阶段含行内内容的盒已归 complex（见 JS paintFlagsForBox），
+  // 故 simple 盒无需 FILL_TEXT。overflow 非 visible 已归 complex，故无需 PUSH_CLIP。
+  if (!hasFlag(pm->flags, AURORA_PAINT_IS_ANON) && !hasFlag(pm->flags, AURORA_PAINT_IS_INLINE)) {
+    if (hasFlag(pm->flags, AURORA_PAINT_HAS_BG)) {
+      putOp(out, cap, pos, AURORA_OP_FILL_RECT, (uint32_t)gFlatIndex[idx], 0,
+            (float)b.x, (float)b.y, (float)b.w, (float)b.h, 0,0,0,0);
+    }
+    if (hasFlag(pm->flags, AURORA_PAINT_HAS_BORDER) && b.hasNode) {
+      const AuroraLtNode& nd = gNodes[b.nodeId];
+      double bwT = nd.border[0] > 0 ? nd.border[0] : 0;
+      double bwR = nd.border[1] > 0 ? nd.border[1] : 0;
+      double bwB = nd.border[2] > 0 ? nd.border[2] : 0;
+      double bwL = nd.border[3] > 0 ? nd.border[3] : 0;
+      // 顺序与 paintBackgroundAndBorder 完全一致：top → bottom → left → right
+      if (bwT > 0) putOp(out, cap, pos, AURORA_OP_FILL_RECT, (uint32_t)gFlatIndex[idx], 1,
+            (float)b.x, (float)b.y, (float)b.w, (float)bwT, 0,0,0,0);
+      if (bwB > 0) putOp(out, cap, pos, AURORA_OP_FILL_RECT, (uint32_t)gFlatIndex[idx], 3,
+            (float)b.x, (float)(b.y + b.h - bwB), (float)b.w, (float)bwB, 0,0,0,0);
+      if (bwL > 0) putOp(out, cap, pos, AURORA_OP_FILL_RECT, (uint32_t)gFlatIndex[idx], 4,
+            (float)b.x, (float)b.y, (float)bwL, (float)b.h, 0,0,0,0);
+      if (bwR > 0) putOp(out, cap, pos, AURORA_OP_FILL_RECT, (uint32_t)gFlatIndex[idx], 2,
+            (float)(b.x + b.w - bwR), (float)b.y, (float)bwR, (float)b.h, 0,0,0,0);
+    }
+  }
+
+  // normal 子盒先递归（position 非 absolute/fixed/relative/sticky）
+  for (int32_t c = b.firstChild; c >= 0; c = gBoxes[c].nextSibling) {
+    const AuroraPaintStyle* cm = paintMetaOf(c);
+    bool positioned = cm && ((cm->flags & AURORA_PAINT_POSITIONED) != 0);
+    if (!positioned) walkPaint(c, out, cap, pos);
+  }
+
+  // 文字：plain 行内容器（HAS_TEXT，无行内装饰）→ 发射 FILL_TEXT，
+  // 执行器复用 paintTextFragment 绘制该盒 lines 中所有非空文本片段，与 paintBox 完全一致。
+  // 顺序对应 paintBox：normal 子盒之后、positioned 子盒之前。
+  if (hasFlag(pm->flags, AURORA_PAINT_HAS_TEXT)) {
+    putOp(out, cap, pos, AURORA_OP_FILL_TEXT, (uint32_t)gFlatIndex[idx], 0,
+          0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+  }
+
+  // positioned 子盒后递归，按 effectiveZ 升序（插入排序，稳定保留兄弟顺序）
+  int32_t posIdx[64];
+  int32_t posZ[64];
+  int pn = 0;
+  for (int32_t c = b.firstChild; c >= 0; c = gBoxes[c].nextSibling) {
+    const AuroraPaintStyle* cm = paintMetaOf(c);
+    if (cm && ((cm->flags & AURORA_PAINT_POSITIONED) != 0)) {
+      if (pn >= 64) { gFail = true; return; }
+      posIdx[pn] = c;
+      posZ[pn] = effectiveZOf(c);
+      pn++;
+    }
+  }
+  for (int i = 1; i < pn; i++) {
+    int32_t ci = posIdx[i], zi = posZ[i];
+    int j = i - 1;
+    while (j >= 0 && posZ[j] > zi) { posIdx[j + 1] = posIdx[j]; posZ[j + 1] = posZ[j]; j--; }
+    posIdx[j + 1] = ci; posZ[j + 1] = zi;
+  }
+  for (int i = 0; i < pn; i++) walkPaint(posIdx[i], out, cap, pos);
+}
+
 } // namespace
 
-uint32_t runLayout(uint32_t inputPtr, uint32_t outBoxesPtr, uint32_t outCapacity,
-                   bool flexEnabled, bool inlineEnabled) {
+// 公共前置：解析输入、构建盒树并完成布局，返回根盒索引（失败返回 -1）。
+// runLayout（写盒输出）与 recordDisplayList（写 op 输出）共用，避免重复布局。
+// tolerant=true（仅绘制）：布局失败时不返回 -1，而是置 gPaintForceComplex，
+// 让 walker 全部走 JS 回调——几何由 JS 富盒提供，像素仍正确（P3 回退保底）。
+static int32_t prepareLayout(uint32_t inputPtr, bool flexEnabled, bool inlineEnabled,
+                             bool paintEnabled, bool tolerant) {
+  gDbgStage = 0;
   const uint8_t* in = (const uint8_t*)(uintptr_t)inputPtr;
+  if (!in) { gDbgStage = 1; return -1; }
   const AuroraLtHeader* h = (const AuroraLtHeader*)in;
-  if (!in || !outBoxesPtr) return 0;
-  if (h->nodeCount == 0 || h->nodeCount > MAX_NODES) return 0;
-  if (h->nodeOff >= 0x10000000u) return 0;
+  if (h->nodeCount == 0 || h->nodeCount > MAX_NODES) { gDbgStage = 2; return -1; }
+  if (h->nodeOff >= 0x10000000u) { gDbgStage = 3; return -1; }
 
   gFlexEnabled = flexEnabled;
   gFlexMeta = 0;
   gFlexMetaCount = 0;
   gViewportW = (double)h->viewportWidth;
   if (flexEnabled) {
-    // flex 输入必须带 flex 样式表（header 保留位）
-    if (h->reserved2 == 0 || h->reserved2 >= 0x10000000u) return 0;
-    if (h->reserved3 < h->nodeCount) return 0;
+    if (h->reserved2 == 0 || h->reserved2 >= 0x10000000u) { gDbgStage = 4; return -1; }
+    if (h->reserved3 < h->nodeCount) { gDbgStage = 5; return -1; }
     gFlexMeta = (const AuroraFlexStyle*)(in + h->reserved2);
     gFlexMetaCount = h->reserved3;
   }
 
-  // 全量模式：行内数据表挂在 AuroraLtFullHeader 的扩展字段上
   gIn = in;
   gInlineEnabled = inlineEnabled;
   gFull = 0;
+  gPaintMeta = 0;
+  gPaintMetaCount = 0;
+  gPaintEnabled = paintEnabled;
   if (inlineEnabled) {
-    if (!flexEnabled) return 0;
+    if (!flexEnabled) { gDbgStage = 6; return -1; }
     const AuroraLtFullHeader* fh = (const AuroraLtFullHeader*)in;
-    if (fh->inlineTableCount > 0 && fh->inlineTableOff >= 0x10000000u) return 0;
+    if (fh->inlineTableCount > 0 && fh->inlineTableOff >= 0x10000000u) { gDbgStage = 7; return -1; }
     if (fh->textWidthCount > 0) {
-      if (fh->textWidthOff >= 0x10000000u) return 0;
-      if (fh->textWidthCount < h->nodeCount) return 0;
+      if (fh->textWidthOff >= 0x10000000u) { gDbgStage = 8; return -1; }
+      if (fh->textWidthCount < h->nodeCount) { gDbgStage = 9; return -1; }
       gTextWidths = (const float*)(in + fh->textWidthOff);
       gTextWidthCount = fh->textWidthCount;
     } else {
@@ -1387,28 +1851,70 @@ uint32_t runLayout(uint32_t inputPtr, uint32_t outBoxesPtr, uint32_t outCapacity
       gTextWidthCount = 0;
     }
     gFull = fh;
+    if (fh->tableMetaCount > 0) {
+      if (fh->tableMetaOff >= 0x10000000u) { gDbgStage = 10; return -1; }
+      if (fh->tableMetaCount < h->nodeCount) { gDbgStage = 11; return -1; }
+      gTableMeta = (const AuroraTableStyle*)(in + fh->tableMetaOff);
+      gTableMetaCount = fh->tableMetaCount;
+    } else {
+      gTableMeta = 0;
+      gTableMetaCount = 0;
+    }
+    // P3 绘制样式表（recordDisplay_list 时必填）
+    if (paintEnabled) {
+      if (fh->paintMetaCount == 0 || fh->paintMetaOff >= 0x10000000u) { gDbgStage = 12; return -1; }
+      if (fh->paintMetaCount < h->nodeCount) { gDbgStage = 13; return -1; }
+      gPaintMeta = (const AuroraPaintStyle*)(in + fh->paintMetaOff);
+      gPaintMetaCount = fh->paintMetaCount;
+    }
   } else {
     gTextWidths = 0;
     gTextWidthCount = 0;
+    gTableMeta = 0;
+    gTableMetaCount = 0;
+    if (paintEnabled) { gDbgStage = 14; return -1; }
   }
 
   gNodes = (const AuroraLtNode*)(in + h->nodeOff);
   gNodeCount = h->nodeCount;
   gCount = 0;
   gFail = false;
+  gPaintForceComplex = false;
   gFlexArenaTop = 0;
 
   uint32_t rootId = h->rootId;
-  if (rootId >= gNodeCount) return 0;
+  if (rootId >= gNodeCount) { gDbgStage = 15; return -1; }
 
   int32_t root = buildElement(rootId);
-  if (root < 0 || gFail) return 0;
-  if (!checkTree(root)) return 0;
+  if (root < 0 || gFail) { gDbgStage = 16; return -1; }
+  if (!checkTree(root)) {
+    if (!tolerant) { gDbgStage = 17; return -1; }
+    // tolerant（仅绘制）：checkTree 失败说明盒树结构不满足 C++ 布局不变式
+    // （如表单控件 / 渐变阴影等复杂样式触发的子盒类型约束），但盒树父子链接
+    // 仍由 buildElement 有效构建。绘制只需盒树链接分配扁平索引，几何完全由
+    // JS 富盒 paintBox 提供——故跳过布局、强制全部走 JS 回调，像素仍正确。
+    // walker 已加环保护，坏链不会死循环。
+    gPaintForceComplex = true;
+    gFail = false;
+    return root;
+  }
 
   layoutBox(root, 0.0, 0.0, (double)h->viewportWidth, true, (double)h->viewportHeight,
             -1.0, false, false);
-  if (gFail) return 0;
+  if (gFail) {
+    if (!tolerant) { gDbgStage = 18; return -1; }
+    // 布局失败但盒树已构建：强制全部走 JS 回调，不使用 C++ 几何，像素仍由 JS 保证
+    gPaintForceComplex = true;
+    gFail = false;
+  }
+  return root;
+}
 
+uint32_t runLayout(uint32_t inputPtr, uint32_t outBoxesPtr, uint32_t outCapacity,
+                   bool flexEnabled, bool inlineEnabled) {
+  if (!outBoxesPtr) return 0;
+  int32_t root = prepareLayout(inputPtr, flexEnabled, inlineEnabled, false, false);
+  if (root < 0) return 0;
   uint32_t pos = 0;
   writeBoxes(root, (AuroraBox*)(uintptr_t)outBoxesPtr, outCapacity, pos);
   if (gFail) return 0;
@@ -1441,3 +1947,44 @@ int aurora_layout_full_ready(void) {
   // P2b 集成能力可用；默认渲染仍走 JS，仅用于对照验证
   return 1;
 }
+
+extern "C" {
+
+// P3：生成扁平绘制指令列表。inputPtr 为 aurora_layout_full 同款序列化输入
+// （必须附带 AuroraPaintStyle 表），内部完成盒树构建与布局后遍历生成 op。
+// 返回写入的 op 数；0 表示不可用或失败（JS 回退纯 Paint.render）。
+uint32_t aurora_record_display_list(uint32_t inputPtr,
+                                    uint32_t outOpsPtr,
+                                    uint32_t outCapacity) {
+  if (!outOpsPtr) return 0;
+  // full 模式（flex + inline）并启用 paint 表解析；tolerant：布局失败也走全回调保底
+  int32_t root = prepareLayout(inputPtr, true, true, true, true);
+  if (root < 0) return 0;
+  // 两个 walker 各用一代访问标记，避免互相误判（环保护）
+  nextPaintGen();
+  // 重置扁平索引：未被 DFS 到达的盒保持 -1，paintMetaOf 视为无样式（complex），
+  // 避免误用上一轮遗留值或静态零值（0 是根的合法扁平索引）。
+  for (int32_t i = 0; i < gCount; i++) gFlatIndex[i] = -1;
+  // 先按 writeBoxes 前序分配扁平索引，保证 CALLBACK.arg0 与 boxes[] 下标一致
+  uint32_t counter = 0;
+  assignFlatIndices(root, counter);
+  if (gFail) return 0;
+  nextPaintGen();
+  uint32_t pos = 0;
+  walkPaint(root, (AuroraDisplayOp*)(uintptr_t)outOpsPtr, outCapacity, pos);
+  if (gFail) return 0;
+  return pos;
+}
+
+// P3 绘制能力就绪标志：1 表示 display list 生成可用。
+// 实际是否走 wasm 绘制由引擎 useKernelPaint 开关决定（默认关），此处只报能力。
+int aurora_paint_ready(void) {
+  return 1;
+}
+
+// 诊断：prepareLayout 最近一次失败的阶段码（0=成功/未失败）。仅探针用。
+int aurora_paint_debug_stage(void) {
+  return (int)gDbgStage;
+}
+
+} // extern "C"

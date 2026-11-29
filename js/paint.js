@@ -732,11 +732,14 @@
 
   /* ---------------- 主绘制 ---------------- */
 
-  function render(ctx, layoutResult, engine) {
+  // op kind（与 aurora_kernel.h AuroraOpKind 一致；kernel.js 解码后传入）
+  const OP_FILL_RECT = 1, OP_FILL_TEXT = 2, OP_PUSH_CLIP = 4, OP_POP = 6, OP_CALLBACK = 7;
+
+  // 帧起始：与 render 完全一致的 dpr / 清屏 / 背景传播 / 视口裁剪，
+  // render 与 applyDisplayList 共享，保证两条路径像素一致。
+  function beginPaintFrame(ctx, layoutResult, engine) {
     const viewport = engine.viewport;
     const rootBox = layoutResult.rootBox;
-    const scrollX = engine.scrollX || 0;
-    const scrollY = engine.scrollY || 0;
     const dpr = engine.dpr || 1;
 
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -768,14 +771,100 @@
     ctx.beginPath();
     ctx.rect(0, 0, viewport.width, viewport.height);
     ctx.clip();
-    paintBox(ctx, rootBox, -scrollX, -scrollY, engine, 0);
+  }
 
-    // 文档滚动条
+  // 帧结束：文档滚动条 + restore（与 render 一致）
+  function endPaintFrame(ctx, layoutResult, engine) {
+    const viewport = engine.viewport;
     const docH = layoutResult.docHeight;
     if (docH > viewport.height + 1) {
       paintScrollbar(ctx, viewport.width - 10, 0, 10, viewport.height, docH, viewport.height, false);
     }
     ctx.restore();
+  }
+
+  function render(ctx, layoutResult, engine) {
+    beginPaintFrame(ctx, layoutResult, engine);
+    paintBox(ctx, layoutResult.rootBox, -(engine.scrollX || 0), -(engine.scrollY || 0), engine, 0);
+    endPaintFrame(ctx, layoutResult, engine);
+  }
+
+  // 把富盒树按 DFS 前序展平成数组，下标即 CALLBACK.arg0
+  // （与 C++ writeBoxes 输出顺序一致，P2 探针已逐盒验证）。
+  function flattenBoxes(root) {
+    const out = [];
+    (function walk(b) {
+      out.push(b);
+      for (let i = 0; i < b.children.length; i++) walk(b.children[i]);
+    })(root);
+    return out;
+  }
+
+  // P3：执行 C++ 生成的扁平 op 列表到画布。
+  // P3-0 阶段所有盒走 CALLBACK，等价于 render 调一次 paintBox(root)，像素零差异。
+  // simple 祖先不产生绘制期偏移（position/translate/sticky/overflow 均归 complex），
+  // 故所有 CALLBACK 统一使用文档级偏移 (-scrollX, -scrollY)。
+  function applyDisplayList(ctx, layoutResult, engine, ops) {
+    beginPaintFrame(ctx, layoutResult, engine);
+    const offX = -(engine.scrollX || 0);
+    const offY = -(engine.scrollY || 0);
+    const flat = flattenBoxes(layoutResult.rootBox);
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i];
+      switch (op.kind) {
+        case OP_CALLBACK: {
+          const box = flat[op.arg0];
+          if (box) paintBox(ctx, box, offX, offY, engine, 0);
+          break;
+        }
+        case OP_FILL_RECT: {
+          // 颜色与几何均取自 JS 富盒（与 paintBackgroundAndBorder 同一数据源）→ 逐像素一致。
+          // arg1：0=背景，1=top，2=right，3=bottom，4=left。
+          const box = flat[op.arg0];
+          if (!box) break;
+          const s = box.style;
+          let color = null;
+          let rx = box.x, ry = box.y, rw = box.w, rh = box.h;
+          if (op.arg1 === 0) {
+            color = s.backgroundColor;
+          } else {
+            const edge = op.arg1 === 1 ? s.border.top
+                     : op.arg1 === 2 ? s.border.right
+                     : op.arg1 === 3 ? s.border.bottom
+                     : s.border.left;
+            color = edge.color;
+            const ew = edge.width || 0;
+            if (op.arg1 === 1) { ry = box.y; rh = ew; }                  // top
+            else if (op.arg1 === 3) { ry = box.y + box.h - ew; rh = ew; } // bottom
+            else if (op.arg1 === 4) { rw = ew; }                          // left
+            else { rx = box.x + box.w - ew; rw = ew; }                    // right
+          }
+          if (!color || color === 'transparent') break;
+          ctx.fillStyle = color;
+          ctx.fillRect(rx + offX, ry + offY, rw, rh);
+          break;
+        }
+        case OP_FILL_TEXT: {
+          // 复用 paintTextFragment：遍历该盒 lines 中所有非空文本片段，
+          // 与 paintBox 的文字循环（kind==='text' && !isSpace）完全一致 → 像素一致。
+          const box = flat[op.arg0];
+          if (!box || !box.lines) break;
+          for (let li = 0; li < box.lines.length; li++) {
+            const ln = box.lines[li];
+            if (!ln.fragments) continue;
+            for (let fi = 0; fi < ln.fragments.length; fi++) {
+              const frag = ln.fragments[fi];
+              if (frag.kind === 'text' && !frag.isSpace) paintTextFragment(ctx, frag, offX, offY);
+            }
+          }
+          break;
+        }
+        // P3-1：PUSH_CLIP / POP 在此执行
+        default:
+          break;
+      }
+    }
+    endPaintFrame(ctx, layoutResult, engine);
   }
 
   // 仅处理 translate 类变换：作为视觉偏移，不建立新的包含块
@@ -1104,6 +1193,7 @@
 
   global.Aurora.Paint = {
     render: render,
+    applyDisplayList: applyDisplayList,
     highlightBox: highlightBox,
     roundedRectPath: roundedRectPath
   };
