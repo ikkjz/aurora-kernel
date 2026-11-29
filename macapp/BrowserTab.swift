@@ -75,8 +75,9 @@ enum WebTranslationURLBuilder {
 /// 单个标签：持有一个真实 WKWebView，并负责把状态同步给原生外壳
 final class BrowserTab: NSObject {
     let id = UUID()
-    let webView: WKWebView
-    let bridge: AuroraKernelBridge?
+    /// 休眠标签会真正销毁 WKWebView；所有访问都必须处理空值
+    private(set) var webView: WKWebView?
+    private(set) var bridge: AuroraKernelBridge?
     /// 页面配置类型：远程网页 / 起始页 / 自研内核页
     let kind: AuroraPageKind
 
@@ -86,19 +87,36 @@ final class BrowserTab: NSObject {
     var isLoading: Bool = false
     var progress: Double = 0
     var lastRequestedURL: String?
+    private(set) var lastActiveAt = Date()
+    private(set) var isHibernating = false
+    private(set) var snapshot: NSImage?
     private(set) var translation: WebTranslationSession?
     private var translationNavigation: WKNavigation?
     private var showingErrorPage = false
     private var observations: [NSKeyValueObservation] = []
+    private var hibernatedURL: String?
+    private var savedScrollX: Double?
+    private var savedScrollY: Double?
+    private var restoredBackURLs: [URL] = []
+    private var restoredForwardURLs: [URL] = []
 
-    init(webView: WKWebView, bridge: AuroraKernelBridge?, kind: AuroraPageKind) {
-        self.webView = webView
-        self.bridge = bridge
+    var isHibernated: Bool { webView == nil }
+    var canGoBack: Bool { !restoredBackURLs.isEmpty || (webView?.canGoBack ?? false) }
+    var canGoForward: Bool { !restoredForwardURLs.isEmpty || (webView?.canGoForward ?? false) }
+
+    init(kind: AuroraPageKind) {
         self.kind = kind
         super.init()
+    }
+
+    /// 创建或唤醒时绑定新 WebView；工厂保证所有标签仍共用同一 ProcessPool
+    func attach(webView: WKWebView, bridge: AuroraKernelBridge?) {
+        self.webView = webView
+        self.bridge = bridge
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
+        snapshot = nil
         observe()
     }
 
@@ -109,13 +127,30 @@ final class BrowserTab: NSObject {
     func cleanup() {
         observations.forEach { $0.invalidate() }
         observations.removeAll()
-        webView.stopLoading()
-        webView.navigationDelegate = nil
-        webView.uiDelegate = nil
+        webView?.stopLoading()
+        webView?.navigationDelegate = nil
+        webView?.uiDelegate = nil
+        bridge?.webView = nil
+    }
+
+    func markActivated() {
+        lastActiveAt = Date()
+    }
+
+    /// 内核页即使还未达到休眠上限，隐藏时也先释放画布与渲染缓存
+    func setDormant(_ dormant: Bool) {
+        guard kind == .kernel, let webView = webView else { return }
+        let flag = dormant ? "true" : "false"
+        webView.evaluateJavaScript("(function(){var e=window.AuroraApp&&AuroraApp.engine;if(e&&e.setDormant)e.setDormant(\(flag));})()",
+                                   completionHandler: nil)
+    }
+
+    private var currentURL: URL? {
+        webView?.url ?? hibernatedURL.flatMap { URL(string: $0) }
     }
 
     var isStartPage: Bool {
-        guard let url = webView.url else { return false }
+        guard let url = currentURL else { return false }
         return url.scheme?.lowercased() == "aurora" && url.host?.lowercased() == "start"
     }
 
@@ -124,17 +159,17 @@ final class BrowserTab: NSObject {
         if let originalURL = translation?.originalURL { return originalURL.absoluteString }
         if isStartPage { return "" }
         if showingErrorPage { return lastRequestedURL ?? "" }
-        let current = webView.url?.absoluteString ?? ""
+        let current = currentURL?.absoluteString ?? ""
         if current.isEmpty || current == "about:blank" { return lastRequestedURL ?? "" }
         return current
     }
 
-    /// 会话恢复用的 URL：跳过错误页的 about:blank
+    /// 会话恢复用的 URL：跳过错误页的 about:blank，休眠标签使用保存的地址
     var sessionURL: String {
         if let originalURL = translation?.originalURL { return originalURL.absoluteString }
         if isStartPage { return "aurora://start/" }
-        let current = webView.url?.absoluteString ?? ""
-        if current.isEmpty || current == "about:blank" { return lastRequestedURL ?? "" }
+        let current = currentURL?.absoluteString ?? ""
+        if current.isEmpty || current == "about:blank" { return lastRequestedURL ?? hibernatedURL ?? "" }
         return current
     }
 
@@ -148,13 +183,23 @@ final class BrowserTab: NSObject {
         }
         showingErrorPage = false
         lastRequestedURL = url.absoluteString
+        hibernatedURL = nil
+        restoredBackURLs.removeAll()
+        restoredForwardURLs.removeAll()
         auroraDebugLog("LOAD \(url.absoluteString)")
+        guard let webView = webView else {
+            hibernatedURL = url.absoluteString
+            notifyChange()
+            return
+        }
+        isLoading = true
         webView.load(URLRequest(url: url))
         notifyChange()
     }
 
     /// 用 WebKit 自带的下载接口直接取文件，保持当前页面不变
     func startDownload(_ url: URL) {
+        guard let webView = webView else { return }
         auroraDebugLog("DOWNLOAD start \(url.absoluteString)")
         if #available(macOS 11.3, *) {
             webView.startDownload(using: URLRequest(url: url)) { download in
@@ -170,16 +215,22 @@ final class BrowserTab: NSObject {
         clearTranslation()
         showingErrorPage = false
         lastRequestedURL = request.url?.absoluteString
+        hibernatedURL = nil
+        restoredBackURLs.removeAll()
+        restoredForwardURLs.removeAll()
+        guard let webView = webView else { return }
+        isLoading = true
         webView.load(request)
         notifyChange()
     }
 
     func translate(choice: WebTranslationChoice) throws {
-        guard let source = translation?.originalURL ?? webView.url else {
+        guard let webView = webView, let source = translation?.originalURL ?? webView.url else {
             throw WebTranslationError.unsupportedPage
         }
         let translatedURL = try WebTranslationURLBuilder.makeURL(source: source, choice: choice)
         showingErrorPage = false
+        isLoading = true
         lastRequestedURL = source.absoluteString
         translation = WebTranslationSession(originalURL: source, provider: choice.provider, target: choice.target)
         translationNavigation = webView.load(URLRequest(url: translatedURL))
@@ -197,25 +248,166 @@ final class BrowserTab: NSObject {
     }
 
     func reload() {
+        guard let webView = webView else { return }
         showingErrorPage = false
+        isLoading = true
         webView.reload()
     }
 
+    func goBack() {
+        guard let webView = webView else { return }
+        if let target = restoredBackURLs.popLast() {
+            if let current = currentURL { restoredForwardURLs.append(current) }
+            lastRequestedURL = target.absoluteString
+            isLoading = true
+            webView.load(URLRequest(url: target))
+        } else {
+            webView.goBack()
+        }
+        notifyChange()
+    }
+
+    func goForward() {
+        guard let webView = webView else { return }
+        if let target = restoredForwardURLs.popLast() {
+            if let current = currentURL { restoredBackURLs.append(current) }
+            lastRequestedURL = target.absoluteString
+            isLoading = true
+            webView.load(URLRequest(url: target))
+        } else {
+            webView.goForward()
+        }
+        notifyChange()
+    }
+
+    /// 唤醒：重新加载休眠前地址，原生历史由恢复栈补足，滚动位置在 didFinish 恢复
+    func restoreAfterHibernation() {
+        guard let webView = webView else { return }
+        let text = hibernatedURL ?? lastRequestedURL ?? "aurora://start/"
+        guard let url = URL(string: text) else { return }
+        hibernatedURL = nil
+        lastRequestedURL = text
+        showingErrorPage = false
+        isLoading = true
+        webView.load(URLRequest(url: url))
+        notifyChange()
+    }
+
+    /// 后台休眠：先抓取滚动位置与小缩略图，再释放 WebContent 对应的整个 WKWebView
+    func hibernate(completion: @escaping (Bool) -> Void = { _ in }) {
+        guard let webView = webView, !isHibernating, !isLoading,
+              windowController?.activeTab !== self else {
+            completion(false)
+            return
+        }
+        isHibernating = true
+        let savedURL = sessionURL
+        let backURLs = webView.backForwardList.backList.compactMap { $0.url }
+        let forwardURLs = webView.backForwardList.forwardList.reversed().compactMap { $0.url }
+        var scrollX = 0.0
+        var scrollY = 0.0
+        var thumbnail: NSImage?
+        let group = DispatchGroup()
+
+        group.enter()
+        webView.evaluateJavaScript("(function(){var e=window.AuroraApp&&AuroraApp.engine;return e?[e.scrollX||0,e.scrollY||0]:[window.scrollX||0,window.scrollY||0];})()") { value, _ in
+            if let values = value as? [Any], values.count >= 2 {
+                scrollX = (values[0] as? NSNumber)?.doubleValue ?? 0
+                scrollY = (values[1] as? NSNumber)?.doubleValue ?? 0
+            }
+            group.leave()
+        }
+        group.enter()
+        webView.takeSnapshot(with: WKSnapshotConfiguration()) { image, _ in
+            thumbnail = image
+            group.leave()
+        }
+
+        var finalized = false
+        func finalize() {
+            guard !finalized else { return }
+            finalized = true
+            guard self.webView === webView,
+                  !self.isLoading, self.windowController?.activeTab !== self else {
+                self.isHibernating = false
+                completion(false)
+                return
+            }
+            self.hibernatedURL = savedURL
+            self.savedScrollX = scrollX
+            self.savedScrollY = scrollY
+            self.restoredBackURLs = backURLs
+            self.restoredForwardURLs = forwardURLs
+            if let thumbnail = thumbnail { self.snapshot = self.makeThumbnail(thumbnail) }
+            self.cleanup()
+            webView.removeFromSuperview()
+            self.webView = nil
+            self.bridge = nil
+            self.isHibernating = false
+            self.isLoading = false
+            self.progress = 0
+            self.notifyChange()
+            completion(true)
+        }
+        group.notify(queue: .main) { finalize() }
+        // 隐藏页面的截图回调可能不返回；两秒后直接释放，不能卡在半休眠状态
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { finalize() }
+    }
+
+    private func restoreScrollPosition(on webView: WKWebView) {
+        guard let x = savedScrollX, let y = savedScrollY else { return }
+        if kind != .kernel {
+            savedScrollX = nil
+            savedScrollY = nil
+            webView.evaluateJavaScript("window.scrollTo(\(x),\(y));", completionHandler: nil)
+            return
+        }
+        restoreKernelScroll(on: webView, x: x, y: y, attempts: 40)
+    }
+
+    /// 内核页在 WK didFinish 后仍会异步解析文档，等待 Engine 就绪再恢复滚动
+    private func restoreKernelScroll(on webView: WKWebView, x: Double, y: Double, attempts: Int) {
+        guard self.webView === webView else { return }
+        let js = "(function(){var e=window.AuroraApp&&AuroraApp.engine;if(!e||!e.doc)return false;"
+            + "e.scrollX=\(x);e.scrollY=\(y);e.paint();e.paintOverlay();return true;})()"
+        webView.evaluateJavaScript(js) { [weak self, weak webView] value, _ in
+            guard let self = self, let webView = webView else { return }
+            if (value as? Bool) == true {
+                self.savedScrollX = nil
+                self.savedScrollY = nil
+            } else if attempts > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                    self.restoreKernelScroll(on: webView, x: x, y: y, attempts: attempts - 1)
+                }
+            }
+        }
+    }
+
+    private func makeThumbnail(_ image: NSImage) -> NSImage {
+        let result = NSImage(size: NSSize(width: 192, height: 120))
+        result.lockFocus()
+        image.draw(in: NSRect(x: 0, y: 0, width: 192, height: 120),
+                   from: NSRect(origin: .zero, size: image.size), operation: .sourceOver, fraction: 1)
+        result.unlockFocus()
+        return result
+    }
+
     private func observe() {
+        guard let webView = webView else { return }
         observations.append(webView.observe(\.title, options: [.new]) { [weak self] _, _ in
             self?.syncTitle()
         })
         observations.append(webView.observe(\.url, options: [.new]) { [weak self] _, _ in
             self?.notifyChange()
         })
-        observations.append(webView.observe(\.estimatedProgress, options: [.new]) { [weak self] _, _ in
+        observations.append(webView.observe(\.estimatedProgress, options: [.new]) { [weak self, weak webView] _, _ in
             guard let self = self else { return }
-            self.progress = self.webView.estimatedProgress
+            self.progress = webView?.estimatedProgress ?? 0
             self.notifyChange()
         })
-        observations.append(webView.observe(\.isLoading, options: [.new]) { [weak self] _, _ in
+        observations.append(webView.observe(\.isLoading, options: [.new]) { [weak self, weak webView] _, _ in
             guard let self = self else { return }
-            self.isLoading = self.webView.isLoading
+            self.isLoading = webView?.isLoading ?? false
             self.notifyChange()
         })
         observations.append(webView.observe(\.canGoBack, options: [.new]) { [weak self] _, _ in
@@ -227,12 +419,12 @@ final class BrowserTab: NSObject {
     }
 
     private func syncTitle() {
-        let raw = webView.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let raw = webView?.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if isStartPage {
             title = "新标签页"
         } else if !raw.isEmpty {
             title = raw
-        } else if let host = webView.url?.host, !host.isEmpty {
+        } else if let host = currentURL?.host, !host.isEmpty {
             title = host
         }
         notifyChange()
@@ -248,6 +440,7 @@ final class BrowserTab: NSObject {
 
     /// 加载失败时显示本地错误页，同时保留原地址
     private func showErrorPage(message: String) {
+        guard let webView = webView else { return }
         let failedURL = lastRequestedURL ?? ""
         showingErrorPage = true
         let html = """
@@ -302,8 +495,10 @@ extension BrowserTab: WKNavigationDelegate {
         if showingErrorPage {
             // 错误页也是本地加载完成，保持地址栏与标签状态即可
             notifyChange()
+            windowController?.tabDidFinish(self)
             return
         }
+        restoreScrollPosition(on: webView)
         syncTitle()
         notifyChange()
         windowController?.tabDidFinish(self)
@@ -327,7 +522,7 @@ extension BrowserTab: WKNavigationDelegate {
         if let session = translation, translationNavigation === navigation {
             clearTranslation()
             // 导航尚未提交时原页面仍在；已提交译文导航则重新加载原地址
-            if webView.url != session.originalURL {
+            if webView?.url != session.originalURL {
                 load(session.originalURL)
             } else {
                 notifyChange()
@@ -344,6 +539,11 @@ extension BrowserTab: WKNavigationDelegate {
         guard let url = navigationAction.request.url else {
             decisionHandler(.cancel)
             return
+        }
+        // 用户进入新页面后，休眠前的历史栈不再与当前 WebKit 导航树混用
+        if navigationAction.navigationType == .linkActivated || navigationAction.navigationType == .formSubmitted {
+            restoredBackURLs.removeAll()
+            restoredForwardURLs.removeAll()
         }
         let scheme = url.scheme?.lowercased() ?? ""
         auroraDebugLog("ACTION \(url.absoluteString) scheme=\(scheme)")

@@ -231,6 +231,7 @@
       this._sandboxOrigin = null;
       // 标签关闭后置为 true：rAF / 定时器 / 消息回调据此直接返回，避免操作已销毁的画布
       this._destroyed = false;
+      this._dormant = false;
       if (typeof window !== 'undefined' && window.addEventListener) {
         const self = this;
         this._messageListener = function (ev) {
@@ -306,6 +307,7 @@
       const oldH = this.viewport.height;
       this.viewport.width = Math.round(width);
       this.viewport.height = Math.round(height);
+      if (this._dormant) return;
       this.setupCanvas();
       if (this.doc) {
         const ratioY = oldH ? (this.scrollY / Math.max(1, this.docHeight || oldH)) : 0;
@@ -319,6 +321,36 @@
 
     setViewportWidth(width) {
       this.setViewport(width, this.viewport.height);
+    }
+
+    /** 后台标签仅保留文档与交互状态，释放像素画布、图片、布局结果和绘制缓存 */
+    setDormant(on) {
+      const dormant = !!on;
+      if (this._destroyed || this._dormant === dormant) return;
+      this._dormant = dormant;
+      if (dormant) {
+        this._suppressRefresh = false;
+        this._dlCache = null;
+        this.layoutResult = null;
+        this.styleResult = null;
+        this.resetTransitions();
+        this.stopCaretBlink();
+        if (this._relayoutTimer) clearTimeout(this._relayoutTimer);
+        this._relayoutTimer = null;
+        this._relayoutScheduled = false;
+        this.images.forEach(function (img) { img.onload = null; img.onerror = null; });
+        this.images = new Map();
+        [this.canvas, this.overlay, this.measureCanvas].forEach(function (c) {
+          c.width = 1;
+          c.height = 1;
+        });
+      } else {
+        this.setupCanvas();
+        if (this.doc) {
+          this.refresh();
+          this.preloadImages();
+        }
+      }
     }
 
     maxScrollY() {
@@ -1415,7 +1447,7 @@
     /* ---------------- 样式 / 布局 / 绘制 ---------------- */
 
     refresh() {
-      if (!this.doc) return;
+      if (!this.doc || this._dormant) return;
       try {
         const t0 = performance.now();
         this.styleResult = global.Aurora.Style.computeAll(this.doc, this.sheets, this.viewport, this.state, { kernelStyle: this.useKernelStyle });
@@ -1464,7 +1496,7 @@
     // 选择绘制后端：useKernelPaint 开启且 C++ 成功生成 op 时走 display list，
     // 否则回退纯 JS Paint.render。生成失败不抛错，自动回退保证视觉不受影响。
     paintFrame() {
-      if (!this.layoutResult) return;
+      if (this._dormant || !this.layoutResult) return;
       if (this.useKernelPaint) {
         const K = global.AuroraKernel;
         if (K && typeof K.recordDisplayList === 'function') {
@@ -1505,7 +1537,7 @@
     }
 
     scheduleRefresh() {
-      if (this._suppressRefresh || this._refreshScheduled) return;
+      if (this._dormant || this._suppressRefresh || this._refreshScheduled) return;
       this._refreshScheduled = true;
       const self = this;
       requestAnimationFrame(function () {
@@ -1653,24 +1685,24 @@
 
     /** 图片陆续加载时合并成一次重排，避免每张图各触发一轮整页布局 */
     scheduleRelayout() {
-      if (this._suppressRefresh) return;
+      if (this._dormant || this._suppressRefresh) return;
       if (this._relayoutScheduled) return;
       this._relayoutScheduled = true;
       const self = this;
       if (this._relayoutTimer) clearTimeout(this._relayoutTimer);
       this._relayoutTimer = setTimeout(function () {
         self._relayoutTimer = null;
-        if (self._destroyed) return;
+        if (self._destroyed || self._dormant) { self._relayoutScheduled = false; return; }
         requestAnimationFrame(function () {
           self._relayoutScheduled = false;
-          if (self._destroyed) return;
+          if (self._destroyed || self._dormant) return;
           self.relayout();
         });
       }, 60);
     }
 
     paintOverlay() {
-      if (!this.octx) return;
+      if (this._dormant || !this.octx) return;
       const w = this.viewport.width;
       const h = this.viewport.height;
       this.octx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);

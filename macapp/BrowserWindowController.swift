@@ -27,6 +27,14 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
 
     private var tabSignature = ""
     private var sessionSaveWorkItem: DispatchWorkItem?
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
+    /// 默认只保留活动标签与最近 6 个后台标签；自检可设为 0 关闭休眠做基线对比
+    private let liveTabLimit: Int = {
+        let env = ProcessInfo.processInfo.environment
+        if env["AURORA_HIBERNATION"] == "0" { return Int.max }
+        if let raw = env["AURORA_LIVE_TABS"], let value = Int(raw) { return max(1, value) }
+        return 7
+    }()
     var selfTestRunner: SelfTestRunner?
 
     init() {
@@ -43,6 +51,11 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
         super.init(window: window)
         setupUI()
         restoreOrCreateTabs()
+        setupMemoryManagement()
+    }
+
+    deinit {
+        memoryPressureSource?.cancel()
     }
 
     required init?(coder: NSCoder) {
@@ -239,40 +252,14 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
     func createTab(url: URL? = nil,
                    configuration: WKWebViewConfiguration? = nil,
                    activate shouldActivate: Bool = true) -> BrowserTab {
-        var bridge: AuroraKernelBridge?
-        var kind: AuroraPageKind = .web
-        let config: WKWebViewConfiguration
-        if let configuration = configuration {
-            config = configuration
-        } else {
-            // 新标签页没有 URL，按起始页配置创建（需要隐藏网页自带 chrome 与外壳桥）
-            kind = url == nil ? .start : WebViewFactory.kind(for: url)
-            let made = WebViewFactory.make(kind: kind, shellHandler: self)
-            config = made.0
-            bridge = made.1
-        }
-
-        let webView = WKWebView(frame: .zero, configuration: config)
-        webView.customUserAgent = WebViewFactory.userAgent
-        webView.allowsBackForwardNavigationGestures = true
-        if #available(macOS 13.3, *) {
-            webView.isInspectable = true
-        }
-
-        let tab = BrowserTab(webView: webView, bridge: bridge, kind: kind)
-        bridge?.webView = webView
+        // 新标签页没有 URL，按起始页配置创建；弹出窗口沿用 WebKit 传入的配置
+        let kind: AuroraPageKind = configuration != nil
+            ? .web
+            : (url == nil ? .start : WebViewFactory.kind(for: url))
+        let tab = BrowserTab(kind: kind)
         tab.windowController = self
         tabs.append(tab)
-
-        contentHost.addSubview(webView)
-        webView.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            webView.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor),
-            webView.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor),
-            webView.topAnchor.constraint(equalTo: contentHost.topAnchor),
-            webView.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor)
-        ])
-        webView.isHidden = true
+        attachWebView(for: tab, configuration: configuration)
 
         if shouldActivate {
             activate(tab)
@@ -285,17 +272,62 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
             // 新标签页：加载本地起始页
             tab.load(URL(string: "aurora://start/")!)
         }
+        enforceLiveTabLimit()
         return tab
+    }
+
+    /// 新建与唤醒共用同一套配置和约束；WebViewFactory 内部复用单一 WKProcessPool
+    @discardableResult
+    private func attachWebView(for tab: BrowserTab,
+                               configuration: WKWebViewConfiguration? = nil) -> WKWebView {
+        if let existing = tab.webView { return existing }
+        var bridge: AuroraKernelBridge?
+        let config: WKWebViewConfiguration
+        if let configuration = configuration {
+            config = configuration
+        } else {
+            let made = WebViewFactory.make(kind: tab.kind, shellHandler: self)
+            config = made.0
+            bridge = made.1
+        }
+
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.customUserAgent = WebViewFactory.userAgent
+        if #available(macOS 13.3, *) {
+            webView.isInspectable = true
+        }
+        tab.attach(webView: webView, bridge: bridge)
+        bridge?.webView = webView
+
+        contentHost.addSubview(webView)
+        webView.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            webView.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor),
+            webView.topAnchor.constraint(equalTo: contentHost.topAnchor),
+            webView.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor)
+        ])
+        webView.isHidden = true
+        return webView
     }
 
     func activate(_ tab: BrowserTab) {
         guard tabs.contains(where: { $0 === tab }) else { return }
+        let needsRestore = tab.isHibernated
         activeTab = tab
+        tab.markActivated()
+        if needsRestore {
+            attachWebView(for: tab)
+            tab.restoreAfterHibernation()
+        }
         for item in tabs {
-            item.webView.isHidden = (item !== tab)
+            let hidden = item !== tab
+            item.webView?.isHidden = hidden
+            item.setDormant(hidden)
         }
         renderTabsIfNeeded()
         updateChrome()
+        enforceLiveTabLimit()
         if window?.firstResponder is NSTextView { return }
         window?.makeFirstResponder(tab.webView)
     }
@@ -304,7 +336,7 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
         guard let index = tabs.firstIndex(where: { $0 === tab }) else { return }
         let wasActive = tab === activeTab
         tab.cleanup()
-        tab.webView.removeFromSuperview()
+        tab.webView?.removeFromSuperview()
         tabs.remove(at: index)
 
         if tabs.isEmpty {
@@ -402,11 +434,11 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
     }
 
     @objc func goBack() {
-        activeTab?.webView.goBack()
+        activeTab?.goBack()
     }
 
     @objc func goForward() {
-        activeTab?.webView.goForward()
+        activeTab?.goForward()
     }
 
     @objc func goHome() {
@@ -438,7 +470,7 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
     }
 
     @objc func zoomReset() {
-        activeTab?.webView.pageZoom = 1.0
+        activeTab?.webView?.pageZoom = 1.0
     }
 
     @objc func findInPage() {
@@ -451,8 +483,9 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
         alert.addButton(withTitle: "查找")
         alert.addButton(withTitle: "取消")
         alert.beginSheetModal(for: window) { response in
-            guard response == .alertFirstButtonReturn, !field.stringValue.isEmpty else { return }
-            tab.webView.find(field.stringValue, configuration: WKFindConfiguration()) { result in
+            guard response == .alertFirstButtonReturn, !field.stringValue.isEmpty,
+                  let webView = tab.webView else { return }
+            webView.find(field.stringValue, configuration: WKFindConfiguration()) { result in
                 if !result.matchFound {
                     NSSound.beep()
                 }
@@ -514,6 +547,7 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
     }
 
     @objc private func downloadFinished(_ note: Notification) {
+        enforceLiveTabLimit()
         if let url = note.object as? URL {
             showToast("已下载：\(url.lastPathComponent)")
         } else {
@@ -560,8 +594,8 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
             progressBar.setProgress(0)
             return
         }
-        backButton.isEnabled = tab.webView.canGoBack
-        forwardButton.isEnabled = tab.webView.canGoForward
+        backButton.isEnabled = tab.canGoBack
+        forwardButton.isEnabled = tab.canGoForward
         if omnibox.currentEditor() == nil {
             omnibox.stringValue = tab.displayURL
         }
@@ -591,7 +625,38 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
 
     func tabDidFinish(_ tab: BrowserTab) {
         scheduleSessionSave()
+        tab.setDormant(tab !== activeTab)
+        enforceLiveTabLimit()
         selfTestRunner?.tabDidFinish(tab)
+    }
+
+    // MARK: - 内存管理
+
+    private func setupMemoryManagement() {
+        guard liveTabLimit != Int.max else { return }
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        source.setEventHandler { [weak self] in
+            // 系统内存告警时仅保留当前标签，优先压低 WebContent 驻留数量
+            self?.enforceLiveTabLimit(target: 1)
+        }
+        source.resume()
+        memoryPressureSource = source
+    }
+
+    /// LRU + 存活上限；加载中或正在下载时暂缓，完成后会再次触发
+    private func enforceLiveTabLimit(target: Int? = nil) {
+        guard liveTabLimit != Int.max, DownloadManager.shared.activeDownloadCount == 0 else { return }
+        let limit = target ?? liveTabLimit
+        let alive = tabs.filter { $0.webView != nil }
+        // 正在休眠的页面已经视为即将释放，避免并发回调把它们重复计入而过度休眠
+        var remaining = alive.count - alive.filter { $0.isHibernating }.count
+        let candidates = alive.filter {
+            $0 !== activeTab && !$0.isLoading && !$0.isHibernating
+        }.sorted { $0.lastActiveAt < $1.lastActiveAt }
+        for tab in candidates where remaining > limit {
+            tab.hibernate()
+            remaining -= 1
+        }
     }
 
     // MARK: - 会话

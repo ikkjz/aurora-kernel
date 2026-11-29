@@ -1,56 +1,97 @@
 简体中文 | [English](README.en.md)
 
-# Aurora 内核
+# Aurora Browser & Kernel
 
-一个用纯 JavaScript 从零实现的浏览器内核，外加 macOS（WKWebView）与 Windows（WPF + WebView2）原生外壳。它不调用系统浏览器的排版引擎——HTML 解析、CSS 层叠、盒模型、布局、绘制全部自己实现，最终把页面逐帧画到一块 Canvas 上。
+Aurora 是一个面向学习、实验与工程验证的浏览器项目：既包含可运行的原生浏览器外壳，也包含一套从 HTML 解析、CSS 级联、盒树构建、布局到 Canvas 绘制的自研渲染内核。
 
-> 目标：把「浏览器内核」拆开、讲清楚、写明白。代码注释全部为中文，欢迎一起共建。
+它不是对系统浏览器 API 的简单封装，也不是要替代 Chromium。项目的目标是把浏览器内部那些通常看不见的步骤拆开，让每一条规则、每一个盒子和每一次绘制都能被阅读、测量和验证。
 
-## 特性
+> 当前包含 JavaScript 主实现、渐进迁移中的 C++/WebAssembly 计算内核，以及 macOS、iOS、Windows 原生外壳。代码注释以中文为主，欢迎共建。
 
-- **完整渲染流水线**：HTML 解析 → CSS 解析/选择器匹配 → 样式层叠与继承 → 盒树构建 → 布局 → Canvas 2D 绘制
-- **布局能力**：块级/行内/行内块、浮动与清除、Flex、Grid、表格、绝对/固定定位、滚动容器
-- **样式能力**：层叠与 `!important`、内联样式、继承、`em/rem/%/vw/vh` 等单位、`calc()/min()/max()/clamp()`、CSS 变量 `var()`、媒体查询、`::before/::after`、`@font-face`、渐变/阴影/圆角/裁剪
-- **站点脚本隔离执行**：脚本放在隐藏 iframe 沙箱里跑（`srcdoc` 优先，真实 URL 兜底），DOM 稳定后序列化回内核重新解析渲染，兼容依赖脚本动态建 DOM 的页面
-- **原生网络桥**：外壳用 `URLSession` 代理 `fetch`，绕开 WKWebView 的 CORS 限制
-- **可观测**：内置日志面板、DOM 树 / 样式面板、节点/盒/规则计数与样式/布局/绘制耗时统计
-- **可自检**：环境变量驱动的批处理自检与性能探针（见下文）
+## 核心能力
+
+- **完整渲染流水线**：HTML → DOM → CSS 规则 → 选择器匹配 → 样式级联与继承 → 盒树 → 布局 → Canvas 2D 绘制。
+- **布局能力**：块级、行内、行内块、浮动与清除、Flex、Grid、表格、绝对/固定定位、滚动容器。
+- **样式能力**：`!important`、内联样式、继承、CSS 变量、媒体查询、`calc()/min()/max()/clamp()`、`::before/::after`、`@font-face`、渐变、阴影、圆角与裁剪。
+- **站点脚本沙箱**：页面脚本在隐藏 iframe 中执行；DOM 稳定后序列化回内核，再重新解析和渲染。
+- **渐进首屏**：先绘制静态 HTML，再等待脚本结果，减少首屏等待。
+- **C++/WASM 渐进迁移**：CSS 解析、媒体查询、选择器、部分样式级联、布局与 Display List 等计算可下推到 WASM；能力缺失或校验失败时自动回退 JavaScript。
+- **原生网络桥**：通过原生网络层代理自研内核的 HTML、字体与资源请求，并为不同平台提供统一的资源桥接。
+- **可观测与可自检**：内置 DOM、样式、日志、节点/盒/规则计数，以及样式、布局、绘制耗时统计。
+
+## 多标签与内存管理
+
+macOS 外壳采用“共享 `WKProcessPool` + 多标签视图 + 后台休眠”的策略，避免每个标签无限持有独立网页资源。
+
+- 所有标签共享同一个 WebKit 进程池。
+- 默认最多保留 **7 个存活页面**：当前页加最近使用的 6 个后台页。
+- 超出上限后按 LRU 休眠最久未使用的后台标签。
+- 系统发出内存 warning/critical 时，进一步收缩到仅保留当前页。
+- 休眠前保存 URL、滚动位置、可恢复的导航历史和小尺寸缩略图，然后真正销毁 `WKWebView`。
+- 切回休眠标签时重新创建视图、加载地址并恢复滚动位置。
+- 正在加载或下载的页面会暂缓休眠，避免破坏导航和下载任务。
+- 尚未销毁的自研内核后台页也会进入低占用状态：释放全尺寸 Canvas、图片、布局结果和 Display List 缓存，激活时重新计算。
+
+### 50 标签实测
+
+测试页面：`aurora://kernel?page=lab`；测试方式：逐页打开 50 个标签，稳定后唤醒最早标签。
+
+| 阶段 | 存活页面 | 休眠页面 | 观察内存 |
+| --- | ---: | ---: | ---: |
+| 创建完成 | 7 | 43 | 约 502 MB |
+| 稳定后 | 7 | 43 | 约 500 MB |
+| 唤醒最早标签后 | 7 | 43 | 约 503 MB |
+
+内存数据采用“主进程 `phys_footprint` + WebKit 辅助进程 RSS”的自检观察口径，用于同机方案对比，不等同于统一口径的正式性能认证。真实网站的内存仍会随 DOM、图片、脚本和站点行为变化。
 
 ## 架构
 
-```
-index.html + css/app.css     外壳 UI（标签页、地址栏、开发者面板、起始页）
-js/app.js                    外壳逻辑：导航、收藏、天气、设置、面板
-js/engine.js                 引擎门面：加载流水线、沙箱、交互、命中测试、历史
-js/html-parser.js            HTML → DOM 树
-js/css-parser.js             CSS → 规则/声明
-js/selectors.js              选择器解析与匹配
-js/style.js                  样式层叠、继承、单位换算、简写展开
-js/layout.js                 盒树构建与布局（块/行内/浮动/Flex/Grid/表格/定位）
-js/paint.js                  Canvas 绘制
-macapp/main.swift            macOS 外壳（Cocoa + WebKit，原生 fetch/字体桥）
-macapp/build.sh              一键构建 .app
-winapp/MainWindow.xaml        Windows 外壳（WPF + WebView2，多标签与下载）
-winapp/BrowserTab.cs          标签页、本地协议映射与原生 fetch/字体桥
+```text
+index.html + css/app.css       Web 外壳 UI：起始页、工具、开发者面板
+js/app.js                      外壳逻辑、导航、设置与面板
+js/engine.js                   引擎门面：加载流水线、历史、交互、后台低占用
+js/html-parser.js              HTML 解析与 DOM 构建
+js/css-parser.js               CSS 规则、声明与单位解析
+js/selectors.js                选择器解析与匹配
+js/style.js                    样式级联、继承、简写与变量
+js/layout.js                   盒树与块/行内/Flex/Grid/表格/定位布局
+js/paint.js                    Canvas 绘制与 Display List 执行
+js/kernel.js                   JavaScript ↔ WASM ABI 桥接、校验与回退
+kernel/include/                C++ 内核数据结构与 ABI 契约
+kernel/src/                    C++ CSS、选择器、布局、Display List 实现
+kernel/build-wasm.sh           Zig/emsdk → 纯 WebAssembly 构建
+macapp/                        Cocoa + WKWebView 原生浏览器、多标签休眠
+iosapp/                        UIKit + WKWebView 外壳与包内资源加载
+winapp/                        WPF + WebView2 外壳、多标签与下载
+.github/workflows/             Windows CI 构建与安装包产物上传
 ```
 
-页面加载流水：
+### 页面加载流程
 
-1. 外壳 `fetch` 拿到 HTML
-2. **渐进首屏**：先解析静态 HTML 并立刻绘制一版，地址栏同步更新
-3. 脚本沙箱运行站点脚本，等 DOM 稳定后序列化回 HTML
-4. 用脚本结果重新解析、计算样式、布局、绘制，替换首屏
+1. 原生外壳或页面桥获取 HTML。
+2. 自研内核先解析静态 HTML，完成第一版样式、布局和绘制。
+3. 如果页面包含需要执行的脚本，则在沙箱中运行并等待 DOM 稳定。
+4. 序列化脚本执行后的 DOM，再由内核完成最终渲染。
+5. 图片、字体和外链样式异步就绪后合并刷新，避免重复整页重排。
+
+### JavaScript 与 C++/WASM 的关系
+
+项目采用渐进迁移，而不是一次性重写：JavaScript 始终是完整可运行的基线，C++/WASM 按模块接管适合下推的计算。WASM 加载失败、ABI 不匹配、导出缺失或某类布局尚不支持时，会回退到 JavaScript，不输出半成品结果。
+
+WASM 使用线性内存和扁平二进制契约传递数据，避免跨边界的大量对象复制；构建产物不依赖 WASI，也不需要 JavaScript 胶水运行时。
 
 ## 构建与运行
 
 ### macOS
 
-要求：macOS 11+，安装 Xcode Command Line Tools（提供 `xcrun swiftc`）。
+要求：macOS 11+、Xcode Command Line Tools。
 
 ```bash
-./macapp/build.sh          # 产出 dist/Aurora.app
+./macapp/build.sh
 open dist/Aurora.app
 ```
+
+构建脚本会优先尝试 Zig，其次尝试 emsdk 来生成 `assets/kernel.wasm`。如果两者都不存在，会跳过 WASM 构建，应用仍可使用 JavaScript 内核运行。
 
 ### Windows
 
@@ -61,43 +102,78 @@ dotnet publish winapp/Aurora.Windows.csproj -c Release -r win-x64 --self-contain
 .\dist\windows-x64\Aurora.exe
 ```
 
-推送到 `feature/windows-app` 或 `main` 时，GitHub Actions 会在 Windows Runner 上自动构建并上传 `Aurora-Windows-x64` 压缩包；也可以在仓库的 **Actions** 页面手动运行 **Windows Build**。
+推送到 `main` 或 `feature/windows-app` 且相关工作流监听路径发生变化时，GitHub Actions 会构建并上传 `Aurora-Windows-x64` 压缩包；也可以在 Actions 页面手动运行 **Windows Build**。
+
+### iOS
+
+```bash
+./iosapp/build.sh simulator   # 模拟器构建验证
+./iosapp/build.sh             # 生成未签名 IPA，侧载前仍需重签
+```
+
+iOS 当前主要用于外壳与内核链路验证；本轮多标签休眠和内存压力策略首先落地在 macOS。
 
 ## 自检与性能探针
 
+### 单页面自检
+
 ```bash
-# 打开一个网址，等页面稳定后打印统计并截图
 AURORA_SELFTEST=1 \
-AURORA_SELFTEST_URL=https://developer.mozilla.org/zh-CN/ \
+AURORA_SELFTEST_URL=https://example.com \
 AURORA_SELFTEST_WAIT=30 \
-AURORA_PROBE=/tmp/probe.js \
-AURORA_SNAPSHOT=/tmp/shot.png \
 ./dist/Aurora.app/Contents/MacOS/Aurora
 ```
 
-`AURORA_PROBE` 指向一段 JS，加载完成后在外壳里执行，返回值会打印成 `PROBE ...`。例如：
+可通过 `AURORA_PROBE=/tmp/probe.js` 注入统计脚本，通过 `AURORA_SNAPSHOT=/tmp/shot.png` 保存截图。
 
 ```js
 (function () {
   var e = AuroraApp.engine, s = e.getStats();
-  return 'load=' + s.load + ' firstPaint=' + s.firstPaint + ' sandbox=' + s.sandbox +
+  return 'load=' + s.load + ' firstPaint=' + s.firstPaint +
     ' style=' + s.style + ' layout=' + s.layout + ' paint=' + s.paint;
 })()
 ```
 
+### 50 标签内存压力自检
+
+```bash
+AURORA_SELFTEST=1 \
+AURORA_MEMORY_STRESS=50 \
+AURORA_SELFTEST_WAIT=8 \
+./dist/Aurora.app/Contents/MacOS/Aurora
+```
+
+自检会逐页创建标签、报告存活/休眠数量、记录内存，并在结束时唤醒最早标签。可通过 `AURORA_MEMORY_URL` 更换压力页面。
+
+### 内存策略调试开关
+
+```bash
+# 修改稳定存活页面上限，默认 7
+AURORA_LIVE_TABS=7 ./dist/Aurora.app/Contents/MacOS/Aurora
+
+# 自检时关闭休眠，用于基线对比
+AURORA_HIBERNATION=0 AURORA_SELFTEST=1 AURORA_MEMORY_STRESS=50 \
+./dist/Aurora.app/Contents/MacOS/Aurora
+
+# 输出导航和桥接调试日志
+AURORA_DEBUG=1 ./dist/Aurora.app/Contents/MacOS/Aurora
+```
+
 ## 已知限制
 
-- 沙箱里的 `localStorage` / `sessionStorage` / `document.cookie` 已按 origin 分区并持久化，但仍不是真实 HTTP Cookie（不随请求发送），也拿不到站点已有的登录态
-- 现代 CSS 尚未全覆盖（如 container queries、`@keyframes` 动画、部分 Grid 子特性）；`:has()`、`text-overflow: ellipsis`、`position: sticky`、`transition` 已支持
-- 没有多进程/多标签隔离，所有标签页共享同一个 Canvas 与主线程
-- Windows 外壳需要 WebView2 Runtime；macOS 与 Windows 的下载行为、菜单细节和窗口特效可能略有差异
+- 自研内核尚未覆盖全部现代 Web 标准，不能把它当作 Chromium 级兼容性的生产浏览器内核。
+- 真实网页的系统渲染路径仍受 WebKit/WebView2 管理，网页进程的最终内存由系统调度。
+- 休眠唤醒属于重新加载：会恢复地址、滚动和可恢复历史，但不会保留完整 DOM、表单输入、WASM 实例或页面脚本堆。
+- 沙箱存储不等同于真实 HTTP Cookie，不能读取用户已有网站的登录态。
+- 50 标签数据来自本机固定演示页，不代表所有重型网站都能保持同样数值。
+- macOS、iOS、Windows 的平台能力和菜单细节仍存在差异。
 
 ## 参与共建
 
-- 提 Issue 描述现象 + 复现网址 + 截图，最好附上 `getStats()` 数据
-- 提 PR 前请跑一次上面的自检，确认没有引入回归
-- 约定：代码注释用中文；**不要写站点特判/hack**，问题在内核层修；提交前保证 `index.html` 与 `js/*` 语法可解析
-- 优先方向：样式计算与布局的增量更新、更完整的 CSS 支持、动画与过渡、多标签隔离
+- Issue 建议包含：现象、复现网址、截图，以及 `getStats()` 输出。
+- PR 前请运行相关自检，确认渲染盒数、节点数和真实网页导航没有回归。
+- 代码注释使用中文；不要添加站点特判，优先在内核层解决问题。
+- 优先方向：增量样式与布局、更完整的 CSS 支持、跨平台统一休眠策略、更多真实站点兼容测试。
 
 路线图：[#1](https://github.com/ikkjz/aurora-kernel/issues/1) · 新手任务：[#2](https://github.com/ikkjz/aurora-kernel/issues/2)
 

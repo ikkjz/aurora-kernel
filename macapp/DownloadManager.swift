@@ -17,6 +17,9 @@ final class DownloadManager: NSObject {
     ]
 
     private var destinations: [ObjectIdentifier: URL] = [:]
+    private var activeDownloads: Set<ObjectIdentifier> = []
+    /// 有下载进行时暂停标签休眠，避免销毁发起下载的 WebView
+    var activeDownloadCount: Int { activeDownloads.count }
 
     static func isLikelyDownload(_ url: URL) -> Bool {
         likelyExtensions.contains(url.pathExtension.lowercased())
@@ -49,6 +52,7 @@ final class DownloadManager: NSObject {
 
     @available(macOS 11.3, *)
     func attach(_ download: WKDownload) {
+        activeDownloads.insert(ObjectIdentifier(download))
         download.delegate = self
     }
 
@@ -73,14 +77,18 @@ extension DownloadManager: WKDownloadDelegate {
     }
 
     func downloadDidFinish(_ download: WKDownload) {
-        let target = destinations.removeValue(forKey: ObjectIdentifier(download))
+        let id = ObjectIdentifier(download)
+        activeDownloads.remove(id)
+        let target = destinations.removeValue(forKey: id)
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: .auroraDownloadFinished, object: target)
         }
     }
 
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
-        destinations.removeValue(forKey: ObjectIdentifier(download))
+        let id = ObjectIdentifier(download)
+        activeDownloads.remove(id)
+        destinations.removeValue(forKey: id)
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: .auroraDownloadFinished, object: nil)
         }
