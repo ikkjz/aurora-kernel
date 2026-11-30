@@ -1,0 +1,2457 @@
+/* Aurora 内核 · 引擎门面：导航、样式/布局/绘制流水线、交互与命中测试 */
+(function (global) {
+  'use strict';
+
+  function clamp(v, min, max) { return Math.min(max, Math.max(min, v)); }
+
+  function setEquals(a, b) {
+    if (a.size !== b.size) return false;
+    let same = true;
+    a.forEach(function (v) { if (!b.has(v)) same = false; });
+    return same;
+  }
+
+  /* ---------------- CSS 过渡运行时 ---------------- */
+
+  const TRANSITION_SIDES = ['top', 'right', 'bottom', 'left'];
+
+  // transition: all 时参与过渡的可插值属性（与 paint/layout 实际使用的字段对齐）
+  const TRANSITION_ALL_KEYS = [
+    'opacity', 'backgroundColor', 'color', 'width', 'height', 'fontSize',
+    'top', 'right', 'bottom', 'left', 'translate.x', 'translate.y',
+    'margin.top', 'margin.right', 'margin.bottom', 'margin.left',
+    'padding.top', 'padding.right', 'padding.bottom', 'padding.left'
+  ];
+
+  // 影响布局的属性：动画过程中需要重排，其余只重绘
+  const TRANSITION_LAYOUT_KEYS = {
+    width: 1, height: 1, fontSize: 1, top: 1, right: 1, bottom: 1, left: 1,
+    'margin.top': 1, 'margin.right': 1, 'margin.bottom': 1, 'margin.left': 1,
+    'padding.top': 1, 'padding.right': 1, 'padding.bottom': 1, 'padding.left': 1
+  };
+
+  const TRANSITION_PROP_KEYS = {
+    'opacity': ['opacity'],
+    'color': ['color'],
+    'background-color': ['backgroundColor'],
+    'background': ['backgroundColor'],
+    'width': ['width'],
+    'height': ['height'],
+    'font-size': ['fontSize'],
+    'top': ['top'], 'right': ['right'], 'bottom': ['bottom'], 'left': ['left'],
+    'transform': ['translate.x', 'translate.y'],
+    'translate': ['translate.x', 'translate.y']
+  };
+
+  function transitionKeysFor(property) {
+    const p = String(property || '').trim().toLowerCase();
+    if (p === 'all' || p === '*') return TRANSITION_ALL_KEYS;
+    if (p === 'margin' || p === 'padding') {
+      return TRANSITION_SIDES.map(function (s) { return p + '.' + s; });
+    }
+    return TRANSITION_PROP_KEYS[p] || null;
+  }
+
+  // 支持 a.b 形式的嵌套取值（如 margin.top）
+  function transitionGet(style, key) {
+    if (key.indexOf('.') === -1) return style[key];
+    const parts = key.split('.');
+    let v = style;
+    for (let i = 0; i < parts.length; i++) {
+      if (v == null) return undefined;
+      v = v[parts[i]];
+    }
+    return v;
+  }
+
+  function transitionSet(style, key, value) {
+    if (key.indexOf('.') === -1) { style[key] = value; return; }
+    const parts = key.split('.');
+    let v = style;
+    for (let i = 0; i < parts.length - 1; i++) {
+      if (v[parts[i]] == null) v[parts[i]] = {};
+      v = v[parts[i]];
+    }
+    v[parts[parts.length - 1]] = value;
+  }
+
+  const TRANSITION_EASING = {
+    'ease': [0.25, 0.1, 0.25, 1],
+    'ease-in': [0.42, 0, 1, 1],
+    'ease-out': [0, 0, 0.58, 1],
+    'ease-in-out': [0.42, 0, 0.58, 1]
+  };
+
+  // 三次贝塞尔缓动：牛顿迭代解 x(u)=t，再取 y(u)
+  function transitionEase(name, t) {
+    if (t <= 0) return 0;
+    if (t >= 1) return 1;
+    const key = String(name || 'ease').trim().toLowerCase();
+    if (key === 'linear' || key === 'step-start' || key === 'step-end') return t;
+    let pts = TRANSITION_EASING[key];
+    if (pts === undefined) {
+      const m = key.match(/^cubic-bezier\(([^)]+)\)$/);
+      if (m) {
+        const arr = m[1].split(',').map(parseFloat);
+        if (arr.length === 4 && arr.every(isFinite)) pts = arr;
+      }
+    }
+    if (!pts) return t;
+    const x1 = pts[0], y1 = pts[1], x2 = pts[2], y2 = pts[3];
+    function bez(a, b, u) { return 3 * a * u * (1 - u) * (1 - u) + 3 * b * u * u * (1 - u) + u * u * u; }
+    function dBez(a, b, u) { return 3 * a * (1 - 4 * u + 3 * u * u) + 3 * b * (2 * u - 3 * u * u) + 3 * u * u; }
+    let u = t;
+    for (let i = 0; i < 8; i++) {
+      const x = bez(x1, x2, u) - t;
+      const d = dBez(x1, x2, u);
+      if (Math.abs(x) < 1e-5 || Math.abs(d) < 1e-6) break;
+      u -= x / d;
+      if (u < 0) u = 0;
+      if (u > 1) u = 1;
+    }
+    return bez(y1, y2, u);
+  }
+
+  function transitionColor(value) {
+    if (typeof value !== 'string') return null;
+    const v = value.trim().toLowerCase();
+    if (v === 'transparent') return [0, 0, 0, 0];
+    const m = v.match(/^rgba?\(([^)]+)\)$/);
+    if (!m) return null;
+    const parts = m[1].split(/[\s,\/]+/).filter(Boolean);
+    if (parts.length < 3) return null;
+    const n = parts.map(parseFloat);
+    if (n.some(function (x) { return !isFinite(x); })) return null;
+    return [n[0], n[1], n[2], parts[3] != null ? n[3] : 1];
+  }
+
+  function transitionColorCss(c) {
+    return 'rgba(' + Math.round(c[0]) + ',' + Math.round(c[1]) + ',' + Math.round(c[2]) + ',' +
+      (Math.round(c[3] * 1000) / 1000) + ')';
+  }
+
+  // 仅支持 px 数值与纯数字；百分比/auto 等无法安全插值
+  function transitionLength(value) {
+    const m = String(value == null ? '' : value).trim().match(/^(-?(?:\d+|\d*\.\d+))(px)?$/);
+    if (!m) return null;
+    return parseFloat(m[1]);
+  }
+
+  function transitionInterpolable(a, b) {
+    if (typeof a === 'number' || typeof b === 'number') {
+      return typeof a === 'number' && typeof b === 'number';
+    }
+    const ca = transitionColor(a);
+    const cb = transitionColor(b);
+    if (ca && cb) return true;
+    return transitionLength(a) != null && transitionLength(b) != null;
+  }
+
+  function transitionMix(a, b, p) {
+    if (typeof a === 'number' && typeof b === 'number') return a + (b - a) * p;
+    const ca = transitionColor(a);
+    const cb = transitionColor(b);
+    if (ca && cb) {
+      return transitionColorCss([0, 1, 2, 3].map(function (i) { return ca[i] + (cb[i] - ca[i]) * p; }));
+    }
+    const la = transitionLength(a);
+    const lb = transitionLength(b);
+    if (la != null && lb != null) {
+      return (Math.round((la + (lb - la) * p) * 100) / 100) + 'px';
+    }
+    return p < 0.5 ? a : b;
+  }
+
+  function transitionValueAt(anim, now) {
+    if (now <= anim.start) return anim.from;
+    const p = Math.min(1, (now - anim.start) / anim.dur);
+    return transitionMix(anim.from, anim.to, transitionEase(anim.easing, p));
+  }
+
+  class Engine {
+    constructor(canvas, overlay, options) {
+      this.canvas = canvas;
+      this.ctx = canvas.getContext('2d');
+      this.overlay = overlay;
+      this.octx = overlay.getContext('2d');
+      this.measureCanvas = document.createElement('canvas');
+      this.measureCtx = this.measureCanvas.getContext('2d');
+
+      this.viewport = { width: 1200, height: 800 };
+      this.dpr = window.devicePixelRatio || 1;
+      this.images = new Map();
+      this.perf = new global.Aurora.Perf.Governor();
+      this.docGen = 0;
+      this._paintGen = 0;
+      this._paintSeq = 0;
+      this._paintRAF = null;
+      this._paintIdleResolvers = [];
+      this._active = true;
+      this._wheelRAF = null;
+      this._lastTransitionTick = 0;
+      this._paintCount = 0;
+
+      this.doc = null;
+      this.sheets = [];
+      this.layoutResult = null;
+      this.styleResult = null;
+      this.source = '';
+      this.url = 'about:start';
+      this.title = '起始页';
+      this.baseURL = location.href;
+
+      this.scrollX = 0;
+      this.scrollY = 0;
+      this.state = { hover: new Set(), focus: null, active: null };
+      this.focusElement = null;
+      this.caretVisible = true;
+      this.caretTimer = null;
+
+      this.history = [];
+      this.historyIndex = -1;
+
+      this.selectedElement = null;
+      this.logs = [];
+      this.stats = { parse: 0, style: 0, layout: 0, paint: 0, nodes: 0, boxes: 0, rules: 0, sandbox: 0, load: 0, htmlParse: 0, sheets: 0, docStyles: 0 };
+      // 计算后端：js 为纯 JS 实现；C++/WASM 迁移完成后切换为 wasm
+      this.backend = 'js';
+      this.wasmStatus = 'idle';
+      // P3：是否走 C++ display list 绘制。默认关（纯 JS 绘制）；探针可开启做逐像素对照。
+      this.useKernelPaint = false;
+      // P4-1：是否走 C++ 样式级联。默认关（纯 JS 级联）；探针可开启做逐属性对照。
+      this.useKernelStyle = false;
+      // display list 缓存：{ styleResult, layoutResult, ops }，仅静态/滚动等不变结构的重绘命中
+      this._dlCache = null;
+      this._refreshScheduled = false;
+      this._hoverElement = null;
+      this._fonts = new Set();
+      this._fontKeys = new Set();
+      this._sandboxBusy = false;
+      // 过渡运行时状态：presented 记录当前视觉值（动画中的值），anims 记录进行中的动画
+      this._transitionPresented = new Map();
+      this._transitionAnims = new Map();
+      this._transitionRAF = null;
+      this.jsEnabled = true;
+
+      this.onUpdate = options && options.onUpdate || function () {};
+      this.onLog = options && options.onLog || function () {};
+
+      // 沙箱存储桥：页面脚本的 localStorage / sessionStorage / cookie 按 origin 落到宿主存储
+      this._sandboxIframe = null;
+      this._sandboxOrigin = null;
+      // 标签关闭后置为 true：rAF / 定时器 / 消息回调据此直接返回，避免操作已销毁的画布
+      this._destroyed = false;
+      this._dormant = false;
+      if (typeof window !== 'undefined' && window.addEventListener) {
+        const self = this;
+        this._messageListener = function (ev) {
+          if (self._destroyed) return;
+          if (!self._sandboxIframe || ev.source !== self._sandboxIframe.contentWindow) return;
+          const d = ev.data;
+          if (!d || d.__auroraStorage !== 1 || !self._sandboxOrigin) return;
+          self.saveOriginValue(self._sandboxOrigin, d.kind, d.key, d.value);
+        };
+        window.addEventListener('message', this._messageListener);
+      }
+
+      // 沙箱内的 fetch 代理回父页面（父页面的 fetch 已被原生桥接管）
+      if (typeof window !== 'undefined' && !window.__auroraProxyFetch) {
+        window.__auroraProxyFetch = function (input, init) {
+          return window.fetch(input, init);
+        };
+      }
+
+      this.setupCanvas();
+      this.bindEvents();
+      this.probeWasmBackend();
+    }
+
+    /**
+     * 探测 C++/WASM 内核是否可用。
+     * 只更新状态，不改变当前渲染路径；加载失败时保持纯 JS，页面行为不变。
+     */
+    probeWasmBackend() {
+      const bridge = typeof global !== 'undefined' ? global.AuroraKernel : null;
+      if (!bridge || typeof bridge.load !== 'function') {
+        this.wasmStatus = 'unavailable';
+        return;
+      }
+      const self = this;
+      bridge.load().then(function (state) {
+        if (self._destroyed) return;
+        self.wasmStatus = state.status;
+        // 仅当 C++ 布局真正实现后才切换后端，避免出现「声称 wasm 实际仍走 JS」
+        if (state.status === 'ready' && state.layoutReady) {
+          self.backend = 'wasm';
+        }
+        self.log('info', '内核后端：' + self.backend +
+          (state.version ? '（wasm ABI ' + state.version + '）' : ''));
+      });
+    }
+
+    setJavaScriptEnabled(on) {
+      this.jsEnabled = !!on;
+      this.log('info', '站点脚本执行：' + (this.jsEnabled ? '已启用' : '已关闭'));
+    }
+
+    /* ---------------- 画布 ---------------- */
+
+    setupCanvas() {
+      const dpr = Math.max(1, Math.min(window.devicePixelRatio || 1, this.perf.quality.dpr));
+      this.dpr = dpr;
+      const w = this.viewport.width;
+      const h = this.viewport.height;
+      [this.canvas, this.overlay].forEach(function (c) {
+        c.width = Math.round(w * dpr);
+        c.height = Math.round(h * dpr);
+        c.style.width = w + 'px';
+        c.style.height = h + 'px';
+      });
+      this.overlay.style.pointerEvents = 'none';
+    }
+
+    setViewport(width, height) {
+      const nextWidth = Math.round(width);
+      const nextHeight = Math.round(height);
+      const changed = this.viewport.width !== nextWidth || this.viewport.height !== nextHeight;
+      if (!changed) return;
+      const oldH = this.viewport.height;
+      const ratioY = oldH ? this.scrollY / Math.max(1, this.docHeight || oldH) : 0;
+      this.viewport.width = nextWidth;
+      this.viewport.height = nextHeight;
+      global.Aurora.Paint.clearMeasureCache();
+      if (this._dormant) return;
+      this.setupCanvas();
+      if (this.doc) this.refresh({ scrollRatio: ratioY });
+    }
+
+    setViewportWidth(width) {
+      this.setViewport(width, this.viewport.height);
+    }
+
+    /** 后台标签仅保留文档与交互状态，释放像素画布、图片、布局结果和绘制缓存 */
+    setDormant(on) {
+      const dormant = !!on;
+      if (this._destroyed || this._dormant === dormant) return;
+      this._dormant = dormant;
+      if (dormant) {
+        this.setActive(false);
+        this._suppressRefresh = false;
+        this._dlCache = null;
+        this.layoutResult = null;
+        this.styleResult = null;
+        this.resetTransitions();
+        this.stopCaretBlink();
+        if (this._relayoutTimer) clearTimeout(this._relayoutTimer);
+        this._relayoutTimer = null;
+        this._relayoutScheduled = false;
+        this.images.forEach(function (img) { img.onload = null; img.onerror = null; });
+        this.images = new Map();
+        global.Aurora.Paint.clearMeasureCache();
+        [this.canvas, this.overlay, this.measureCanvas].forEach(function (c) {
+          c.width = 1;
+          c.height = 1;
+        });
+      } else {
+        this.setupCanvas();
+        this.setActive(true);
+        if (this.doc) {
+          this.refresh();
+          this.preloadImages();
+        }
+      }
+    }
+
+    maxScrollY() {
+      if (!this.layoutResult) return 0;
+      return Math.max(0, this.layoutResult.docHeight - this.viewport.height);
+    }
+
+    /* ---------------- 日志 / 更新 ---------------- */
+
+    log(level, message) {
+      const entry = { time: new Date(), level: level, message: message };
+      this.logs.push(entry);
+      if (this.logs.length > 200) this.logs.shift();
+      this.onLog(entry);
+    }
+
+    emitUpdate(light) {
+      if (this._destroyed) return;
+      this.onUpdate(this, light ? { light: true } : null);
+    }
+
+    /* ---------------- 加载 ---------------- */
+
+    async load(html, url, options) {
+      const opts = options || {};
+      const t0 = performance.now();
+      const base = /^https?:/i.test(url) ? url : location.href;
+      // 轻量时间线：排查首屏/沙箱耗时的顺序问题（探针可读）
+      this._progTrace = [];
+      const self0 = this;
+      this._progMark = function (name) {
+        self0._progTrace.push(name + ':' + Math.round(performance.now() - t0));
+      };
+      this.stats.firstPaint = 0;
+
+      // 站点脚本沙箱要等 DOM 稳定（通常 1~3s），期间可先并行预取外链样式表，
+      // 让网络耗时与沙箱等待重叠，显著缩短首屏时间
+      this.prefetchStylesheets(html, base);
+
+      let sandboxWait = 0;
+
+      if (!opts._sandboxed && this.shouldExecuteScripts(url, html)) {
+        // 渐进首屏：先把静态 HTML 画出来，再跑脚本沙箱。
+        // 两者串行而非并行——并行时首屏渲染的长任务会把沙箱的"静默检测"误判为
+        // DOM 已稳定（实测百度只序列化出 31 个节点），还会互相拖慢到 2 倍耗时
+        const firstPaintT0 = performance.now();
+        await this.applyDocument(html, url, {
+          pushHistory: false,
+          light: true,
+          sheetsTimeout: 600
+        });
+        this.stats.firstPaint = performance.now() - firstPaintT0;
+        this._progMark('static-end');
+
+        // 静态版即将被脚本结果替换：这期间收到的样式/字体/图片回调不必再整页重绘，
+        // 否则每次回调都要占用主线程几百毫秒，还会拖慢沙箱的稳定性判断
+        this._suppressRefresh = true;
+
+        const sandboxT0 = performance.now();
+        this._progMark('sandbox-start');
+        const rendered = await this.executeInSandbox(html, url);
+        sandboxWait = performance.now() - sandboxT0;
+        this._progMark('sandbox-end');
+        if (rendered && rendered.html) html = rendered.html;
+      }
+
+      await this.applyDocument(html, url, { pushHistory: opts.pushHistory });
+      this._progMark('final-end');
+      this.stats.sandbox = sandboxWait;
+      this.stats.load = performance.now() - t0;
+    }
+
+    /** 应用一份 HTML：解析 → 样式 → 布局 → 绘制 → 通知外壳 */
+    async applyDocument(html, url, options) {
+      const opts = options || {};
+      const t0 = performance.now();
+      // 标签已关闭：放弃后续解析/布局，避免操作已销毁的画布
+      if (this._destroyed) return;
+      this._suppressRefresh = false;
+
+      this.source = html;
+      this.url = url;
+      this.baseURL = /^https?:/i.test(url) ? url : location.href;
+      // 文档代次：渐进渲染时旧文档迟到的样式回调不应写入新文档
+      this._docGen = (this._docGen || 0) + 1;
+      this.docGen = this._docGen;
+      this.cancelProgressivePaint();
+      const htmlT0 = performance.now();
+      this.doc = global.Aurora.HTML.parse(html);
+      this.stats.htmlParse = performance.now() - htmlT0;
+      this.sheets = [];
+      this._forcedReveal = false;
+      this._pendingSheets = 0;
+      this.scrollX = 0;
+      this.scrollY = 0;
+      this.state = { hover: new Set(), focus: null, active: null };
+      this.focusElement = null;
+      this.selectedElement = null;
+      this.stopCaretBlink();
+      this.resetTransitions();
+
+      const docStylesT0 = performance.now();
+      this.collectDocumentStyles();
+      this.stats.docStyles = performance.now() - docStylesT0;
+      this.stats.parse = performance.now() - t0;
+      this.stats.nodes = this.countNodes(this.doc);
+
+      // 与浏览器一致：先拿到外链样式再首次布局，避免首屏无样式
+      const links = this.collectStylesheetLinks();
+      const sheetT0 = performance.now();
+      if (links.length) await this.loadExternalSheets(links, opts.sheetsTimeout);
+      this.stats.sheets = performance.now() - sheetT0;
+
+      this.title = this.extractTitle();
+      this.refresh();
+
+      this.preloadImages();
+
+      if (opts.pushHistory !== false) this.pushHistory();
+
+      this.updateAddress();
+      this.emitUpdate(opts.light);
+    }
+
+    /* ---------------- 站点脚本沙箱 ---------------- */
+
+    shouldExecuteScripts(url, html) {
+      if (!this.jsEnabled) return false;
+      if (typeof document === 'undefined' || !document.body) return false;
+      if (!/^https?:\/\//i.test(String(url || ''))) return false;
+      return /<script[\s>]/i.test(String(html || ''));
+    }
+
+    /**
+     * 优先用 srcdoc 沙箱执行站点脚本：HTML 已在手，无需二次导航，
+     * 一般 1.5~2s 就能产出稳定 DOM；而真实 URL iframe 要重新 DNS/TLS 取页
+     * （冷启动实测 2.4s 以上），且大量站点带 X-Frame-Options / CSP 根本嵌不进去。
+     * 仅当 srcdoc 没产出有效 DOM 时，再回退到真实 URL iframe 换取正确的 origin。
+     */
+    executeInSandbox(html, url) {
+      if (this._sandboxBusy) return Promise.resolve(null);
+      this._sandboxBusy = true;
+      const self = this;
+      this.stats.sandboxMode = 'srcdoc';
+      return this.executeInSrcdocSandbox(html, url).then(function (result) {
+        if (result && result.html && result.html.length > 400) {
+          self.log('info', '脚本沙箱渲染完成：' + result.html.length + ' 字节');
+          return result;
+        }
+        self.stats.sandboxMode = 'url';
+        return self.executeUrlSandbox(url).then(function (urlResult) {
+          if (urlResult && urlResult.html && urlResult.html.length > 400) return urlResult;
+          return result || null;
+        }, function () { return result || null; });
+      });
+    }
+
+    /** 真实 URL iframe：由 WebKit 执行站点脚本，再用 postMessage 取回序列化 DOM */
+    executeUrlSandbox(url) {
+      const self = this;
+      return new Promise(function (resolve) {
+        let iframe = null;
+        let finished = false;
+        let hardTimer = null;
+        let pollTimer = null;
+        let noResponseTimer = null;
+        let lastLen = -1;
+        let lastHtml = '';
+        let lastTitle = '';
+        let stable = 0;
+        const started = performance.now();
+        const token = 'sd' + Math.random().toString(36).slice(2);
+        const mark = function (name) { if (self._progMark) self._progMark('url.' + name); };
+
+        function cleanup() {
+          window.removeEventListener('message', onMessage);
+          if (hardTimer) clearTimeout(hardTimer);
+          if (pollTimer) clearTimeout(pollTimer);
+          if (noResponseTimer) clearTimeout(noResponseTimer);
+          try { if (iframe && iframe.parentNode) iframe.parentNode.removeChild(iframe); } catch (e) { /* ignore */ }
+          if (self._sandboxCleanup === cleanup) self._sandboxCleanup = null;
+        }
+        // 标签关闭时由 destroy() 调用，立即停掉沙箱轮询与 iframe
+        self._sandboxCleanup = cleanup;
+        function done(result) {
+          if (finished) return;
+          finished = true;
+          mark(result ? 'resolve-ok' : 'resolve-null');
+          cleanup();
+          resolve(result);
+        }
+        function onMessage(e) {
+          const d = e.data;
+          if (!d || d.type !== 'aurora-dom-result' || d.id !== token) return;
+          if (!d.html || d.html.length <= 200) return;
+          const len = d.html.length;
+          if (lastLen >= 0 && Math.abs(len - lastLen) < Math.max(80, len * 0.02)) stable++;
+          else stable = 0;
+          lastLen = len;
+          lastHtml = d.html;
+          lastTitle = d.title || '';
+          mark('msg');
+          // DOM 连续两次长度接近，且已运行一段时间，视为稳定
+          if ((stable >= 1 && performance.now() - started > 1200) || performance.now() - started > 7000) {
+            done({ html: d.html, title: lastTitle });
+          }
+        }
+        window.addEventListener('message', onMessage);
+
+        try {
+          iframe = document.createElement('iframe');
+          iframe.setAttribute('aria-hidden', 'true');
+          iframe.style.cssText =
+            'position:fixed;left:-16000px;top:0;width:1280px;height:900px;border:0;opacity:0;pointer-events:none;z-index:-1;';
+          iframe.src = url;
+          document.body.appendChild(iframe);
+          mark('iframe');
+        } catch (e) {
+          done(null);
+          return;
+        }
+
+        iframe.addEventListener('load', function () {
+          // load 可能被图片等子资源拖到 1s 之后，这里只补一次即时采样；
+          // 实际轮询从 iframe 创建就开始，避免干等 load 事件
+          request();
+        });
+
+        // 若站点被 X-Frame-Options / CSP frame-ancestors 拦截，则永远收不到回包。
+        // 冷启动下正常站点首次回包也可能要 2s 以上（DNS/TLS + 站点脚本启动），
+        // 因此窗口给到 2.6s，兼顾「被拦截站点」与「慢站点」
+        noResponseTimer = setTimeout(function () {
+          if (lastLen < 0) { mark('no-response'); done(null); }
+        }, 2600);
+
+        // 从创建开始按节奏采样：DOM 连续两次长度接近且已运行一段时间即完成
+        const delays = [400, 500, 500, 600, 400, 400, 400, 400, 500, 600];
+        let requestIndex = 0;
+        function request() {
+          if (finished) return;
+          try {
+            iframe.contentWindow.postMessage({ type: 'aurora-serialize-dom', id: token }, '*');
+          } catch (e) { /* ignore */ }
+          requestIndex++;
+          if (requestIndex < delays.length && !finished) {
+            pollTimer = setTimeout(request, delays[requestIndex - 1]);
+          }
+        }
+        pollTimer = setTimeout(request, delays[0]);
+
+        // 页面可能被 X-Frame-Options / CSP 拦截，或者一直不触发 load
+        hardTimer = setTimeout(function () {
+          done(lastHtml ? { html: lastHtml, title: lastTitle } : null);
+        }, 8000);
+      });
+    }
+
+    /** 回退方案：同源 srcdoc 沙箱（无正确 origin，但可在无法 iframe 嵌入时仍执行脚本） */
+    executeInSrcdocSandbox(html, url) {
+      const self = this;
+      return new Promise(function (resolve) {
+        let iframe = null;
+        let finished = false;
+        let hardTimer = null;
+        let pollTimer = null;
+        let observer = null;
+        let lastMutation = 0;
+        let started = performance.now();
+
+        // 标签关闭时由 destroy() 调用，停掉 srcdoc 沙箱的定时器与观察器
+        const cleanup = function () {
+          if (hardTimer) clearTimeout(hardTimer);
+          if (pollTimer) clearTimeout(pollTimer);
+          try { if (observer) observer.disconnect(); } catch (e) { /* ignore */ }
+          try { if (iframe && iframe.parentNode) iframe.parentNode.removeChild(iframe); } catch (e) { /* ignore */ }
+          if (self._sandboxCleanup === cleanup) self._sandboxCleanup = null;
+        };
+        self._sandboxCleanup = cleanup;
+
+        function done(ok) {
+          if (finished) return;
+          finished = true;
+          self._sandboxBusy = false;
+          if (hardTimer) clearTimeout(hardTimer);
+          if (pollTimer) clearTimeout(pollTimer);
+          try { if (observer) observer.disconnect(); } catch (e) { /* ignore */ }
+          let result = null;
+          if (ok && iframe && iframe.contentDocument) {
+            const bd = iframe.contentDocument.body;
+            // 空 body 视为沙箱未产出（脚本报错/被拦截），交给 URL 沙箱兜底
+            const meaningful = bd && (bd.childElementCount > 0 ||
+              String(bd.textContent || '').trim().length > 40);
+            if (meaningful) {
+              try {
+                result = self.serializeSandboxDocument(iframe.contentDocument, url);
+              } catch (e) {
+                self.log('warn', '脚本沙箱序列化失败: ' + e.message);
+                result = null;
+              }
+            }
+          }
+          try { if (iframe && iframe.parentNode) iframe.parentNode.removeChild(iframe); } catch (e) { /* ignore */ }
+          if (self._sandboxIframe === iframe) {
+            self._sandboxIframe = null;
+            self._sandboxOrigin = null;
+          }
+          if (self._sandboxCleanup === cleanup) self._sandboxCleanup = null;
+          if (result) self.log('info', '脚本沙箱渲染完成：' + result.html.length + ' 字节');
+          else self.log('warn', '脚本沙箱未产出结果，回退到静态 HTML');
+          resolve(result);
+        }
+
+        try {
+          iframe = document.createElement('iframe');
+          // allow-same-origin 让父页面可以读取并序列化脚本执行后的 DOM
+          iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-popups');
+          iframe.setAttribute('aria-hidden', 'true');
+          iframe.style.cssText =
+            'position:fixed;left:-16000px;top:0;width:1280px;height:900px;border:0;opacity:0;pointer-events:none;z-index:-1;';
+          document.body.appendChild(iframe);
+        } catch (e) {
+          self._sandboxBusy = false;
+          resolve(null);
+          return;
+        }
+
+        const win = iframe.contentWindow;
+        const doc = iframe.contentDocument;
+        if (!win || !doc) { done(false); return; }
+
+        // 记录本次沙箱的 origin 与 iframe，用于接收存储写回
+        const sandboxOrigin = self.storageOrigin(url);
+        self._sandboxIframe = iframe;
+        self._sandboxOrigin = sandboxOrigin;
+        const storageSeed = self.readOriginStore(sandboxOrigin);
+
+        // 目标文档的相对地址解析到目标站点；fetch 代理回父页面原生桥
+        try {
+          win.fetch = function (input, init) {
+            let target = typeof input === 'string' ? input : (input && input.url) || String(input);
+            try { target = new URL(target, url).href; } catch (e) { /* ignore */ }
+            return window.__auroraProxyFetch(target, init);
+          };
+        } catch (e) { /* ignore */ }
+
+        const prepared = self.prepareSandboxHTML(html, url, storageSeed);
+        try {
+          doc.open();
+          doc.write(prepared);
+          doc.close();
+        } catch (e) {
+          self.log('warn', '脚本沙箱写入失败: ' + e.message);
+          done(false);
+          return;
+        }
+
+        // 从写入开始就观察 DOM 变化；不等待 readyState=complete，
+        // 否则图片/广告等子资源会把首屏拖慢数秒。DOM 静默 700ms 且已运行 1.2s 即视为稳定
+        hardTimer = setTimeout(function () { done(true); }, 7000);
+        lastMutation = performance.now();
+
+        function startObserve() {
+          const d = iframe.contentDocument;
+          if (!d || observer || !d.documentElement) return;
+          try {
+            const Ctor = iframe.contentWindow.MutationObserver;
+            observer = new Ctor(function () { lastMutation = performance.now(); });
+            // 只观察结构变化：样式/属性动画造成的噪声不应拖慢首屏
+            observer.observe(d.documentElement, {
+              childList: true, subtree: true
+            });
+          } catch (e) { /* ignore */ }
+        }
+
+        let lastTick = performance.now();
+        function poll() {
+          if (finished) return;
+          const d = iframe.contentDocument;
+          if (!d) return done(false);
+          if (!observer) startObserve();
+          const now = performance.now();
+          // 主线程被长任务占用时（首屏渲染、图片解码等），轮询空档会被误当成
+          // "DOM 静默"而提前序列化半成品；这里把被阻塞的时间从静默计时中剔除
+          const gap = now - lastTick;
+          lastTick = now;
+          if (gap > 400) lastMutation = now;
+          // 静默 500ms 即视为稳定；带轮播/定时刷新的页面永远不会静默，
+          // 因此再加一个 2.2s 上限（首屏内容通常早已就绪，剩余多是无意义的动画重绘）
+          if ((now - lastMutation > 500 && now - started > 1000) || now - started > 2200) {
+            return done(true);
+          }
+          pollTimer = setTimeout(poll, 150);
+        }
+        pollTimer = setTimeout(poll, 150);
+      });
+    }
+
+    /** 为沙箱文档准备 HTML：注入 base、fetch 代理、按 origin 隔离的存储，剥离 CSP / SRI / crossorigin */
+    prepareSandboxHTML(html, url, storageSeed) {
+      let out = String(html || '');
+      out = out.replace(/<meta[^>]+http-equiv\s*=\s*["']?content-security-policy["']?[^>]*>/gi, '');
+      out = out.replace(/\s(?:integrity|nonce)\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+      out = out.replace(/\scrossorigin(?:\s*=\s*("[^"]*"|'[^']*'|[^\s>]+))?/gi, '');
+
+      const attr = String(url).replace(/[&"]/g, function (c) { return c === '&' ? '&amp;' : '&quot;'; });
+      const baseTag = '<base href="' + attr + '">';
+      // 按 origin 隔离的 localStorage / sessionStorage / cookie：页面读的是本次快照，
+      // 写操作通过 postMessage 回传宿主存储，避免所有站点在 srcdoc 沙箱里共用同一份存储
+      const origin = this.storageOrigin(url);
+      const shim = this.sandboxStorageShim(storageSeed || this.readOriginStore(origin), origin);
+      const patch = '<script>(function(){var base=document.baseURI||' + JSON.stringify(url) + ';' +
+        'window.fetch=function(i,n){var u=typeof i==="string"?i:(i&&i.url)||String(i);' +
+        'try{u=new URL(u,base).href;}catch(e){}return parent.__auroraProxyFetch(u,n);};' +
+        '})();<\/script>';
+
+      if (/<head[^>]*>/i.test(out)) {
+        out = out.replace(/<head[^>]*>/i, function (m) { return m + baseTag + shim + patch; });
+      } else if (/<html[^>]*>/i.test(out)) {
+        out = out.replace(/<html[^>]*>/i, function (m) { return m + '<head>' + baseTag + shim + patch + '</head>'; });
+      } else {
+        out = baseTag + shim + patch + out;
+      }
+      return out;
+    }
+
+    /* ---------------- 沙箱按 origin 隔离的存储 ---------------- */
+
+    storageOrigin(url) {
+      try { return new URL(String(url), this.baseURL || location.href).origin; }
+      catch (e) { return 'null'; }
+    }
+
+    /** 宿主存储（外壳页面的 localStorage）；不可用时返回 null，退化为内存态 */
+    hostStorage() {
+      if (this.__hostStorage !== undefined) return this.__hostStorage;
+      let st = null;
+      try {
+        const probe = '__aurora_probe__';
+        window.localStorage.setItem(probe, '1');
+        window.localStorage.removeItem(probe);
+        st = window.localStorage;
+      } catch (e) {
+        st = null;
+      }
+      this.__hostStorage = st;
+      return st;
+    }
+
+    /** 读取某个 origin 下已持久化的存储快照 */
+    readOriginStore(origin) {
+      const out = { ls: {}, ss: {}, cookie: '' };
+      const st = this.hostStorage();
+      if (!st || !origin) return out;
+      const prefix = 'aurora.origin.' + origin + '.';
+      try {
+        const keys = [];
+        for (let i = 0; i < st.length; i++) keys.push(st.key(i));
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i];
+          if (!k || k.indexOf(prefix) !== 0) continue;
+          const rest = k.slice(prefix.length);
+          const v = st.getItem(k);
+          if (rest === 'cookie') out.cookie = v || '';
+          else if (rest.indexOf('ls.') === 0) out.ls[rest.slice(3)] = v;
+          else if (rest.indexOf('ss.') === 0) out.ss[rest.slice(3)] = v;
+        }
+      } catch (e) { /* ignore */ }
+      return out;
+    }
+
+    /** 把沙箱里的存储写入落到宿主存储（按 origin 前缀隔离） */
+    saveOriginValue(origin, kind, key, value) {
+      const st = this.hostStorage();
+      if (!st || !origin) return;
+      const prefix = 'aurora.origin.' + origin + '.';
+      try {
+        if (kind === 'cookie') {
+          if (value) st.setItem(prefix + 'cookie', String(value));
+          else st.removeItem(prefix + 'cookie');
+        } else if (kind === 'ls' || kind === 'ss') {
+          if (value == null) st.removeItem(prefix + kind + '.' + key);
+          else st.setItem(prefix + kind + '.' + key, String(value));
+        }
+      } catch (e) { /* 配额不足等忽略 */ }
+    }
+
+    /**
+     * 沙箱内存储 shim：用本 origin 的快照初始化内存表，读写语义与 Storage 一致；
+     * 写操作 fire-and-forget 回传宿主存储，因此同步读立即生效、跨页面加载可持久化。
+     * cookie 同时提供 document.cookie 的 getter/setter（不参与真实 HTTP 请求）。
+     */
+    sandboxStorageShim(seed, origin) {
+      const data = JSON.stringify({
+        origin: origin,
+        ls: seed && seed.ls || {},
+        ss: seed && seed.ss || {},
+        cookie: seed && seed.cookie || ''
+      });
+      const code = [
+        '(function(){',
+        'var D=' + data + ';',
+        'function post(kind,key,value){try{parent.postMessage({__auroraStorage:1,kind:kind,key:key,value:value},"*");}catch(e){}}',
+        'function mkStorage(kind,init){',
+        'var m={};for(var k in init){if(Object.prototype.hasOwnProperty.call(init,k))m[k]=String(init[k]);}',
+        'this.getItem=function(k){k=String(k);return Object.prototype.hasOwnProperty.call(m,k)?m[k]:null;};',
+        'this.setItem=function(k,v){k=String(k);v=String(v);m[k]=v;post(kind,k,v);};',
+        'this.removeItem=function(k){k=String(k);delete m[k];post(kind,k,null);};',
+        'this.clear=function(){for(var k in m){post(kind,k,null);}m={};};',
+        'this.key=function(i){var ks=Object.keys(m);return i>=0&&i<ks.length?ks[i]:null;};',
+        'Object.defineProperty(this,"length",{get:function(){return Object.keys(m).length;}});',
+        '}',
+        'try{Object.defineProperty(window,"localStorage",{value:new mkStorage("ls",D.ls),configurable:true});}catch(e){}',
+        'try{Object.defineProperty(window,"sessionStorage",{value:new mkStorage("ss",D.ss),configurable:true});}catch(e){}',
+        'try{',
+        'function parseCookie(s){var o={};String(s||"").split(";").forEach(function(p){p=p.trim();if(!p)return;var i=p.indexOf("=");if(i<0)return;o[p.slice(0,i).trim()]=p.slice(i+1).trim();});return o;}',
+        'function buildCookie(o){var a=[];for(var k in o){a.push(k+"="+o[k]);}return a.join("; ");}',
+        'var ck=parseCookie(D.cookie||"");',
+        'Object.defineProperty(Document.prototype,"cookie",{configurable:true,',
+        'get:function(){return buildCookie(ck);},',
+        'set:function(v){v=String(v);var seg=v.split(";");var first=seg.shift()||"";var i=first.indexOf("=");if(i<0)return;',
+        'var name=first.slice(0,i).trim();var val=first.slice(i+1).trim();var del=false;',
+        'seg.forEach(function(s){var t=s.trim().toLowerCase();',
+        'if(t.indexOf("max-age=0")===0)del=true;',
+        'if(t.indexOf("expires=")===0){var d=new Date(s.split("=")[1]);if(!isNaN(d.getTime())&&d.getTime()<Date.now())del=true;}});',
+        'if(del){delete ck[name];}else{ck[name]=val;}post("cookie","",buildCookie(ck));}});',
+        '}catch(e){}',
+        '})();'
+      ].join('');
+      return '<script>' + code + '<\/script>';
+    }
+
+    /** 序列化沙箱 DOM：展开 shadowRoot，剔除脚本与注入痕迹 */
+    serializeSandboxDocument(doc, url) {
+      const VOID = global.Aurora.HTML.VOID;
+      const parts = ['<!DOCTYPE html>'];
+      function escText(s) {
+        return String(s).replace(/[&<>]/g, function (c) {
+          return c === '&' ? '&amp;' : c === '<' ? '&lt;' : '&gt;';
+        });
+      }
+      function escAttr(s) {
+        return String(s).replace(/[&<>"]/g, function (c) {
+          return c === '&' ? '&amp;' : c === '<' ? '&lt;' : c === '>' ? '&gt;' : '&quot;';
+        });
+      }
+      function serializeNode(node) {
+        if (!node) return;
+        if (node.nodeType === 3) { parts.push(escText(node.nodeValue)); return; }
+        if (node.nodeType !== 1) return;
+        const tag = (node.localName || node.tagName || '').toLowerCase();
+        if (!tag || tag === 'script' || tag === 'noscript') return;
+        let attrs = '';
+        const list = node.attributes || [];
+        for (let i = 0; i < list.length; i++) {
+          const name = list[i].name;
+          if (/^(integrity|nonce|onload|onerror)$/i.test(name)) continue;
+          attrs += ' ' + name + '="' + escAttr(list[i].value) + '"';
+        }
+        // <style> 内是原始 CSS，转义 > & 会直接破坏选择器与 url()
+        if (tag === 'style') {
+          parts.push('<style' + attrs + '>');
+          parts.push(node.textContent || '');
+          parts.push('</style>');
+          return;
+        }
+        parts.push('<' + tag + attrs + '>');
+        const kids = node.childNodes || [];
+        for (let i = 0; i < kids.length; i++) serializeNode(kids[i]);
+        // Shadow DOM：以声明式模板形式输出，交给内核解析器展开
+        if (node.shadowRoot) {
+          parts.push('<template shadowrootmode="open">');
+          const sk = node.shadowRoot.childNodes || [];
+          for (let i = 0; i < sk.length; i++) serializeNode(sk[i]);
+          parts.push('</template>');
+        }
+        if (!VOID[tag]) parts.push('</' + tag + '>');
+      }
+      if (doc && doc.documentElement) serializeNode(doc.documentElement);
+      return { html: parts.join(''), title: doc ? (doc.title || '') : '' };
+    }
+
+    countNodes(node) {
+      let n = node.nodeType === 1 ? 1 : 0;
+      if (node.children) {
+        for (let i = 0; i < node.children.length; i++) n += this.countNodes(node.children[i]);
+      }
+      return n;
+    }
+
+    extractTitle() {
+      if (!this.doc) return '';
+      let title = '';
+      (function walk(node) {
+        if (title) return;
+        if (node.nodeType === 1 && node.tagName === 'title') {
+          title = (node.children || []).map(function (c) { return c.data || ''; }).join('').trim();
+          return;
+        }
+        if (node.children) {
+          for (let i = 0; i < node.children.length; i++) walk(node.children[i]);
+        }
+      })(this.doc);
+      if (!title) {
+        let h1 = '';
+        (function walk2(node) {
+          if (!node || !node.children || h1) return;
+          for (let i = 0; i < node.children.length; i++) {
+            const c = node.children[i];
+            if (c.nodeType === 1 && c.tagName === 'h1') {
+              h1 = (c.children || []).map(function (x) { return x.data || ''; }).join('').trim();
+              return;
+            }
+            walk2(c);
+          }
+        })(this.doc.body);
+        title = h1 || '无标题页面';
+      }
+      return title;
+    }
+
+    /** 解析 CSS 文本并按文本缓存结果：跨刷新、跨页面复用，省去重复解析 */
+    parseSheet(text) {
+      if (!this._cssCache) this._cssCache = new Map();
+      const cache = this._cssCache;
+      let sheet = cache.get(text);
+      if (!sheet) {
+        sheet = global.Aurora.CSS.parse(text);
+        cache.set(text, sheet);
+        if (cache.size > 40) cache.delete(cache.keys().next().value);
+      }
+      return sheet;
+    }
+
+    collectDocumentStyles() {
+      const self = this;
+      const styleEls = [];
+      const linkEls = [];
+      (function walk(node) {
+        if (!node.children) return;
+        for (let i = 0; i < node.children.length; i++) {
+          const c = node.children[i];
+          if (c.nodeType !== 1) continue;
+          if (c.tagName === 'style') styleEls.push(c);
+          else if (c.tagName === 'link' && /stylesheet/i.test(c.attributes.rel || '') && c.attributes.href) linkEls.push(c);
+          walk(c);
+        }
+      })(this.doc);
+
+      // 去重：同一段内联样式常被重复插入多次，解析结果完全一致
+      const seenText = new Set();
+      styleEls.forEach(function (el) {
+        const text = (el.children || []).map(function (c) { return c.data || ''; }).join('');
+        if (!text.trim() || seenText.has(text)) return;
+        seenText.add(text);
+        try {
+          const sheet = self.parseSheet(text);
+          self.sheets.push(sheet);
+          self.registerFontFaces(sheet, self.baseURL);
+        } catch (err) {
+          self.log('error', '内联样式解析失败: ' + err.message);
+        }
+      });
+
+      this._pendingLinks = linkEls;
+      this.log('info', '解析完成：' + this.stats.nodes + ' 个元素，' + styleEls.length + ' 个 <style>，' + linkEls.length + ' 个外链样式');
+    }
+
+    collectStylesheetLinks() {
+      return this._pendingLinks || [];
+    }
+
+    /* ---------------- @font-face ---------------- */
+
+    pickFontSrc(src) {
+      const re = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)/gi;
+      let m;
+      let fallback = '';
+      while ((m = re.exec(String(src || '')))) {
+        const u = (m[1] || m[2] || m[3] || '').trim();
+        if (!u) continue;
+        if (!fallback) fallback = u;
+        if (/\.(woff2?|ttf|otf)(?:[?#]|$)/i.test(u)) return u;
+      }
+      return fallback;
+    }
+
+    resolveFontURL(u, baseURL) {
+      try { return new URL(u, baseURL || this.baseURL || location.href).href; } catch (e) { return u; }
+    }
+
+    registerFontFaces(sheet, baseURL) {
+      if (typeof FontFace === 'undefined' || !document.fonts) return;
+      const self = this;
+      const faces = [];
+      (function collect(rules) {
+        for (let i = 0; i < rules.length; i++) {
+          const rule = rules[i];
+          if (!rule) continue;
+          if (rule.type === 'font-face') faces.push(rule);
+          else if (rule.type === 'media' && rule.rules) collect(rule.rules);
+        }
+      })(sheet || []);
+
+      faces.forEach(function (rule) {
+        const decls = {};
+        for (let i = 0; i < rule.declarations.length; i++) {
+          decls[rule.declarations[i].property] = rule.declarations[i].value;
+        }
+        let family = decls['font-family'];
+        if (!family) return;
+        family = family.trim().replace(/^["']|["']$/g, '');
+        const picked = self.pickFontSrc(decls['src']);
+        if (!picked) return;
+        const abs = self.resolveFontURL(picked, baseURL);
+        const weight = (decls['font-weight'] || '400').trim();
+        const fstyle = (decls['font-style'] || 'normal').trim();
+        const key = family + '|' + weight + '|' + fstyle + '|' + abs;
+        if (self._fontKeys.has(key)) return;
+        self._fontKeys.add(key);
+
+        const descriptors = { style: fstyle, weight: weight, display: 'swap' };
+        const doRegister = function (source) {
+          try {
+            const face = new FontFace(family, source, descriptors);
+            face.load().then(function (loaded) {
+              document.fonts.add(loaded);
+              self._fonts.add(family);
+              global.Aurora.Paint.clearMeasureCache();
+              self.scheduleRefresh();
+            }).catch(function (err) {
+              self.log('warn', '字体加载失败: ' + family + '（' + ((err && err.message) || 'error') + '）');
+            });
+          } catch (e) {
+            self.log('warn', '字体注册失败: ' + family);
+          }
+        };
+
+        if (/^data:/i.test(abs)) {
+          doRegister('url(' + JSON.stringify(abs) + ')');
+          return;
+        }
+        if (typeof window.__auroraFetchBinary === 'function') {
+          window.__auroraFetchBinary(abs).then(function (buf) {
+            doRegister(buf);
+          }).catch(function () {
+            doRegister('url(' + JSON.stringify(abs) + ')');
+          });
+        } else {
+          doRegister('url(' + JSON.stringify(abs) + ')');
+        }
+      });
+    }
+
+    /** 提前并发拉取 <link rel=stylesheet>，结果缓存为 Promise，供后续按文档顺序应用 */
+    prefetchStylesheets(html, base) {
+      const self = this;
+      if (!this._sheetCache) this._sheetCache = new Map();
+      const cache = this._sheetCache;
+      const re = /<link\b[^>]*>/gi;
+      let m;
+      while ((m = re.exec(String(html || '')))) {
+        const tag = m[0];
+        if (!/rel\s*=\s*["']?[^"'>]*stylesheet/i.test(tag)) continue;
+        const hm = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(tag);
+        const raw = hm && (hm[1] || hm[2] || hm[3]);
+        if (!raw || /^data:/i.test(raw)) continue;
+        let abs;
+        try { abs = new URL(raw, base).href; } catch (e) { continue; }
+        if (cache.has(abs)) continue;
+        cache.set(abs, fetch(abs, { mode: 'cors', credentials: 'omit' })
+          .then(function (res) { return res.ok ? res.text() : ''; })
+          .catch(function () { return ''; }));
+      }
+      // 控制缓存规模，超出后丢弃最早的条目（通常早已应用完毕）
+      if (cache.size > 80) {
+        let drop = cache.size - 80;
+        for (const k of cache.keys()) {
+          if (drop-- <= 0) break;
+          cache.delete(k);
+        }
+      }
+    }
+
+    async loadExternalSheets(linkEls, timeoutMs) {
+      const self = this;
+      const viewport = this.viewport;
+      const slot = new Array(linkEls.length).fill(null);
+      // 并行拉取，结果按文档顺序拼接，保证层叠顺序正确
+      // 同一 URL 只拉取一次（站点常重复引入同一份 CSS）
+      const seenURL = new Set();
+      const jobs = linkEls.map(function (el, i) {
+        const abs = self.resolveURL(el.attributes.href);
+        const media = String(el.attributes.media || '').trim();
+        if (media && !global.Aurora.CSS.matchesMedia(media, viewport)) return Promise.resolve();
+        if (seenURL.has(abs)) return Promise.resolve();
+        seenURL.add(abs);
+        const fetchSheet = function () {
+          return fetch(abs, { mode: 'cors', credentials: 'omit' }).then(function (res) {
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            return res.text();
+          });
+        };
+        const cached = self._sheetCache && self._sheetCache.get(abs);
+        const load = cached ? cached.then(function (text) { return text || fetchSheet(); }) : fetchSheet();
+        return load
+          .then(function (text) {
+            slot[i] = text;
+            self.log('info', '已加载外部样式表: ' + abs.split('/').pop());
+          })
+          .catch(function (err) {
+            self.log('warn', '外部样式表加载失败: ' + abs.split('/').pop() + '（' + err.message + '）');
+          });
+      });
+      const pending = jobs.length;
+      this._pendingSheets = (this._pendingSheets || 0) + pending;
+      jobs.forEach(function (job) {
+        job.then(function () { self._pendingSheets = Math.max(0, (self._pendingSheets || 1) - 1); });
+      });
+
+      const applied = new Array(slot.length).fill(false);
+      const gen = this._docGen;
+      const applyReady = function () {
+        if (gen !== self._docGen) return false;
+        let added = false;
+        for (let i = 0; i < slot.length; i++) {
+          if (!slot[i] || applied[i]) continue;
+          applied[i] = true;
+          try {
+            const sheet = self.parseSheet(slot[i]);
+            self.sheets.push(sheet);
+            self.registerFontFaces(sheet, self.resolveURL(linkEls[i].attributes.href));
+            added = true;
+          } catch (err) {
+            self.log('error', '样式表解析失败: ' + err.message);
+          }
+        }
+        return added;
+      };
+
+      // 总体超时兜底：个别样式表卡住时不阻塞首次渲染；迟到的样式表稍后补应用并重绘
+      let timer = null;
+      const deadline = timeoutMs > 0 ? timeoutMs : 10000;
+      const timeout = new Promise(function (resolve) {
+        timer = setTimeout(function () { resolve('timeout'); }, deadline);
+      });
+      const state = await Promise.race([Promise.all(jobs).then(function () { return 'done'; }), timeout]);
+      if (timer) clearTimeout(timer);
+      applyReady();
+      if (state === 'timeout') {
+        this.log('warn', '部分外部样式表加载超时，先渲染已有样式');
+        Promise.all(jobs).then(function () {
+          if (applyReady()) self.scheduleRefresh();
+        });
+      }
+    }
+
+    resolveURL(href) {
+      if (!href) return '';
+      try {
+        return new URL(href, this.baseURL || location.href).href;
+      } catch (e) {
+        return href;
+      }
+    }
+
+    preloadImages() {
+      if (!this.doc) return;
+      const self = this;
+      (function walk(node) {
+        if (!node.children) return;
+        for (let i = 0; i < node.children.length; i++) {
+          const c = node.children[i];
+          if (c.nodeType === 1 && c.tagName === 'img') {
+            const u = self.imageSourceOf(c);
+            if (u) self.getImage(u);
+          }
+          walk(c);
+        }
+      })(this.doc);
+    }
+
+    getImage(src) {
+      if (!src) return null;
+      const abs = this.resolveURL(src);
+      if (this.images.has(abs)) return this.images.get(abs);
+      const img = new Image();
+      const self = this;
+      this.images.set(abs, img);
+      img.onload = function () {
+        if (img._blobUrl) { URL.revokeObjectURL(img._blobUrl); img._blobUrl = null; }
+        self.scheduleRelayout();
+        self.log('info', '图片已加载: ' + abs.split('/').pop() + ' (' + img.naturalWidth + '×' + img.naturalHeight + ')');
+      };
+      img.onerror = function () {
+        if (img._blobUrl) { URL.revokeObjectURL(img._blobUrl); img._blobUrl = null; }
+        self.log('warn', '图片加载失败: ' + abs);
+        self.scheduleRelayout();
+      };
+      // 部分图床（如 hdslb.com）按 Referer 防盗链，宿主页面直连会带 aurora.local 来源被 403；
+      // 外壳代理请求不带该 Referer，改走代理拉取字节后以 blob URL 喂给 Image，失败再回退直连。
+      if (/^https?:/i.test(abs) && typeof window.__auroraFetchBinary === 'function') {
+        window.__auroraFetchBinary(abs).then(function (buf) {
+          const blobUrl = URL.createObjectURL(new Blob([buf]));
+          img._blobUrl = blobUrl;
+          img.src = blobUrl;
+        }).catch(function () {
+          img.src = abs;
+        });
+        return img;
+      }
+      img.src = abs;
+      return img;
+    }
+
+    /** 解析 <img> 的真实图片地址：兼容懒加载属性、srcset 与 <picture><source> */
+    imageSourceOf(el) {
+      if (!el || el.nodeType !== 1 || !el.attributes) return '';
+      const a = el.attributes;
+      el._imageDensity = 1;
+      const usable = function (u) {
+        return typeof u === 'string' && u.trim() && !/^about:blank$/i.test(u.trim());
+      };
+      const lazyKeys = ['data-src', 'data-original', 'data-lazy-src', 'data-actualsrc',
+        'data-original-src', 'data-lazyload', 'data-echo', 'data-url'];
+      for (let i = 0; i < lazyKeys.length; i++) {
+        const v = a[lazyKeys[i]];
+        if (usable(v)) return v.trim();
+      }
+      const self = this;
+      const bestFromSrcset = function (set, sizes, includeSrc) {
+        if (!set) return '';
+        let slot = self.viewport.width;
+        const entries = global.Aurora.CSS.splitTopLevel(String(sizes || ''), ',');
+        for (let i = 0; i < entries.length; i++) {
+          const entry = entries[i].trim();
+          const match = entry.match(/^(?:(.*)\s+)?([^\s]+)$/);
+          if (!match || (match[1] && !global.Aurora.CSS.matchesMedia(match[1], self.viewport))) continue;
+          const size = global.Aurora.Style.resolveLength(match[2], {
+            viewport: self.viewport, fontSize: 16, rootFontSize: self.doc && self.doc.documentElement &&
+              self.doc.documentElement._style ? self.doc.documentElement._style.fontSize : 16
+          });
+          if (size != null && size > 0) { slot = size; break; }
+        }
+        const candidates = [];
+        // URL 中可以包含逗号（例如 data URL）；描述符后面的逗号才是分隔符。
+        let rest = String(set);
+        while (rest) {
+          rest = rest.replace(/^[\s,]+/, '');
+          const urlMatch = /^\S+/.exec(rest);
+          if (!urlMatch) break;
+          let url = urlMatch[0];
+          rest = rest.slice(url.length);
+          let descriptor = '';
+          if (/,$/.test(url)) url = url.replace(/,+$/, '');
+          else {
+            const end = rest.indexOf(',');
+            descriptor = (end < 0 ? rest : rest.slice(0, end)).trim();
+            rest = end < 0 ? '' : rest.slice(end + 1);
+          }
+          const d = /^(\d+(?:\.\d+)?)(w|x)$/.exec(descriptor);
+          if (descriptor && !d) continue;
+          const density = d ? (d[2] === 'w' ? Number(d[1]) / slot : Number(d[1])) : 1;
+          if (usable(url) && density > 0) candidates.push({ url: url, density: density, width: d && d[2] === 'w' });
+        }
+        if (!candidates.length) return '';
+        if (includeSrc && candidates.every(function (c) { return !c.width && c.density !== 1; }) && usable(a.src)) {
+          candidates.push({ url: a.src.trim(), density: 1 });
+        }
+        candidates.sort(function (x, y) { return x.density - y.density; });
+        const target = self.dpr || 1;
+        const pick = candidates.find(function (c) { return c.density >= target; }) || candidates[candidates.length - 1];
+        el._imageDensity = pick.density;
+        return pick.url;
+      };
+      // <picture> 内的 <source srcset>
+      if (el.tagName === 'img' && el.parent && el.parent.tagName === 'picture') {
+        const kids = el.parent.children || [];
+        for (let i = 0; i < kids.length; i++) {
+          if (kids[i].tagName === 'source') {
+            const source = kids[i].attributes;
+            if (source.media && !global.Aurora.CSS.matchesMedia(source.media, this.viewport)) continue;
+            const u = bestFromSrcset(source.srcset, source.sizes || a.sizes, false);
+            if (u) return u;
+          }
+        }
+      }
+      const fromSet = bestFromSrcset(a.srcset || a['data-srcset'], a.sizes, true);
+      if (fromSet) return fromSet;
+      if (usable(a.src)) return a.src.trim();
+      return '';
+    }
+
+    getImageSize(src, element) {
+      if (!src) return null;
+      const img = this.getImage(src);
+      if (img && img.complete && img.naturalWidth) {
+        const density = element && element._imageDensity > 0 ? element._imageDensity : 1;
+        return { w: img.naturalWidth / density, h: img.naturalHeight / density };
+      }
+      // 未解码前不猜测比例；HTML 宽高属性由样式层处理，解码后沿用现有合并重排。
+      return { w: 0, h: 0 };
+    }
+
+    findImageElement(src) {
+      if (!this.doc) return null;
+      const abs = this.resolveURL(src);
+      let found = null;
+      (function walk(node) {
+        if (found || !node.children) return;
+        for (let i = 0; i < node.children.length; i++) {
+          const c = node.children[i];
+          if (c.nodeType === 1 && c.tagName === 'img' && this.resolveURL(this.imageSourceOf(c)) === abs) {
+            found = c;
+            return;
+          }
+          walk.call(this, c);
+        }
+      }).call(this, this.doc);
+      return found;
+    }
+
+    /* ---------------- 导航 ---------------- */
+
+    normalizeInput(raw) {
+      let input = String(raw || '').trim();
+      if (!input) return '';
+      if (/^(about|aurora|data|javascript|mailto|tel):/i.test(input)) return input;
+      if (/^(https?|file):\/\//i.test(input)) return input;
+      if (/^[\w-]+(\.[\w-]+)+([/?#].*)?$/.test(input)) return 'https://' + input;
+      return input;
+    }
+
+    navigate(raw) {
+      const input = this.normalizeInput(raw);
+      if (!input) return;
+      if (input === 'about:start' || input === 'aurora://start') {
+        const page = global.Aurora.Samples.get('start');
+        return this.load(page.html, 'about:start', { pushHistory: true }).then(() => this.emitUpdate());
+      }
+      if (input.indexOf('aurora://') === 0) {
+        const key = input.slice('aurora://'.length).replace(/\/$/, '');
+        const page = global.Aurora.Samples.get(key);
+        if (page) {
+          return this.load(page.html, 'aurora://' + key, { pushHistory: true }).then(() => this.emitUpdate());
+        }
+        return this.showErrorPage(input, '内置页面不存在: ' + key);
+      }
+      if (/^javascript:/i.test(input)) {
+        this.log('warn', '出于安全考虑，本内核不执行 javascript: 链接');
+        return Promise.resolve();
+      }
+      if (/^(mailto|tel):/i.test(input)) {
+        this.log('info', '忽略外部协议链接: ' + input);
+        return Promise.resolve();
+      }
+
+      const self = this;
+      let finalURL = input;
+      this.log('info', '正在请求: ' + input);
+      return fetch(input, { mode: 'cors', credentials: 'omit' })
+        .then(function (res) {
+          if (!res.ok) throw new Error('HTTP ' + res.status + ' ' + res.statusText);
+          finalURL = res.url || input;
+          return res.text();
+        })
+        .then(function (text) {
+          return self.load(text, finalURL, { pushHistory: true });
+        })
+        .catch(function (err) {
+          self.log('error', '页面加载失败: ' + err.message + '（可能受同源策略限制，可粘贴 HTML 源码直接渲染）');
+          self.showErrorPage(input, err.message);
+        });
+    }
+
+    showErrorPage(url, message) {
+      const bridge = !!(global.webkit && global.webkit.messageHandlers && global.webkit.messageHandlers.auroraFetch);
+      const hint = bridge
+        ? '<p>可能原因：域名无法解析、网络不可达，或对方服务器拒绝连接。你可以：</p>' +
+          '<p>1. 检查网址拼写与网络连接；<br>2. 使用「粘贴 HTML」功能直接渲染源码；<br>3. 在地址栏打开 <code>aurora://start</code> 查看内置示例。</p>'
+        : '<p>浏览器内核受同源策略限制，跨域站点需要对方允许 CORS。你可以：</p>' +
+          '<p>1. 打开同源页面或本地文件；<br>2. 使用「粘贴 HTML」功能直接渲染源码；<br>3. 在地址栏打开 <code>aurora://start</code> 查看内置示例。</p>';
+      const html = [
+        '<!DOCTYPE html><html><head><title>无法访问此页面</title><style>',
+        'body { font-family: -apple-system, "PingFang SC", sans-serif; background:#f5f5f7; color:#1d1d1f; margin:0; }',
+        '.wrap { max-width: 560px; margin: 120px auto; padding: 0 32px; }',
+        '.icon { width: 56px; height: 56px; border-radius: 16px; background: linear-gradient(135deg,#ff9f9f,#ff5f57); display:flex; align-items:center; justify-content:center; color:#fff; font-size:28px; font-weight:700; }',
+        'h1 { font-size: 28px; margin: 24px 0 10px; letter-spacing: -0.02em; }',
+        'p { font-size: 15px; color:#6e6e73; line-height:1.7; }',
+        'code { background: rgba(0,0,0,0.06); padding: 2px 6px; border-radius: 5px; font-family: ui-monospace, Menlo, monospace; font-size: 13px; }',
+        '.hint { margin-top: 26px; padding: 18px 20px; background: #fff; border-radius: 14px; box-shadow: 0 8px 30px rgba(0,0,0,0.06); }',
+        '</style></head><body><div class="wrap">',
+        '<div class="icon">!</div>',
+        '<h1>无法访问此页面</h1>',
+        '<p>内核尝试加载 <code>' + escapeHTML(url) + '</code> 失败。</p>',
+        '<div class="hint"><p><strong>原因：</strong>' + escapeHTML(message || '网络错误') + '</p>',
+        hint,
+        '</div></div></body></html>'
+      ].join('');
+      this.load(html, url, { pushHistory: true });
+    }
+
+    loadBuiltIn(key) {
+      const page = global.Aurora.Samples.get(key);
+      if (!page) return;
+      this.load(page.html, key === 'start' ? 'about:start' : 'aurora://' + key, { pushHistory: true });
+    }
+
+    /* ---------------- 历史 ---------------- */
+
+    pushHistory() {
+      this.history = this.history.slice(0, this.historyIndex + 1);
+      this.history.push({ url: this.url, html: this.source, scrollY: this.scrollY, title: this.title });
+      this.historyIndex = this.history.length - 1;
+    }
+
+    canGoBack() { return this.historyIndex > 0; }
+    canGoForward() { return this.historyIndex >= 0 && this.historyIndex < this.history.length - 1; }
+
+    goBack() {
+      if (!this.canGoBack()) return;
+      this.historyIndex--;
+      const entry = this.history[this.historyIndex];
+      this.restoreEntry(entry);
+    }
+
+    goForward() {
+      if (!this.canGoForward()) return;
+      this.historyIndex++;
+      const entry = this.history[this.historyIndex];
+      this.restoreEntry(entry);
+    }
+
+    restoreEntry(entry) {
+      const self = this;
+      this.load(entry.html, entry.url, { pushHistory: false }).then(function () {
+        self.scrollY = clamp(entry.scrollY || 0, 0, self.maxScrollY());
+        self.paint();
+        self.paintOverlay();
+        self.emitUpdate();
+      });
+    }
+
+    /* ---------------- 样式 / 布局 / 绘制 ---------------- */
+
+    refresh(options) {
+      if (!this.doc || this._dormant || !this._active) return;
+      const opts = options || {};
+      try {
+        const t0 = performance.now();
+        this.styleResult = global.Aurora.Style.computeAll(this.doc, this.sheets, this.viewport, this.state, { kernelStyle: this.useKernelStyle });
+        // 样式重算会覆盖 el._style：立刻把进行中/新触发的过渡值写回，再交给布局
+        this.syncTransitions();
+        const t1 = performance.now();
+        this.layoutResult = global.Aurora.Layout.layout(this.doc, this);
+        // 部分站点用 body{display:none} + 脚本再显示；无脚本时这里兜底强制显示
+        // 注意：每次重绘都要重新兜底，否则图片加载触发的重绘会把 body 又藏回去
+        if ((this.layoutResult.boxCount || 0) < 3 && this.doc && this.doc.body &&
+            this.stats.nodes > 30) {
+          const bs = this.doc.body._style;
+          if (bs && bs.display === 'none') {
+            bs.display = 'block';
+            bs.opacity = 1;
+            bs.visibility = 'visible';
+            bs.overflowX = 'visible';
+            bs.overflowY = 'visible';
+            this.layoutResult = global.Aurora.Layout.layout(this.doc, this);
+            if (!this._revealLogged) {
+              this._revealLogged = true;
+              this.log('warn', '页面主体被站点样式隐藏（依赖脚本显示），已强制显示');
+            }
+          }
+        }
+        const t2 = performance.now();
+        if (Number.isFinite(opts.scrollRatio)) {
+          const maxScroll = Math.max(0, this.layoutResult.docHeight - this.viewport.height);
+          this.scrollY = Math.round(clamp(opts.scrollRatio, 0, 1) * maxScroll);
+        }
+        this.scrollY = clamp(this.scrollY, 0, this.maxScrollY());
+        this.scrollX = 0;
+        const previousTier = this.perf.tier;
+        this.perf.sample({ frameMs: this.stats.paintTotalMs || 0, boxes: this.layoutResult.boxCount });
+        if (this.perf.tier !== previousTier) this.setupCanvas();
+        this.paintProgressive();
+        const t3 = performance.now();
+        this.stats.style = t1 - t0;
+        this.stats.layout = t2 - t1;
+        this.stats.paint = this.stats.paintFirstBandMs || 0;
+        this.stats.rules = this.styleResult ? this.styleResult.ruleCount : 0;
+        this.stats.boxes = this.layoutResult ? this.layoutResult.boxCount : 0;
+        this.docHeight = this.layoutResult ? this.layoutResult.docHeight : 0;
+        this.paintOverlay();
+        this.updateAddress();
+        this.emitUpdate();
+      } catch (err) {
+        this.log('error', '渲染失败: ' + (err.stack || err.message));
+        console.error(err);
+      }
+    }
+
+    // 选择绘制后端：WASM Display List 与纯 JS 绘制共用整帧/分带契约
+    paintFrame(opts) {
+      if (this._dormant || !this.layoutResult || !this._active || this._destroyed) return;
+      if (this.useKernelPaint) {
+        const K = global.AuroraKernel;
+        if (K && typeof K.recordDisplayList === 'function') {
+          const ops = this._getDisplayListOps(K);
+          if (ops && ops.length) {
+            global.Aurora.Paint.applyDisplayList(this.ctx, this.layoutResult, this, ops, opts);
+            return;
+          }
+        }
+      }
+      global.Aurora.Paint.render(this.ctx, this.layoutResult, this, opts);
+    }
+
+    paint() {
+      if (!this.layoutResult || this._dormant || !this._active || this._destroyed) return;
+      this.cancelProgressivePaint();
+      this.paintFrame();
+      this._paintCount++;
+      this.stats.paintBands = 1;
+      this.stats.paintFirstBandMs = 0;
+      this.stats.paintTotalMs = 0;
+    }
+
+    cancelProgressivePaint() {
+      this._paintGen++;
+      if (this._paintRAF) {
+        cancelAnimationFrame(this._paintRAF);
+        this._paintRAF = null;
+      }
+      this._finishPaint();
+    }
+
+    _finishPaint() {
+      const resolvers = this._paintIdleResolvers;
+      this._paintIdleResolvers = [];
+      resolvers.forEach(function (resolve) { resolve(); });
+    }
+
+    whenPaintIdle() {
+      if (!this._paintRAF) return Promise.resolve();
+      const self = this;
+      return new Promise(function (resolve) { self._paintIdleResolvers.push(resolve); });
+    }
+
+    paintProgressive() {
+      if (!this.layoutResult || this._dormant || !this._active || this._destroyed) return;
+      this.cancelProgressivePaint();
+      const self = this;
+      const generation = ++this._paintGen;
+      const sequence = ++this._paintSeq;
+      const start = performance.now();
+      const bandHeight = this.perf.quality.bandHeight;
+      const totalBands = Math.max(1, Math.ceil(this.viewport.height / bandHeight));
+      let band = 0;
+      let firstMs = 0;
+      this.stats.paintBands = totalBands;
+      this.stats.paintTotalMs = 0;
+      this.stats.perfTier = this.perf.tier;
+
+      function drawBand() {
+        if (self._destroyed || self._dormant || !self._active || generation !== self._paintGen) return;
+        const t0 = performance.now();
+        const top = band * bandHeight;
+        self.paintFrame({
+          bandTop: top, bandBottom: Math.min(self.viewport.height, top + bandHeight), isLast: band === totalBands - 1
+        });
+        self._paintCount++;
+        const elapsed = performance.now() - t0;
+        if (band === 0) {
+          firstMs = elapsed;
+          self.stats.paintFirstBandMs = elapsed;
+        }
+        band++;
+        // 首带同步，后续每带独占一帧；避免多个单带都很快时累计成新的长任务。
+        if (band < totalBands) {
+          self._paintRAF = requestAnimationFrame(function () { self._paintRAF = null; drawBand(); });
+        } else {
+          self._paintRAF = null;
+          self.stats.paintTotalMs = performance.now() - start;
+          self._finishPaint();
+        }
+      }
+      drawBand();
+    }
+
+    samplePerformance(repaint) {
+      const previousTier = this.perf.tier;
+      this.perf.sample({ frameMs: this.stats.paintTotalMs || 0, boxes: this.stats.boxes || 0 });
+      this.stats.perfTier = this.perf.tier;
+      if (repaint !== false && previousTier !== this.perf.tier && this._active && !this._dormant && !this._destroyed) {
+        this.setupCanvas();
+        this.paintProgressive();
+      }
+      return this.perf.tier;
+    }
+
+    setActive(active) {
+      active = active !== false;
+      if (this._active === active) return;
+      this._active = active;
+      if (!active) {
+        this.cancelProgressivePaint();
+        this.stopCaretBlink();
+        if (this._transitionRAF) { cancelAnimationFrame(this._transitionRAF); this._transitionRAF = null; }
+        if (this._wheelRAF) { cancelAnimationFrame(this._wheelRAF); this._wheelRAF = null; }
+      } else {
+        this._suppressRefresh = false;
+        if (this.focusElement) this.startCaretBlink();
+        if (this._transitionAnims.size) this.scheduleTransitionTick();
+        this.scheduleRefresh();
+      }
+    }
+
+    // display list 缓存：op 列表按 styleResult/layoutResult 身份缓存。
+    // 原生 op 的执行器从 JS 富盒实时取色/取几何（颜色不 baked 进 op），故颜色类过渡
+    // 命中缓存仍正确；但 opacity/translate 等会改变 simple/complex 判定的属性在过渡
+    // 期间必须重建，因此 _transitionAnims 非空时绕过缓存、每帧重建，保证逐像素正确。
+    // 命中场景：静态页、滚动、悬停等不改变样式/布局结构的重绘。
+    _getDisplayListOps(K) {
+      const transitioning = !!(this._transitionAnims && this._transitionAnims.size);
+      if (!transitioning && this._dlCache &&
+          this._dlCache.styleResult === this.styleResult &&
+          this._dlCache.layoutResult === this.layoutResult) {
+        return this._dlCache.ops;
+      }
+      const dl = K.recordDisplayList(this.doc, this);
+      const ops = dl && dl.ops;
+      if (!transitioning && ops && ops.length) {
+        this._dlCache = { styleResult: this.styleResult, layoutResult: this.layoutResult, ops: ops };
+      } else if (transitioning) {
+        this._dlCache = null;   // 过渡期间不保留旧缓存，结束后下帧重建
+      }
+      return ops;
+    }
+
+    scheduleRefresh() {
+      if (this._dormant || !this._active || this._suppressRefresh || this._refreshScheduled) return;
+      this._refreshScheduled = true;
+      const self = this;
+      requestAnimationFrame(function () {
+        self._refreshScheduled = false;
+        if (self._destroyed || !self._active) return;
+        self.refresh();
+      });
+    }
+
+    /* ---------------- 过渡动画 ---------------- */
+
+    resetTransitions() {
+      this._transitionPresented = new Map();
+      this._transitionAnims = new Map();
+      this._dlCache = null;   // 文档切换/状态重置，丢弃旧 display list
+      if (this._transitionRAF) {
+        cancelAnimationFrame(this._transitionRAF);
+        this._transitionRAF = null;
+      }
+    }
+
+    /**
+     * 样式重算后调用：对每个带 transition 的元素，比较「上次呈现值」与「新计算值」，
+     * 有差异且可插值就建立动画；已有动画则重定向目标（保持当前视觉值连续）。
+     * 然后把当前时刻的过渡值写回 el._style，使本次布局/绘制立即生效。
+     */
+    syncTransitions(now) {
+      const els = (this.styleResult && this.styleResult.transitionElements) || [];
+      if (!els.length) return;
+      const t = now != null ? now : performance.now();
+      let started = false;
+      for (let i = 0; i < els.length; i++) {
+        const el = els[i];
+        const style = el._style;
+        if (!style || !style.transitions || !style.transitions.length) continue;
+        const prev = this._transitionPresented.get(el);
+        let anims = this._transitionAnims.get(el);
+        const next = {};
+        for (let k = 0; k < style.transitions.length; k++) {
+          const tr = style.transitions[k];
+          const keys = transitionKeysFor(tr.property);
+          if (!keys) continue;
+          for (let j = 0; j < keys.length; j++) {
+            const key = keys[j];
+            const target = transitionGet(style, key);
+            if (target == null) continue;
+            let anim = anims ? anims.get(key) : null;
+            if (anim) {
+              anim.to = target;
+            } else {
+              let from = prev ? prev[key] : undefined;
+              // translate 首次出现时以 0px 为起点（transform 从 none 变为具体值）
+              if (from === undefined && key.indexOf('translate.') === 0) from = '0px';
+              if (from !== undefined && from !== target && transitionInterpolable(from, target)) {
+                if (!anims) { anims = new Map(); this._transitionAnims.set(el, anims); }
+                anim = {
+                  from: from, to: target,
+                  start: t + tr.delay, dur: tr.duration, easing: tr.easing
+                };
+                anims.set(key, anim);
+                started = true;
+              }
+            }
+            if (anim) {
+              let v = transitionValueAt(anim, t);
+              if (t >= anim.start + anim.dur) v = anim.to;
+              transitionSet(style, key, v);
+              next[key] = v;
+            } else {
+              next[key] = target;
+            }
+          }
+        }
+        this._transitionPresented.set(el, next);
+      }
+      if (started) this.scheduleTransitionTick();
+    }
+
+    scheduleTransitionTick() {
+      if (this._transitionRAF || !this._active || this._destroyed) return;
+      const self = this;
+      const interval = 1000 / this.perf.quality.fps;
+      const wait = Math.max(0, interval - (performance.now() - this._lastTransitionTick));
+      if (wait) {
+        this._transitionRAF = requestAnimationFrame(function () {
+          self._transitionRAF = null;
+          self.scheduleTransitionTick();
+        });
+        return;
+      }
+      this._transitionRAF = requestAnimationFrame(function (ts) {
+        self._transitionRAF = null;
+        self._lastTransitionTick = ts || performance.now();
+        if (self._destroyed || !self._active) return;
+        self.tickTransitions(self._lastTransitionTick);
+      });
+    }
+
+    /** 推进一帧：更新所有进行中的过渡；有布局属性变化就重排，否则只重绘 */
+    tickTransitions(now) {
+      if (!this._transitionAnims.size) return;
+      const t = now != null ? now : performance.now();
+      let needLayout = false;
+      let active = false;
+      const finishedEls = [];
+      const self = this;
+      this._transitionAnims.forEach(function (anims, el) {
+        const style = el._style;
+        if (!style) { finishedEls.push(el); return; }
+        const presented = self._transitionPresented.get(el) || (self._transitionPresented.set(el, {}), {});
+        anims.forEach(function (anim, key) {
+          const end = anim.start + anim.dur;
+          if (t >= end) {
+            transitionSet(style, key, anim.to);
+            presented[key] = anim.to;
+            anims.delete(key);
+          } else {
+            const v = transitionValueAt(anim, t);
+            transitionSet(style, key, v);
+            presented[key] = v;
+            active = true;
+            if (TRANSITION_LAYOUT_KEYS[key]) needLayout = true;
+          }
+        });
+        if (!anims.size) finishedEls.push(el);
+      });
+      for (let i = 0; i < finishedEls.length; i++) this._transitionAnims.delete(finishedEls[i]);
+      if (needLayout) this.relayout();
+      else this.paint();
+      if (active) this.scheduleTransitionTick();
+    }
+
+    /** 只重排重绘、不重算样式：图片尺寸到位等场景走这里，省去整页样式计算 */
+    relayout() {
+      if (!this.doc || !this.layoutResult || !this._active || this._destroyed) return;
+      try {
+        const t0 = performance.now();
+        this.layoutResult = global.Aurora.Layout.layout(this.doc, this);
+        const t1 = performance.now();
+        this.scrollY = clamp(this.scrollY, 0, this.maxScrollY());
+        this.scrollX = 0;
+        this.paint();
+        const t2 = performance.now();
+        this.stats.layout = t1 - t0;
+        this.stats.paint = t2 - t1;
+        this.stats.boxes = this.layoutResult.boxCount;
+        this.docHeight = this.layoutResult.docHeight;
+        this.paintOverlay();
+        this.updateAddress();
+        this.emitUpdate();
+      } catch (err) {
+        this.log('error', '重排失败: ' + err.message);
+      }
+    }
+
+    /** 图片陆续加载时合并成一次重排，避免每张图各触发一轮整页布局 */
+    scheduleRelayout() {
+      if (this._dormant || this._suppressRefresh) return;
+      if (this._relayoutScheduled) return;
+      this._relayoutScheduled = true;
+      const self = this;
+      if (this._relayoutTimer) clearTimeout(this._relayoutTimer);
+      this._relayoutTimer = setTimeout(function () {
+        self._relayoutTimer = null;
+        if (self._destroyed || self._dormant) { self._relayoutScheduled = false; return; }
+        requestAnimationFrame(function () {
+          self._relayoutScheduled = false;
+          if (self._destroyed || self._dormant || !self._active) return;
+          self.relayout();
+        });
+      }, 60);
+    }
+
+    paintOverlay() {
+      if (this._dormant || !this.octx || !this._active || this._destroyed) return;
+      const w = this.viewport.width;
+      const h = this.viewport.height;
+      this.octx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+      this.octx.clearRect(0, 0, w, h);
+      if (this.selectedElement && this.selectedElement._box) {
+        global.Aurora.Paint.highlightBox(this.octx, this.selectedElement._box, this);
+      }
+    }
+
+    selectElement(el) {
+      this.selectedElement = el;
+      this.paintOverlay();
+      this.emitUpdate();
+    }
+
+    updateAddress() {
+      // 由外壳 UI 读取 engine.url / engine.title
+    }
+
+    scrollTo(y) {
+      const max = this.maxScrollY();
+      this.scrollY = clamp(y, 0, max);
+      this.paint();
+      this.paintOverlay();
+    }
+
+    scrollIntoView(el) {
+      if (!el || !el._box) return;
+      const box = el._box;
+      const target = box.y - 16;
+      this.scrollTo(target);
+    }
+
+    /* ---------------- 交互 ---------------- */
+
+    bindEvents() {
+      const self = this;
+      const canvas = this.canvas;
+      canvas.tabIndex = 0;
+      canvas.style.outline = 'none';
+
+      let lastHover = 0;
+      canvas.addEventListener('mousemove', function (e) {
+        const now = performance.now();
+        if (now - lastHover < 40) return;
+        lastHover = now;
+        self.handleMouseMove(e);
+      });
+
+      canvas.addEventListener('mousedown', function (e) {
+        canvas.focus();
+        self.handleMouseDown(e);
+      });
+
+      canvas.addEventListener('mouseup', function (e) {
+        if (self.state.active) {
+          self.state.active = null;
+          self.scheduleRefresh();
+        }
+      });
+
+      canvas.addEventListener('click', function (e) {
+        self.handleClick(e);
+      });
+
+      canvas.addEventListener('wheel', function (e) {
+        e.preventDefault();
+        self.handleWheel(e);
+      }, { passive: false });
+
+      canvas.addEventListener('keydown', function (e) {
+        self.handleKeyDown(e);
+      });
+
+      canvas.addEventListener('blur', function () {
+        self.blurFocus();
+      });
+    }
+
+    eventPoint(e) {
+      const rect = this.canvas.getBoundingClientRect();
+      return {
+        x: e.clientX - rect.left,
+        y: e.clientY - rect.top
+      };
+    }
+
+    hitAt(x, y) {
+      if (!this.layoutResult) return null;
+      return global.Aurora.Layout.hitTest(this.layoutResult.rootBox, x, y, {
+        scrollX: this.scrollX,
+        scrollY: this.scrollY,
+        viewport: this.viewport
+      });
+    }
+
+    handleMouseMove(e) {
+      const pt = this.eventPoint(e);
+      const hit = this.hitAt(pt.x, pt.y);
+      const el = hit ? hit.element : null;
+      this._hoverElement = el;
+
+      const hover = new Set();
+      let node = el;
+      while (node) {
+        if (node.nodeType === 1) hover.add(node);
+        node = node.parent;
+      }
+      if (!setEquals(hover, this.state.hover)) {
+        this.state.hover = hover;
+        this.scheduleRefresh();
+      }
+      this.updateCursor(el);
+    }
+
+    updateCursor(el) {
+      let cursor = 'default';
+      let node = el;
+      while (node) {
+        if (node.nodeType === 1 && node._style) {
+          if (node._style.cursor && node._style.cursor !== 'auto') {
+            cursor = node._style.cursor;
+            break;
+          }
+        }
+        node = node.parent;
+      }
+      if (cursor === 'default') {
+        const link = this.closestTag(el, 'a');
+        if (link && link.attributes.href) cursor = 'pointer';
+      }
+      this.canvas.style.cursor = cursor;
+    }
+
+    closestTag(el, tag) {
+      let node = el;
+      while (node) {
+        if (node.nodeType === 1 && node.tagName === tag.toLowerCase()) return node;
+        node = node.parent;
+      }
+      return null;
+    }
+
+    closestControl(el) {
+      let node = el;
+      while (node) {
+        if (node.nodeType === 1 && ['input', 'textarea', 'select', 'button'].indexOf(node.tagName) !== -1) return node;
+        node = node.parent;
+      }
+      return null;
+    }
+
+    handleMouseDown(e) {
+      const pt = this.eventPoint(e);
+      const hit = this.hitAt(pt.x, pt.y);
+      if (!hit) return;
+      this.state.active = hit.element;
+
+      const control = this.closestControl(hit.element);
+      if (control) {
+        e.preventDefault();
+        if (control.tagName === 'input' && (control.attributes.type === 'checkbox' || control.attributes.type === 'radio')) {
+          control._checked = !(control._checked != null ? control._checked : 'checked' in control.attributes);
+          this.log('info', '控件交互: ' + control.tagName + ' = ' + control._checked);
+          this.scheduleRefresh();
+          return;
+        }
+        this.focusControl(control, pt.x, pt.y);
+        this.scheduleRefresh();
+      } else if (hit.element && this.focusElement) {
+        this.blurFocus();
+      }
+      this.scheduleRefresh();
+    }
+
+    handleClick(e) {
+      const pt = this.eventPoint(e);
+      const hit = this.hitAt(pt.x, pt.y);
+      if (!hit) return;
+
+      const link = this.closestTag(hit.element, 'a');
+      if (link && link.attributes.href) {
+        e.preventDefault();
+        this.followLink(link.attributes.href);
+        return;
+      }
+
+      const control = this.closestControl(hit.element);
+      if (control && control.tagName === 'button') {
+        this.log('info', '按钮被点击: ' + (control._style ? this.elementLabel(control) : 'button'));
+      }
+    }
+
+    elementLabel(el) {
+      let text = '';
+      (function walk(n) {
+        if (text) return;
+        if (n.nodeType === 3) text += n.data;
+        if (n.children) for (let i = 0; i < n.children.length; i++) walk(n.children[i]);
+      })(el);
+      return text.trim().slice(0, 40) || el.tagName.toLowerCase();
+    }
+
+    followLink(href) {
+      if (!href) return;
+      if (href.charAt(0) === '#') {
+        const id = href.slice(1);
+        if (!id) {
+          this.scrollTo(0);
+          return;
+        }
+        const target = this.findElementById(id) || this.findElementByName(id);
+        if (target) this.scrollIntoView(target);
+        else this.log('warn', '未找到锚点: #' + id);
+        return;
+      }
+      if (/^javascript:/i.test(href)) {
+        this.log('warn', '本内核不执行 JavaScript 链接');
+        return;
+      }
+      if (/^aurora:\/\//i.test(href)) {
+        const key = href.slice('aurora://'.length).replace(/\/$/, '');
+        this.loadBuiltIn(key);
+        return;
+      }
+      this.navigate(this.resolveURL(href));
+    }
+
+    findElementById(id) {
+      let found = null;
+      (function walk(node) {
+        if (found || !node.children) return;
+        for (let i = 0; i < node.children.length; i++) {
+          const c = node.children[i];
+          if (c.nodeType === 1) {
+            if (c.attributes.id === id) { found = c; return; }
+            walk(c);
+          }
+        }
+      })(this.doc);
+      return found;
+    }
+
+    findElementByName(name) {
+      let found = null;
+      (function walk(node) {
+        if (found || !node.children) return;
+        for (let i = 0; i < node.children.length; i++) {
+          const c = node.children[i];
+          if (c.nodeType === 1) {
+            if (c.tagName === 'a' && c.attributes.name === name) { found = c; return; }
+            walk(c);
+          }
+        }
+      })(this.doc);
+      return found;
+    }
+
+    focusControl(el, clickX, clickY) {
+      this.focusElement = el;
+      this.state.focus = el;
+      el._focused = true;
+      if (el.tagName === 'input' || el.tagName === 'textarea') {
+        const value = el._value != null ? el._value : (el.attributes.value || '');
+        if (el._value == null) el._value = value;
+        el._caret = this.caretIndexFromPoint(el, clickX);
+        this.startCaretBlink();
+      } else if (el.tagName === 'select') {
+        el._caret = 0;
+      } else {
+        this.startCaretBlink();
+      }
+      this.log('info', '元素聚焦: ' + el.tagName.toLowerCase() + (el.attributes.type ? '[' + el.attributes.type + ']' : ''));
+    }
+
+    caretIndexFromPoint(el, clickX) {
+      if (!el._box) return 0;
+      const box = el._box;
+      const ctx = this.measureCtx;
+      ctx.font = global.Aurora.Layout.fontString(box.style);
+      const text = el._value != null ? el._value : (el.attributes.value || '');
+      const startX = box.contentX - 0 + 2;
+      let best = 0;
+      let bestDist = Infinity;
+      let acc = 0;
+      for (let i = 0; i <= text.length; i++) {
+        const x = startX + ctx.measureText(text.slice(0, i)).width;
+        const d = Math.abs(x - clickX);
+        if (d < bestDist) { bestDist = d; best = i; }
+      }
+      return best;
+    }
+
+    startCaretBlink() {
+      const self = this;
+      this.stopCaretBlink();
+      this.caretVisible = true;
+      this.caretTimer = setInterval(function () {
+        self.caretVisible = !self.caretVisible;
+        if (self.focusElement && self.focusElement._box) {
+          self.paint();
+        }
+      }, 550);
+    }
+
+    stopCaretBlink() {
+      if (this.caretTimer) {
+        clearInterval(this.caretTimer);
+        this.caretTimer = null;
+      }
+      this.caretVisible = false;
+    }
+
+    blurFocus() {
+      if (this.focusElement) {
+        this.focusElement._focused = false;
+        this.log('info', '元素失焦: ' + this.focusElement.tagName.toLowerCase());
+      }
+      this.focusElement = null;
+      this.state.focus = null;
+      this.stopCaretBlink();
+      this.scheduleRefresh();
+    }
+
+    focusables() {
+      const list = [];
+      (function walk(node) {
+        if (!node.children) return;
+        for (let i = 0; i < node.children.length; i++) {
+          const c = node.children[i];
+          if (c.nodeType === 1) {
+            if (['input', 'textarea', 'select', 'button'].indexOf(c.tagName) !== -1) {
+              const type = (c.attributes.type || '').toLowerCase();
+              if (type !== 'hidden' && !('disabled' in c.attributes)) list.push(c);
+            }
+            walk(c);
+          }
+        }
+      })(this.doc);
+      return list;
+    }
+
+    moveFocus(delta) {
+      const list = this.focusables();
+      if (!list.length) return;
+      let idx = list.indexOf(this.focusElement);
+      if (idx === -1) idx = delta > 0 ? -1 : list.length;
+      const next = list[(idx + delta + list.length) % list.length];
+      this.focusControl(next, next._box ? next._box.contentX + 2 : 0, 0);
+      this.scrollIntoView(next);
+      this.scheduleRefresh();
+    }
+
+    handleKeyDown(e) {
+      const mod = e.metaKey || e.ctrlKey;
+      if (mod) return;
+      const el = this.focusElement;
+
+      if (!el) {
+        if (e.key === 'Tab') {
+          e.preventDefault();
+          this.moveFocus(e.shiftKey ? -1 : 1);
+        }
+        return;
+      }
+
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        this.moveFocus(e.shiftKey ? -1 : 1);
+        return;
+      }
+      if (e.key === 'Escape') {
+        this.blurFocus();
+        return;
+      }
+
+      if (el.tagName === 'input' || el.tagName === 'textarea') {
+        const value = el._value != null ? el._value : (el.attributes.value || '');
+        el._value = value;
+        let caret = el._caret != null ? el._caret : value.length;
+        const type = (el.attributes.type || 'text').toLowerCase();
+
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          if (el.tagName === 'input') this.log('info', '输入框回车: ' + value);
+          this.scheduleRefresh();
+          return;
+        }
+        if (e.key === 'Backspace') {
+          e.preventDefault();
+          if (caret > 0) {
+            el._value = value.slice(0, caret - 1) + value.slice(caret);
+            el._caret = caret - 1;
+          }
+        } else if (e.key === 'Delete') {
+          e.preventDefault();
+          el._value = value.slice(0, caret) + value.slice(caret + 1);
+        } else if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          el._caret = Math.max(0, caret - 1);
+        } else if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          el._caret = Math.min(value.length, caret + 1);
+        } else if (e.key === 'Home') {
+          e.preventDefault();
+          el._caret = 0;
+        } else if (e.key === 'End') {
+          e.preventDefault();
+          el._caret = value.length;
+        } else if (e.key === ' ') {
+          if (el.tagName === 'input' && (type === 'checkbox' || type === 'radio')) {
+            e.preventDefault();
+            el._checked = !(el._checked != null ? el._checked : 'checked' in el.attributes);
+          } else {
+            e.preventDefault();
+            this.insertText(el, ' ');
+          }
+        } else if (e.key.length === 1) {
+          e.preventDefault();
+          this.insertText(el, e.key);
+        } else {
+          return;
+        }
+        this.caretVisible = true;
+        this.scheduleRefresh();
+      } else if (el.tagName === 'select') {
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+          e.preventDefault();
+          this.log('info', '下拉框交互（简化的 select 模拟）');
+        }
+      } else if (el.tagName === 'button') {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          this.log('info', '按钮被激活: ' + this.elementLabel(el));
+        }
+      }
+    }
+
+    insertText(el, str) {
+      const value = el._value != null ? el._value : (el.attributes.value || '');
+      const caret = el._caret != null ? el._caret : value.length;
+      el._value = value.slice(0, caret) + str + value.slice(caret);
+      el._caret = caret + str.length;
+    }
+
+    handleWheel(e) {
+      const self = this;
+      this._wheelDX = (this._wheelDX || 0) + e.deltaX;
+      this._wheelDY = (this._wheelDY || 0) + e.deltaY;
+      if (this._wheelRAF) return;
+      this._wheelRAF = requestAnimationFrame(function () {
+        self._wheelRAF = null;
+        if (!self._active || self._destroyed) return;
+        self.applyWheel(e, self._wheelDX, self._wheelDY);
+        self._wheelDX = self._wheelDY = 0;
+      });
+    }
+
+    applyWheel(e, dx, dy) {
+      const pt = this.eventPoint(e);
+      const hit = this.hitAt(pt.x, pt.y);
+
+      if (hit && hit.box) {
+        let box = hit.box;
+        while (box && box.parent) {
+          const canScrollY = (box.style.overflowY === 'auto' || box.style.overflowY === 'scroll') &&
+            box.scrollH > box.contentH + 1;
+          const canScrollX = (box.style.overflowX === 'auto' || box.style.overflowX === 'scroll') &&
+            box.scrollW > box.contentW + 1;
+          if ((Math.abs(dy) > Math.abs(dx) && canScrollY) || (Math.abs(dx) >= Math.abs(dy) && canScrollX)) {
+            if (canScrollY) box.scrollY = clamp((box.scrollY || 0) + dy, 0, box.scrollH - box.contentH);
+            if (canScrollX) box.scrollX = clamp((box.scrollX || 0) + dx, 0, box.scrollW - box.contentW);
+            this.paint();
+            this.paintOverlay();
+            if (Math.abs(dy) >= Math.abs(dx)) return;
+          }
+          box = box.parent;
+        }
+      }
+
+      const max = this.maxScrollY();
+      this.scrollY = clamp(this.scrollY + dy, 0, max);
+      this.paint();
+      this.paintOverlay();
+    }
+
+    /* ---------------- 信息 ---------------- */
+
+    getStatus() {
+      return {
+        url: this.url,
+        title: this.title,
+        viewport: this.viewport,
+        scrollY: this.scrollY,
+        docHeight: this.docHeight || 0,
+        stats: this.stats,
+        canGoBack: this.canGoBack(),
+        canGoForward: this.canGoForward()
+      };
+    }
+
+    /** 仍在加载中的外部样式表数量（自检/截图时用来等待样式稳定） */
+    pendingSheets() {
+      return this._pendingSheets || 0;
+    }
+
+    getStats() {
+      return {
+        nodes: this.stats.nodes,
+        boxes: this.stats.boxes,
+        rules: this.stats.rules,
+        style: this.stats.style,
+        layout: this.stats.layout,
+        paint: this.stats.paint,
+        parse: this.stats.parse,
+        sandbox: this.stats.sandbox,
+        load: this.stats.load,
+        htmlParse: this.stats.htmlParse,
+        sheets: this.stats.sheets,
+        docStyles: this.stats.docStyles,
+        firstPaint: this.stats.firstPaint || 0,
+        paintBands: this.stats.paintBands || 0,
+        paintFirstBandMs: this.stats.paintFirstBandMs || 0,
+        paintTotalMs: this.stats.paintTotalMs || 0,
+        perfTier: this.perf.tier,
+        paintCount: this._paintCount,
+        trace: (this._progTrace || []).join(' '),
+        sandboxMode: this.stats.sandboxMode || '',
+        backend: this.backend,
+        wasmStatus: this.wasmStatus
+      };
+    }
+
+    /**
+     * 销毁引擎：标签关闭时调用。
+     * 停掉过渡动画帧、合并重排定时器、光标闪烁定时器，并移除沙箱 iframe 与 message 监听，
+     * 之后所有异步回调都会因为 _destroyed 直接返回，避免继续操作已从 DOM 移除的画布。
+     */
+    destroy() {
+      this._destroyed = true;
+      this._suppressRefresh = true;
+      this.cancelProgressivePaint();
+      if (this._transitionRAF) {
+        cancelAnimationFrame(this._transitionRAF);
+        this._transitionRAF = null;
+      }
+      if (this._relayoutTimer) {
+        clearTimeout(this._relayoutTimer);
+        this._relayoutTimer = null;
+      }
+      if (this.caretTimer) {
+        clearInterval(this.caretTimer);
+        this.caretTimer = null;
+      }
+      if (this._sandboxCleanup) {
+        this._sandboxCleanup();
+        this._sandboxCleanup = null;
+      }
+      if (this._sandboxIframe && this._sandboxIframe.parentNode) {
+        this._sandboxIframe.parentNode.removeChild(this._sandboxIframe);
+      }
+      this._sandboxIframe = null;
+      if (this._messageListener && typeof window !== 'undefined') {
+        window.removeEventListener('message', this._messageListener);
+        this._messageListener = null;
+      }
+      this.doc = null;
+      this.layoutResult = null;
+      this.styleResult = null;
+      this.images = new Map();
+    }
+  }
+
+  function escapeHTML(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  global.Aurora.Engine = Engine;
+})(window);
