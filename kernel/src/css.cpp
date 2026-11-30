@@ -265,6 +265,27 @@ void writeRuleHead(Out& o, uint8_t type, uint32_t order, const uint8_t* a, uint3
   writeStr(o, a, aLen, false);
 }
 
+// keyframe 子项不经过选择器解析；偏移的有效性由公共 JS 解码层验证。
+uint32_t emitKeyframes(const uint8_t* t, uint32_t n, Out& o) {
+  uint32_t count = 0, i = 0, guard = 0;
+  while (i < n && guard++ < 20000) {
+    int brace = findTopLevel(t, n, i, "{;");
+    if (brace < 0) break;
+    if (t[brace] == ';') { i = (uint32_t)brace + 1; continue; }
+    Span offsets = trimSpan(t, Span{ i, (uint32_t)brace });
+    Span block;
+    uint32_t end = 0;
+    readBlock(t, n, (uint32_t)brace, &block, &end);
+    i = end;
+    if (offsets.a == offsets.b) continue;
+    writeRuleHead(o, 4, count, t + offsets.a, offsets.b - offsets.a);
+    writeDecls(t, n, block, o);
+    o.u32(0);
+    count++;
+  }
+  return count;
+}
+
 uint32_t emitRules(const uint8_t* t, uint32_t n, uint32_t baseOrder, uint32_t* orderOut, Out& o) {
   uint32_t order = baseOrder;
   uint32_t count = 0;
@@ -322,6 +343,23 @@ uint32_t emitRules(const uint8_t* t, uint32_t n, uint32_t baseOrder, uint32_t* o
         uint32_t inner = emitRules(t + block.a, block.b - block.a, localOrder, &localOrder, o);
         order += inner;  // 与 JS 的 order += inner.length 一致
         count += inner;
+      } else if (equalsIgnoreCase(name, nameLen, "keyframes", 9) ||
+                 equalsIgnoreCase(name, nameLen, "-webkit-keyframes", 17)) {
+        Span animationName = trimSpan(t, Span{ nameEnd, prelude.b });
+        if (animationName.b > animationName.a + 1 &&
+            (t[animationName.a] == '\'' || t[animationName.a] == '"') &&
+            t[animationName.a] == t[animationName.b - 1]) {
+          animationName.a++; animationName.b--;
+        }
+        if (animationName.a < animationName.b) {
+          writeRuleHead(o, 3, order++, t + animationName.a, animationName.b - animationName.a);
+          o.u32(0);
+          uint32_t posChild = o.pos;
+          o.u32(0);
+          uint32_t childCount = emitKeyframes(t + block.a, block.b - block.a, o);
+          o.patchU32(posChild, childCount);
+          count++;
+        }
       } else if (equalsIgnoreCase(name, nameLen, "font-face", 9)) {
         uint32_t savePos = o.pos;
         bool saveOvf = o.ovf;
@@ -378,6 +416,10 @@ extern "C" {
 
 int aurora_css_ready(void) {
   return 1;
+}
+
+uint32_t aurora_css_capabilities(void) {
+  return 1;  // bit 0: @keyframes + keyframe 子规则
 }
 
 // wasm-ld 定义的堆起点：位于静态数据与栈之后，JS 从这里放输入/输出缓冲区

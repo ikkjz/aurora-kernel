@@ -131,25 +131,47 @@
     var d = decodeDecls(buf, p); p = d.next;
     var childCount = u32At(buf, p); p += 4;
 
+    var children = [];
+    for (var i = 0; i < childCount; i++) {
+      var c = decodeRule(buf, p);
+      p = c.next;
+      children.push(c.rule);
+    }
     var rule;
     if (type === 0) {
       rule = { type: 'style', selectorText: a, selectors: null, declarations: d.decls, order: order };
     } else if (type === 1) {
-      var children = [];
-      for (var i = 0; i < childCount; i++) {
-        var c = decodeRule(buf, p);
-        p = c.next;
-        children.push(c.rule);
-      }
       rule = { type: 'media', query: a, rules: children, order: order };
-    } else {
+    } else if (type === 2) {
       rule = { type: 'font-face', declarations: d.decls, order: order };
-    }
+    } else if (type === 3) {
+      var offsets = global.Aurora && global.Aurora.CSS && global.Aurora.CSS.keyframeOffsets;
+      if (!offsets) throw new Error('keyframe decoder unavailable');
+      var frames = [];
+      for (var k = 0; k < children.length; k++) {
+        var frame = children[k];
+        if (frame.type !== 'keyframe') throw new Error('invalid keyframe child');
+        var positions = offsets(frame.offsetText);
+        var decls = frame.declarations.filter(function (decl) { return !decl.important; });
+        if (positions.length && decls.length) frames.push({ offsets: positions, declarations: decls });
+      }
+      rule = { type: 'keyframes', name: a, keyframes: frames, order: order };
+    } else if (type === 4) {
+      rule = { type: 'keyframe', offsetText: a, declarations: d.decls };
+    } else throw new Error('unknown CSS rule type ' + type);
     return { rule: rule, next: p };
+  }
+
+  function cssCapabilities() {
+    var ex = state.exports;
+    var flags = ex && typeof ex.aurora_css_capabilities === 'function' ? ex.aurora_css_capabilities() >>> 0 : 0;
+    return { flags: flags, keyframes: !!(flags & 1) };
   }
 
   function cssParse(text) {
     var ex = state.exports;
+    // 直接使用桥的调用方也不能在老内核上悄悄丢掉 keyframes。
+    if (/@(?:-webkit-)?keyframes\b/i.test(String(text)) && !cssCapabilities().keyframes) return null;
     if (!ex || typeof ex.aurora_css_parse !== 'function') return null;
     if (typeof ex.aurora_css_ready !== 'function' || ex.aurora_css_ready() !== 1) return null;
     var mem = ex.memory;
@@ -1830,6 +1852,8 @@
         fullReady: state.fullReady,
         paintReady: state.paintReady,
         cssReady: state.cssReady,
+        cssKeyframes: cssCapabilities().keyframes,
+        cssCapabilities: cssCapabilities().flags,
         diag: state.diag,
         mediaReady: state.mediaReady,
         selectorReady: state.selectorReady,
@@ -1840,6 +1864,8 @@
     },
     /** C++ 解析 CSS 规则；返回 null 表示不可用（调用方回退 JS） */
     cssParse: cssParse,
+    /** 可叠加 CSS 格式能力；缺失新导出时 keyframes=false。 */
+    cssCapabilities: cssCapabilities,
     /** C++ 解析声明列表；返回 null 表示不可用 */
     cssParseDeclarations: cssParseDeclarations,
     /** C++ 媒体查询求值；返回 null 表示不可用 */

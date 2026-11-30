@@ -229,6 +229,81 @@
     node._timer = setTimeout(function () { node.classList.remove('show'); }, 2200);
   }
 
+  /* ---------------- 自研内核回退提示条（T4/T5） ---------------- */
+
+  var fallbackBannerState = { el: null };
+  // 初始不支持集合（M1 保守，OQ1 后续微调）
+  var FALLBACK_UNSUPPORTED = /<(video|audio|frameset|canvas)[\s>]/i;
+
+  function ensureFallbackBanner() {
+    if (fallbackBannerState.el) return fallbackBannerState.el;
+    var host = $('canvas-wrap') || document.body;
+    var wrap = el('div', 'fallback-banner');
+    wrap.setAttribute('role', 'alert');
+    var text = el('span', 'fb-text', '');
+    var close = el('button', 'fb-close', '×');
+    close.type = 'button';
+    close.title = '关闭';
+    wrap.appendChild(text);
+    wrap.appendChild(close);
+    close.addEventListener('click', hideFallbackBanner);
+    host.appendChild(wrap);
+    fallbackBannerState.el = wrap;
+    return wrap;
+  }
+
+  function showFallbackBanner(message) {
+    var wrap = ensureFallbackBanner();
+    var textNode = wrap.querySelector('.fb-text');
+    if (textNode) textNode.textContent = message;
+    wrap.classList.add('show');
+  }
+
+  function hideFallbackBanner() {
+    if (fallbackBannerState.el) fallbackBannerState.el.classList.remove('show');
+  }
+
+  // 新文档应用后评估是否需要回退提示条：
+  //  - 渲染失败（nodes==0 或 body 内无任何元素，仅骨架）→ 失败提示（T5）
+  //  - 含 video/audio/frameset/canvas → 能力不完整提示（T4）
+  // 仅对自研加载的真实 http(s) 页生效，不阻塞渲染
+  function engineBodyIsBlank(engine) {
+    if (!engine || !engine.doc) return true;
+    var body = null;
+    (function find(n) {
+      if (body || !n || !n.children) return;
+      if (n.nodeType === 1 && n.tagName === 'body') { body = n; return; }
+      for (var i = 0; i < n.children.length; i++) find(n.children[i]);
+    })(engine.doc);
+    if (!body) return true;
+    function hasElement(n) {
+      if (!n || !n.children) return false;
+      for (var i = 0; i < n.children.length; i++) {
+        var c = n.children[i];
+        if (c.nodeType === 1) return true;
+        if (hasElement(c)) return true;
+      }
+      return false;
+    }
+    return !hasElement(body);
+  }
+
+  function evaluateFallbackBanner(engine) {
+    if (!engine || !global.__auroraKernelMode) { hideFallbackBanner(); return; }
+    var url = String(engine.url || '');
+    if (!/^https?:\/\//i.test(url)) { hideFallbackBanner(); return; }
+    // 先剔除 HTML 注释，避免注释里的 <video> 等字面量触发误报（canvas 误报为 M1 保守策略，OQ1 再调）
+    var html = String(engine.source || '').replace(/<!--[\s\S]*?-->/g, '');
+    var nodes = (engine.stats && engine.stats.nodes) || 0;
+    if (nodes === 0 || engineBodyIsBlank(engine)) {
+      showFallbackBanner('自研内核未能渲染此页面');
+    } else if (FALLBACK_UNSUPPORTED.test(html)) {
+      showFallbackBanner('此页面可能无法被自研内核完整渲染');
+    } else {
+      hideFallbackBanner();
+    }
+  }
+
   function fetchJSON(url, timeout) {
     return new Promise(function (resolve, reject) {
       if (typeof fetch !== 'function') { reject(new Error('no fetch')); return; }
@@ -290,12 +365,28 @@
     loadRemoteBits();
     initWeather();
 
-    const page = readInitialPage();
-    if (page) {
+    const postRestore = global.__auroraPostRestoreURL || (new URLSearchParams(location.search).get('auroraRestoreMethod') === 'POST' && readInitialExternalURL());
+    const externalURL = readInitialExternalURL();
+    if (postRestore) {
+      const engine = ensureActiveEngine();
+      if (engine) { hideHome(); engine.showPostRestore(postRestore); }
+    } else if (externalURL) {
       const engine = ensureActiveEngine();
       if (engine) {
         hideHome();
-        engine.loadBuiltIn(page === 'start' ? 'start' : page);
+        engine.navigate(externalURL).then(function () {
+          const params = new URLSearchParams(location.search);
+          engine.scrollTo(Number(params.get('auroraScrollY')) || 0, Number(params.get('auroraScrollX')) || 0);
+        });
+      }
+    } else {
+      const page = readInitialPage();
+      if (page) {
+        const engine = ensureActiveEngine();
+        if (engine) {
+          hideHome();
+          engine.loadBuiltIn(page === 'start' ? 'start' : page);
+        }
       }
     }
 
@@ -323,6 +414,18 @@
       const params = new URLSearchParams(location.search);
       const page = params.get('page');
       if (page && global.Aurora.Samples.get(page)) return page;
+    } catch (e) { /* ignore */ }
+    return '';
+  }
+
+  // 自研内核模式：aurora://kernel?url=<真实URL> 时，启动即由自研引擎加载该真实网页
+  function readInitialExternalURL() {
+    try {
+      // URLSearchParams.get 已对 query 值做一次百分号解码；原生侧仅编码一次，
+      // 故不再二次 decodeURIComponent，避免含字面 % 的真实 URL 被破坏
+      const params = new URLSearchParams(location.search);
+      const raw = params.get('url');
+      if (raw && /^https?:\/\//i.test(raw)) return raw;
     } catch (e) { /* ignore */ }
     return '';
   }
@@ -891,6 +994,7 @@
     if (!engine) { hideProgress(); return; }
     showProgress();
     hideHome();
+    hideFallbackBanner();
     const result = engine.navigate(url);
     if (result && typeof result.then === 'function') {
       result.then(hideProgress, hideProgress);
@@ -1579,11 +1683,17 @@
       state.logsLen = 0;
       (engine.logs || []).forEach(renderLogLine);
       updateStylePanel(engine);
+      evaluateFallbackBanner(engine);
     }
 
     updateInfo(engine);
     if (!light) updateStylePanel(engine);
     document.title = (engine.title || 'Aurora') + ' · Aurora 内核';
+
+    // 自研加载真实网页完成：把真实 URL 同步给原生外壳（地址栏显示 + 回退目标）
+    if (!light && /^https?:\/\//i.test(engine.url) && global.AuroraShell && typeof global.AuroraShell.urlSync === 'function') {
+      global.AuroraShell.urlSync(engine.url);
+    }
   }
 
   function showProgress() {

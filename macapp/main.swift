@@ -23,7 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             fflush(stdout)
         }
 
-        if ProcessInfo.processInfo.environment["AURORA_SELFTEST"] == "1" {
+        if WebViewFactory.isSelfTest {
             controller.startSelfTestIfNeeded()
         }
     }

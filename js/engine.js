@@ -84,10 +84,12 @@
 
   // 三次贝塞尔缓动：牛顿迭代解 x(u)=t，再取 y(u)
   function transitionEase(name, t) {
+    if (global.Aurora.Timeline) return global.Aurora.Timeline.ease(name, t);
     if (t <= 0) return 0;
     if (t >= 1) return 1;
     const key = String(name || 'ease').trim().toLowerCase();
-    if (key === 'linear' || key === 'step-start' || key === 'step-end') return t;
+    if (global.Aurora.Timeline) return global.Aurora.Timeline.ease(key, t);
+    if (key === 'linear') return t;
     let pts = TRANSITION_EASING[key];
     if (pts === undefined) {
       const m = key.match(/^cubic-bezier\(([^)]+)\)$/);
@@ -163,7 +165,7 @@
   }
 
   function transitionValueAt(anim, now) {
-    if (now <= anim.start) return anim.from;
+    if (now < anim.start) return anim.from;
     const p = Math.min(1, (now - anim.start) / anim.dur);
     return transitionMix(anim.from, anim.to, transitionEase(anim.easing, p));
   }
@@ -232,6 +234,19 @@
       this._transitionAnims = new Map();
       this._transitionRAF = null;
       this.jsEnabled = true;
+      this._navigationGen = 0;
+      this._resourceControllers = new Set();
+      this._loading = false;
+      this._requestMethod = 'GET';
+      this._requestBody = null;
+      this._requestHeaders = {};
+      this._listeners = [];
+      this._inputSamples = [];
+      this._frameGeneration = 0;
+      this._fallbackUsed = false;
+      this.invalidation = new global.Aurora.Invalidation(this);
+      this.textInput = new global.Aurora.TextInput.Adapter(this);
+      this.timeline = new global.Aurora.Timeline.Runtime(this);
 
       this.onUpdate = options && options.onUpdate || function () {};
       this.onLog = options && options.onLog || function () {};
@@ -340,7 +355,6 @@
         this._dlCache = null;
         this.layoutResult = null;
         this.styleResult = null;
-        this.resetTransitions();
         this.stopCaretBlink();
         if (this._relayoutTimer) clearTimeout(this._relayoutTimer);
         this._relayoutTimer = null;
@@ -378,13 +392,59 @@
 
     emitUpdate(light) {
       if (this._destroyed) return;
+      if (global.AuroraShell && typeof global.AuroraShell.historySync === 'function') {
+        global.AuroraShell.historySync(this.shellState());
+      }
       this.onUpdate(this, light ? { light: true } : null);
+    }
+
+    shellState() {
+      return { url: this.url, title: this.title, canGoBack: this.canGoBack(),
+        canGoForward: this.canGoForward(), loading: this._loading, method: this._requestMethod,
+        failed: !!this._loadError, documentGeneration: this.docGen,
+        scrollX: this.scrollX, scrollY: this.scrollY };
+    }
+
+    beginNavigation() {
+      this.captureHistory();
+      this._navigationGen++;
+      this._resourceControllers.forEach(function (controller) { controller.abort(); });
+      this._resourceControllers.clear();
+      this._sheetCache = new Map();
+      this.invalidation.cancel(true);
+      this.textInput.blur();
+      this.closeSelect();
+      this.stopCaretBlink();
+      this.invalidation.cancel(true);
+      this._pressedElement = null;
+      this.cancelProgressivePaint();
+      this._loading = true;
+      this._loadError = null;
+      return this._navigationGen;
+    }
+
+    fetchResource(url, options) {
+      const init = Object.assign({}, options || {});
+      const controller = new AbortController();
+      init.signal = controller.signal;
+      this._resourceControllers.add(controller);
+      return fetch(url, init).then(async (response) => {
+        // 读取正文也属于请求生命周期，导航取消后不可再提交。
+        const text = await response.text();
+        return { ok: response.ok, status: response.status, statusText: response.statusText,
+          url: response.url || url, headers: response.headers, text: function () { return Promise.resolve(text); } };
+      }).finally(() => this._resourceControllers.delete(controller));
     }
 
     /* ---------------- 加载 ---------------- */
 
     async load(html, url, options) {
       const opts = options || {};
+      const nav = opts.navigationGeneration != null ? opts.navigationGeneration : this.beginNavigation();
+      if (this._destroyed || nav !== this._navigationGen) return;
+      this._requestMethod = opts.method || 'GET';
+      this._requestBody = opts.body || null;
+      this._requestHeaders = opts.headers || {};
       const t0 = performance.now();
       const base = /^https?:/i.test(url) ? url : location.href;
       // 轻量时间线：排查首屏/沙箱耗时的顺序问题（探针可读）
@@ -409,8 +469,10 @@
         await this.applyDocument(html, url, {
           pushHistory: false,
           light: true,
-          sheetsTimeout: 600
+          sheetsTimeout: 600,
+          navigationGeneration: nav
         });
+        if (this._destroyed || nav !== this._navigationGen) return;
         this.stats.firstPaint = performance.now() - firstPaintT0;
         this._progMark('static-end');
 
@@ -421,15 +483,20 @@
         const sandboxT0 = performance.now();
         this._progMark('sandbox-start');
         const rendered = await this.executeInSandbox(html, url);
+        if (this._destroyed || nav !== this._navigationGen) return;
         sandboxWait = performance.now() - sandboxT0;
         this._progMark('sandbox-end');
         if (rendered && rendered.html) html = rendered.html;
       }
 
-      await this.applyDocument(html, url, { pushHistory: opts.pushHistory });
+      if (this._destroyed || nav !== this._navigationGen) return;
+      await this.applyDocument(html, url, { pushHistory: opts.pushHistory, navigationGeneration: nav, state: opts.state });
+      if (this._destroyed || nav !== this._navigationGen) return;
+      this._loading = false;
       this._progMark('final-end');
       this.stats.sandbox = sandboxWait;
       this.stats.load = performance.now() - t0;
+      this.emitUpdate();
     }
 
     /** 应用一份 HTML：解析 → 样式 → 布局 → 绘制 → 通知外壳 */
@@ -437,9 +504,16 @@
       const opts = options || {};
       const t0 = performance.now();
       // 标签已关闭：放弃后续解析/布局，避免操作已销毁的画布
-      if (this._destroyed) return;
+      if (this._destroyed || (opts.navigationGeneration != null && opts.navigationGeneration !== this._navigationGen)) return;
+      const nav = this._navigationGen;
       this._suppressRefresh = false;
+      this.textInput.blur();
+      this.invalidation.cancel(true);
+      this.invalidation.bump('structure');
+      this.timeline.reset();
 
+      this.images.forEach(function (image) { image.onload = null; image.onerror = null; });
+      this.images = new Map();
       this.source = html;
       this.url = url;
       this.baseURL = /^https?:/i.test(url) ? url : location.href;
@@ -449,6 +523,12 @@
       this.cancelProgressivePaint();
       const htmlT0 = performance.now();
       this.doc = global.Aurora.HTML.parse(html);
+      global.Aurora.Forms.initialize(this.doc);
+      if (opts.state && opts.state.controls) global.Aurora.Forms.restore(this.doc, opts.state.controls);
+      const baseElement = this.findTag(this.doc, 'base');
+      if (baseElement && baseElement.attributes.href) {
+        try { this.baseURL = new URL(baseElement.attributes.href, this.baseURL).href; } catch (e) { /* ignore */ }
+      }
       this.stats.htmlParse = performance.now() - htmlT0;
       this.sheets = [];
       this._forcedReveal = false;
@@ -471,10 +551,13 @@
       const links = this.collectStylesheetLinks();
       const sheetT0 = performance.now();
       if (links.length) await this.loadExternalSheets(links, opts.sheetsTimeout);
+      if (this._destroyed || nav !== this._navigationGen) return;
       this.stats.sheets = performance.now() - sheetT0;
 
       this.title = this.extractTitle();
+      if (opts.state) this.restoreViewState(opts.state);
       this.refresh();
+      if (opts.state) { this.restoreViewState(opts.state); this.paint(); }
 
       this.preloadImages();
 
@@ -1053,6 +1136,7 @@
     registerFontFaces(sheet, baseURL) {
       if (typeof FontFace === 'undefined' || !document.fonts) return;
       const self = this;
+      const generation = this.docGen;
       const faces = [];
       (function collect(rules) {
         for (let i = 0; i < rules.length; i++) {
@@ -1085,7 +1169,9 @@
           try {
             const face = new FontFace(family, source, descriptors);
             face.load().then(function (loaded) {
+              if (self._destroyed || generation !== self.docGen) return;
               document.fonts.add(loaded);
+              self.fontVersion = (self.fontVersion || 0) + 1;
               self._fonts.add(family);
               global.Aurora.Paint.clearMeasureCache();
               self.scheduleRefresh();
@@ -1129,7 +1215,7 @@
         let abs;
         try { abs = new URL(raw, base).href; } catch (e) { continue; }
         if (cache.has(abs)) continue;
-        cache.set(abs, fetch(abs, { mode: 'cors', credentials: 'omit' })
+        cache.set(abs, this.fetchResource(abs, { mode: 'cors', credentials: 'omit' })
           .then(function (res) { return res.ok ? res.text() : ''; })
           .catch(function () { return ''; }));
       }
@@ -1145,6 +1231,7 @@
 
     async loadExternalSheets(linkEls, timeoutMs) {
       const self = this;
+      const generation = this.docGen;
       const viewport = this.viewport;
       const slot = new Array(linkEls.length).fill(null);
       // 并行拉取，结果按文档顺序拼接，保证层叠顺序正确
@@ -1157,7 +1244,7 @@
         if (seenURL.has(abs)) return Promise.resolve();
         seenURL.add(abs);
         const fetchSheet = function () {
-          return fetch(abs, { mode: 'cors', credentials: 'omit' }).then(function (res) {
+          return self.fetchResource(abs, { mode: 'cors', credentials: 'omit' }).then(function (res) {
             if (!res.ok) throw new Error('HTTP ' + res.status);
             return res.text();
           });
@@ -1176,7 +1263,7 @@
       const pending = jobs.length;
       this._pendingSheets = (this._pendingSheets || 0) + pending;
       jobs.forEach(function (job) {
-        job.then(function () { self._pendingSheets = Math.max(0, (self._pendingSheets || 1) - 1); });
+        job.then(function () { if (generation === self.docGen) self._pendingSheets = Math.max(0, (self._pendingSheets || 1) - 1); });
       });
 
       const applied = new Array(slot.length).fill(false);
@@ -1247,15 +1334,32 @@
       if (this.images.has(abs)) return this.images.get(abs);
       const img = new Image();
       const self = this;
+      const generation = this.docGen;
       this.images.set(abs, img);
       img.onload = function () {
+        if (img._blobUrl) { URL.revokeObjectURL(img._blobUrl); img._blobUrl = null; }
+        if (self._destroyed || generation !== self.docGen) return;
         self.scheduleRelayout();
         self.log('info', '图片已加载: ' + abs.split('/').pop() + ' (' + img.naturalWidth + '×' + img.naturalHeight + ')');
       };
       img.onerror = function () {
+        if (img._blobUrl) { URL.revokeObjectURL(img._blobUrl); img._blobUrl = null; }
+        if (self._destroyed || generation !== self.docGen) return;
         self.log('warn', '图片加载失败: ' + abs);
         self.scheduleRelayout();
       };
+      // 部分图床（如 hdslb.com）按 Referer 防盗链，宿主页面直连会带 aurora.local 来源被 403；
+      // 外壳代理请求不带该 Referer，改走代理拉取字节后以 blob URL 喂给 Image，失败再回退直连。
+      if (/^https?:/i.test(abs) && typeof window.__auroraFetchBinary === 'function') {
+        window.__auroraFetchBinary(abs).then(function (buf) {
+          const blobUrl = URL.createObjectURL(new Blob([buf]));
+          img._blobUrl = blobUrl;
+          img.src = blobUrl;
+        }).catch(function () {
+          img.src = abs;
+        });
+        return img;
+      }
       img.src = abs;
       return img;
     }
@@ -1264,9 +1368,9 @@
     imageSourceOf(el) {
       if (!el || el.nodeType !== 1 || !el.attributes) return '';
       const a = el.attributes;
+      el._imageDensity = 1;
       const usable = function (u) {
-        return typeof u === 'string' && u.trim() && !/^data:image\/(gif|svg\+xml)/i.test(u.trim()) &&
-          !/^about:blank$/i.test(u.trim());
+        return typeof u === 'string' && u.trim() && !/^about:blank$/i.test(u.trim());
       };
       const lazyKeys = ['data-src', 'data-original', 'data-lazy-src', 'data-actualsrc',
         'data-original-src', 'data-lazyload', 'data-echo', 'data-url'];
@@ -1274,46 +1378,78 @@
         const v = a[lazyKeys[i]];
         if (usable(v)) return v.trim();
       }
-      const bestFromSrcset = function (set) {
+      const self = this;
+      const bestFromSrcset = function (set, sizes, includeSrc) {
         if (!set) return '';
-        const parts = String(set).split(/,\s+/);
-        let pick = '';
-        for (let i = 0; i < parts.length; i++) {
-          const seg = parts[i].trim().split(/\s+/)[0];
-          if (usable(seg)) pick = seg;
+        let slot = self.viewport.width;
+        const entries = global.Aurora.CSS.splitTopLevel(String(sizes || ''), ',');
+        for (let i = 0; i < entries.length; i++) {
+          const entry = entries[i].trim();
+          const match = entry.match(/^(?:(.*)\s+)?([^\s]+)$/);
+          if (!match || (match[1] && !global.Aurora.CSS.matchesMedia(match[1], self.viewport))) continue;
+          const size = global.Aurora.Style.resolveLength(match[2], {
+            viewport: self.viewport, fontSize: 16, rootFontSize: self.doc && self.doc.documentElement &&
+              self.doc.documentElement._style ? self.doc.documentElement._style.fontSize : 16
+          });
+          if (size != null && size > 0) { slot = size; break; }
         }
-        return pick;
+        const candidates = [];
+        // URL 中可以包含逗号（例如 data URL）；描述符后面的逗号才是分隔符。
+        let rest = String(set);
+        while (rest) {
+          rest = rest.replace(/^[\s,]+/, '');
+          const urlMatch = /^\S+/.exec(rest);
+          if (!urlMatch) break;
+          let url = urlMatch[0];
+          rest = rest.slice(url.length);
+          let descriptor = '';
+          if (/,$/.test(url)) url = url.replace(/,+$/, '');
+          else {
+            const end = rest.indexOf(',');
+            descriptor = (end < 0 ? rest : rest.slice(0, end)).trim();
+            rest = end < 0 ? '' : rest.slice(end + 1);
+          }
+          const d = /^(\d+(?:\.\d+)?)(w|x)$/.exec(descriptor);
+          if (descriptor && !d) continue;
+          const density = d ? (d[2] === 'w' ? Number(d[1]) / slot : Number(d[1])) : 1;
+          if (usable(url) && density > 0) candidates.push({ url: url, density: density, width: d && d[2] === 'w' });
+        }
+        if (!candidates.length) return '';
+        if (includeSrc && candidates.every(function (c) { return !c.width && c.density !== 1; }) && usable(a.src)) {
+          candidates.push({ url: a.src.trim(), density: 1 });
+        }
+        candidates.sort(function (x, y) { return x.density - y.density; });
+        const target = self.dpr || 1;
+        const pick = candidates.find(function (c) { return c.density >= target; }) || candidates[candidates.length - 1];
+        el._imageDensity = pick.density;
+        return pick.url;
       };
       // <picture> 内的 <source srcset>
       if (el.tagName === 'img' && el.parent && el.parent.tagName === 'picture') {
         const kids = el.parent.children || [];
         for (let i = 0; i < kids.length; i++) {
           if (kids[i].tagName === 'source') {
-            const u = bestFromSrcset(kids[i].attributes.srcset);
+            const source = kids[i].attributes;
+            if (source.media && !global.Aurora.CSS.matchesMedia(source.media, this.viewport)) continue;
+            const u = bestFromSrcset(source.srcset, source.sizes || a.sizes, false);
             if (u) return u;
           }
         }
       }
-      const fromSet = bestFromSrcset(a.srcset || a['data-srcset']);
+      const fromSet = bestFromSrcset(a.srcset || a['data-srcset'], a.sizes, true);
       if (fromSet) return fromSet;
       if (usable(a.src)) return a.src.trim();
       return '';
     }
 
-    getImageSize(src) {
+    getImageSize(src, element) {
       if (!src) return null;
       const img = this.getImage(src);
       if (img && img.complete && img.naturalWidth) {
-        return { w: img.naturalWidth, h: img.naturalHeight };
+        const density = element && element._imageDensity > 0 ? element._imageDensity : 1;
+        return { w: img.naturalWidth / density, h: img.naturalHeight / density };
       }
-      const alt = this.findImageElement(src);
-      if (alt) {
-        const w = parseFloat(alt.attributes.width);
-        const h = parseFloat(alt.attributes.height);
-        if (!isNaN(w) || !isNaN(h)) {
-          return { w: isNaN(w) ? (h * 1.5) : w, h: isNaN(h) ? (w * 0.75) : h };
-        }
-      }
+      // 未解码前不猜测比例；HTML 宽高属性由样式层处理，解码后沿用现有合并重排。
       return { w: 0, h: 0 };
     }
 
@@ -1346,49 +1482,60 @@
       return input;
     }
 
-    navigate(raw) {
+    async navigate(raw, request) {
       const input = this.normalizeInput(raw);
-      if (!input) return;
-      if (input === 'about:start' || input === 'aurora://start') {
-        const page = global.Aurora.Samples.get('start');
-        return this.load(page.html, 'about:start', { pushHistory: true }).then(() => this.emitUpdate());
-      }
+      if (!input || this._destroyed) return;
+      const init = request || {};
+      if (input === 'about:start' || input === 'aurora://start') return this.loadBuiltIn('start');
       if (input.indexOf('aurora://') === 0) {
-        const key = input.slice('aurora://'.length).replace(/\/$/, '');
-        const page = global.Aurora.Samples.get(key);
-        if (page) {
-          return this.load(page.html, 'aurora://' + key, { pushHistory: true }).then(() => this.emitUpdate());
-        }
-        return this.showErrorPage(input, '内置页面不存在: ' + key);
+        return this.loadBuiltIn(input.slice('aurora://'.length).replace(/\/$/, ''));
       }
-      if (/^javascript:/i.test(input)) {
-        this.log('warn', '出于安全考虑，本内核不执行 javascript: 链接');
-        return Promise.resolve();
+      if (!/^https?:\/\//i.test(input)) {
+        this.log('warn', '不支持的导航协议');
+        return;
       }
-      if (/^(mailto|tel):/i.test(input)) {
-        this.log('info', '忽略外部协议链接: ' + input);
-        return Promise.resolve();
-      }
-
-      const self = this;
-      let finalURL = input;
-      this.log('info', '正在请求: ' + input);
-      return fetch(input, { mode: 'cors', credentials: 'omit' })
-        .then(function (res) {
-          if (!res.ok) throw new Error('HTTP ' + res.status + ' ' + res.statusText);
-          finalURL = res.url || input;
-          return res.text();
-        })
-        .then(function (text) {
-          return self.load(text, finalURL, { pushHistory: true });
-        })
-        .catch(function (err) {
-          self.log('error', '页面加载失败: ' + err.message + '（可能受同源策略限制，可粘贴 HTML 源码直接渲染）');
-          self.showErrorPage(input, err.message);
+      const method = String(init.method || 'GET').toUpperCase();
+      if (method !== 'GET' && method !== 'POST') throw new Error('不支持的请求方法');
+      const nav = this.beginNavigation();
+      this.emitUpdate(true);
+      try {
+        const response = await this.fetchResource(input, {
+          method: method, body: method === 'POST' ? init.body : undefined,
+          headers: init.headers || {}, mode: 'cors', credentials: 'omit'
         });
+        if (nav !== this._navigationGen || this._destroyed) return;
+        if (!response.ok) throw new Error('HTTP ' + response.status + ' ' + response.statusText);
+        const html = await response.text();
+        if (nav !== this._navigationGen || this._destroyed) return;
+        await this.load(html, response.url || input, { pushHistory: true,
+          navigationGeneration: nav, method: method, body: init.body, headers: init.headers });
+      } catch (error) {
+        if (nav !== this._navigationGen || this._destroyed || error.name === 'AbortError') return;
+        this._loadError = error.message;
+        this.log('error', '页面加载失败: ' + error.message);
+        await this.showErrorPage(input, error.message, nav);
+      } finally {
+        if (nav === this._navigationGen) { this._loading = false; this.emitUpdate(); }
+      }
     }
 
-    showErrorPage(url, message) {
+    showPostRestore(url) {
+      this._postRestore = true;
+      return this.load('<!doctype html><html><head><title>表单页面已安全恢复</title></head><body><h1>表单页面已安全恢复</h1><p>未重新发送 POST 请求；表单正文不会保存到磁盘。</p><a href="' + escapeHTML(url) + '">以 GET 打开原地址</a></body></html>', url,
+        { method: 'POST', _sandboxed: true });
+    }
+
+    reload() {
+      if (this._postRestore) { this.log('warn', '表单正文未持久化，请通过链接重新打开'); return Promise.resolve(false); }
+      if (this._requestMethod === 'POST') {
+        if (!global.confirm || !global.confirm('重新提交表单？此操作会再次发送 POST 请求。')) return Promise.resolve(false);
+      }
+      if (/^https?:/i.test(this.url)) return this.navigate(this.url, {
+        method: this._requestMethod, body: this._requestBody, headers: this._requestHeaders });
+      return this.load(this.source, this.url, { pushHistory: false });
+    }
+
+    showErrorPage(url, message, navigationGeneration) {
       const bridge = !!(global.webkit && global.webkit.messageHandlers && global.webkit.messageHandlers.auroraFetch);
       const hint = bridge
         ? '<p>可能原因：域名无法解析、网络不可达，或对方服务器拒绝连接。你可以：</p>' +
@@ -1412,20 +1559,66 @@
         hint,
         '</div></div></body></html>'
       ].join('');
-      this.load(html, url, { pushHistory: true });
+      return this.load(html, url, { pushHistory: true, navigationGeneration: navigationGeneration });
     }
 
     loadBuiltIn(key) {
       const page = global.Aurora.Samples.get(key);
-      if (!page) return;
-      this.load(page.html, key === 'start' ? 'about:start' : 'aurora://' + key, { pushHistory: true });
+      if (!page) return Promise.resolve();
+      return this.load(page.html, key === 'start' ? 'about:start' : 'aurora://' + key, { pushHistory: true });
     }
 
     /* ---------------- 历史 ---------------- */
 
+    findTag(root, name) {
+      if (!root) return null;
+      if (root.tagName === name) return root;
+      for (const child of root.children || []) {
+        const found = this.findTag(child, name);
+        if (found) return found;
+      }
+      return null;
+    }
+
+    viewState() {
+      const scrollers = [];
+      const walk = (node, path) => {
+        if (node._scrollX || node._scrollY) scrollers.push({ path: path, x: node._scrollX || 0, y: node._scrollY || 0 });
+        (node.children || []).forEach((child, i) => walk(child, path.concat(i)));
+      };
+      if (this.doc) walk(this.doc, []);
+      return { scrollX: this.scrollX, scrollY: this.scrollY, scrollers: scrollers,
+        controls: this.doc ? global.Aurora.Forms.snapshot(this.doc) : null };
+    }
+
+    captureHistory() {
+      const entry = this.history[this.historyIndex];
+      if (entry && this.doc && entry.documentGeneration === this.docGen) entry.state = this.viewState();
+    }
+
+    restoreViewState(state) {
+      if (!state || !this.doc) return;
+      if (state.controls) global.Aurora.Forms.restore(this.doc, state.controls);
+      for (const saved of state.scrollers || []) {
+        let node = this.doc;
+        for (const i of saved.path) node = node && (node.children || [])[i];
+        if (!node) continue;
+        node._scrollX = saved.x; node._scrollY = saved.y;
+        if (node._box) { node._box.scrollX = saved.x; node._box.scrollY = saved.y; }
+      }
+      this.scrollX = Math.max(0, state.scrollX || 0);
+      this.scrollY = Math.max(0, state.scrollY || 0);
+      if (this.layoutResult) {
+        this.scrollX = clamp(this.scrollX, 0, this.maxScrollX());
+        this.scrollY = clamp(this.scrollY, 0, this.maxScrollY());
+      }
+    }
+
     pushHistory() {
       this.history = this.history.slice(0, this.historyIndex + 1);
-      this.history.push({ url: this.url, html: this.source, scrollY: this.scrollY, title: this.title });
+      this.history.push({ url: this.url, html: this.source, title: this.title, state: this.viewState(),
+        method: this._requestMethod, body: this._requestBody, headers: this._requestHeaders,
+        documentGeneration: this.docGen });
       this.historyIndex = this.history.length - 1;
     }
 
@@ -1433,27 +1626,23 @@
     canGoForward() { return this.historyIndex >= 0 && this.historyIndex < this.history.length - 1; }
 
     goBack() {
-      if (!this.canGoBack()) return;
-      this.historyIndex--;
-      const entry = this.history[this.historyIndex];
-      this.restoreEntry(entry);
+      if (!this.canGoBack()) return Promise.resolve();
+      const nav = this.beginNavigation();
+      return this.restoreEntry(this.history[--this.historyIndex], nav);
     }
 
     goForward() {
-      if (!this.canGoForward()) return;
-      this.historyIndex++;
-      const entry = this.history[this.historyIndex];
-      this.restoreEntry(entry);
+      if (!this.canGoForward()) return Promise.resolve();
+      const nav = this.beginNavigation();
+      return this.restoreEntry(this.history[++this.historyIndex], nav);
     }
 
-    restoreEntry(entry) {
-      const self = this;
-      this.load(entry.html, entry.url, { pushHistory: false }).then(function () {
-        self.scrollY = clamp(entry.scrollY || 0, 0, self.maxScrollY());
-        self.paint();
-        self.paintOverlay();
-        self.emitUpdate();
-      });
+    async restoreEntry(entry, nav) {
+      await this.load(entry.html, entry.url, { pushHistory: false, _sandboxed: true,
+        navigationGeneration: nav, state: entry.state, method: entry.method,
+        body: entry.body, headers: entry.headers });
+      if (this.history[this.historyIndex] === entry) entry.documentGeneration = this.docGen;
+      this.emitUpdate();
     }
 
     /* ---------------- 样式 / 布局 / 绘制 ---------------- */
@@ -1463,11 +1652,18 @@
       const opts = options || {};
       try {
         const t0 = performance.now();
+        this.invalidation.cancel(true);
+        this.invalidation.bump('style');
+        this.cancelProgressivePaint();
         this.styleResult = global.Aurora.Style.computeAll(this.doc, this.sheets, this.viewport, this.state, { kernelStyle: this.useKernelStyle });
+        this.timeline.sync(this.doc, this.styleResult, this.sheets);
+        if (this.timeline.active) this.scheduleTransitionTick();
         // 样式重算会覆盖 el._style：立刻把进行中/新触发的过渡值写回，再交给布局
         this.syncTransitions();
         const t1 = performance.now();
         this.layoutResult = global.Aurora.Layout.layout(this.doc, this);
+        this.invalidation.bump('geometry');
+        this.recordLayout();
         // 部分站点用 body{display:none} + 脚本再显示；无脚本时这里兜底强制显示
         // 注意：每次重绘都要重新兜底，否则图片加载触发的重绘会把 body 又藏回去
         if ((this.layoutResult.boxCount || 0) < 3 && this.doc && this.doc.body &&
@@ -1492,7 +1688,7 @@
           this.scrollY = Math.round(clamp(opts.scrollRatio, 0, 1) * maxScroll);
         }
         this.scrollY = clamp(this.scrollY, 0, this.maxScrollY());
-        this.scrollX = 0;
+        this.scrollX = clamp(this.scrollX, 0, this.maxScrollX());
         const previousTier = this.perf.tier;
         this.perf.sample({ frameMs: this.stats.paintTotalMs || 0, boxes: this.layoutResult.boxCount });
         if (this.perf.tier !== previousTier) this.setupCanvas();
@@ -1534,6 +1730,7 @@
       this.cancelProgressivePaint();
       this.paintFrame();
       this._paintCount++;
+      this.commitFrame();
       this.stats.paintBands = 1;
       this.stats.paintFirstBandMs = 0;
       this.stats.paintTotalMs = 0;
@@ -1552,6 +1749,31 @@
       const resolvers = this._paintIdleResolvers;
       this._paintIdleResolvers = [];
       resolvers.forEach(function (resolve) { resolve(); });
+    }
+
+    commitFrame() {
+      this._frameGeneration++;
+      this.invalidation.versions.committed = this._frameGeneration;
+      this.invalidation.counters.paintFrames++;
+      this.textInput.position();
+      if (this._pendingInput != null) {
+        this._inputSamples.push(Math.max(0, performance.now() - this._pendingInput));
+        if (this._inputSamples.length > 1000) this._inputSamples.shift();
+        this._pendingInput = null;
+      }
+    }
+
+    markInput() { if (this._pendingInput == null) this._pendingInput = performance.now(); }
+
+    async whenIdle(timeout) {
+      const deadline = performance.now() + (timeout || 15000);
+      while (this._loading || this.invalidation.level || this._paintRAF || this.pendingSheets()) {
+        if (this._destroyed) throw new Error('Engine destroyed');
+        if (performance.now() > deadline) throw new Error('Engine idle timeout');
+        if (this.invalidation.level && this._active && !this._suppressRefresh) this.invalidation.flush();
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      await this.whenPaintIdle();
     }
 
     whenPaintIdle() {
@@ -1595,6 +1817,7 @@
         } else {
           self._paintRAF = null;
           self.stats.paintTotalMs = performance.now() - start;
+          self.commitFrame();
           self._finishPaint();
         }
       }
@@ -1617,6 +1840,14 @@
       if (this._active === active) return;
       this._active = active;
       if (!active) {
+        this._pausedAt = performance.now();
+        this.timeline.pause(this._pausedAt);
+        this.textInput.blur();
+        this.closeSelect();
+        this._pressedElement = null;
+        this.state.active = null;
+        this._wheelDX = this._wheelDY = 0;
+        this.invalidation.cancel(false);
         this.cancelProgressivePaint();
         this.stopCaretBlink();
         if (this._transitionRAF) { cancelAnimationFrame(this._transitionRAF); this._transitionRAF = null; }
@@ -1624,7 +1855,14 @@
       } else {
         this._suppressRefresh = false;
         if (this.focusElement) this.startCaretBlink();
-        if (this._transitionAnims.size) this.scheduleTransitionTick();
+        const resumedAt = performance.now();
+        if (this._pausedAt != null) {
+          const delta = resumedAt - this._pausedAt;
+          this._transitionAnims.forEach(anims => anims.forEach(anim => { anim.start += delta; }));
+          this._pausedAt = null;
+        }
+        this.timeline.resume(resumedAt);
+        if (this._transitionAnims.size || this.timeline.active) this.scheduleTransitionTick();
         this.scheduleRefresh();
       }
     }
@@ -1635,31 +1873,32 @@
     // 期间必须重建，因此 _transitionAnims 非空时绕过缓存、每帧重建，保证逐像素正确。
     // 命中场景：静态页、滚动、悬停等不改变样式/布局结构的重绘。
     _getDisplayListOps(K) {
-      const transitioning = !!(this._transitionAnims && this._transitionAnims.size);
+      const transitioning = !!(this._transitionAnims && this._transitionAnims.size) || this.timeline.active;
       if (!transitioning && this._dlCache &&
           this._dlCache.styleResult === this.styleResult &&
-          this._dlCache.layoutResult === this.layoutResult) {
+          this._dlCache.layoutResult === this.layoutResult && this._dlCache.version === this.invalidation.key()) {
         return this._dlCache.ops;
       }
       const dl = K.recordDisplayList(this.doc, this);
       const ops = dl && dl.ops;
       if (!transitioning && ops && ops.length) {
-        this._dlCache = { styleResult: this.styleResult, layoutResult: this.layoutResult, ops: ops };
+        this._dlCache = { styleResult: this.styleResult, layoutResult: this.layoutResult, ops: ops, version: this.invalidation.key() };
       } else if (transitioning) {
         this._dlCache = null;   // 过渡期间不保留旧缓存，结束后下帧重建
       }
       return ops;
     }
 
-    scheduleRefresh() {
-      if (this._dormant || !this._active || this._suppressRefresh || this._refreshScheduled) return;
-      this._refreshScheduled = true;
-      const self = this;
-      requestAnimationFrame(function () {
-        self._refreshScheduled = false;
-        if (self._destroyed || !self._active) return;
-        self.refresh();
-      });
+    scheduleRefresh(reason) {
+      this.invalidation.request('style', null, reason || 'style-change');
+    }
+
+    recordLayout() {
+      const details = this.layoutResult && this.layoutResult.incremental || {};
+      this.invalidation.counters.visited += details.visited || 0;
+      this.invalidation.counters.reused += details.reused || 0;
+      this._layoutMode = this.layoutResult && this.layoutResult.mode || 'full';
+      this._layoutFallback = details.reason || null;
     }
 
     /* ---------------- 过渡动画 ---------------- */
@@ -1753,10 +1992,11 @@
 
     /** 推进一帧：更新所有进行中的过渡；有布局属性变化就重排，否则只重绘 */
     tickTransitions(now) {
-      if (!this._transitionAnims.size) return;
+      if (!this._transitionAnims.size && !this.timeline.active) return;
       const t = now != null ? now : performance.now();
+      const animation = this.timeline.tick(t);
       let needLayout = false;
-      let active = false;
+      let active = animation.active;
       const finishedEls = [];
       const self = this;
       this._transitionAnims.forEach(function (anims, el) {
@@ -1765,6 +2005,7 @@
         const presented = self._transitionPresented.get(el) || (self._transitionPresented.set(el, {}), {});
         anims.forEach(function (anim, key) {
           const end = anim.start + anim.dur;
+          if (TRANSITION_LAYOUT_KEYS[key] && t >= anim.start) needLayout = true;
           if (t >= end) {
             transitionSet(style, key, anim.to);
             presented[key] = anim.to;
@@ -1780,20 +2021,26 @@
         if (!anims.size) finishedEls.push(el);
       });
       for (let i = 0; i < finishedEls.length; i++) this._transitionAnims.delete(finishedEls[i]);
+      this.invalidation.bump('paint');
       if (needLayout) this.relayout();
       else this.paint();
       if (active) this.scheduleTransitionTick();
     }
 
     /** 只重排重绘、不重算样式：图片尺寸到位等场景走这里，省去整页样式计算 */
-    relayout() {
+    relayout(dirtyElements) {
       if (!this.doc || !this.layoutResult || !this._active || this._destroyed) return;
       try {
         const t0 = performance.now();
-        this.layoutResult = global.Aurora.Layout.layout(this.doc, this);
+        this.cancelProgressivePaint();
+        this.layoutResult = dirtyElements && dirtyElements.length && global.Aurora.Layout.incremental ?
+          global.Aurora.Layout.incremental(this.layoutResult, this.doc, this, dirtyElements) :
+          global.Aurora.Layout.layout(this.doc, this);
+        this.invalidation.bump('geometry');
+        this.recordLayout();
         const t1 = performance.now();
         this.scrollY = clamp(this.scrollY, 0, this.maxScrollY());
-        this.scrollX = 0;
+        this.scrollX = clamp(this.scrollX, 0, this.maxScrollX());
         this.paint();
         const t2 = performance.now();
         this.stats.layout = t1 - t0;
@@ -1809,21 +2056,8 @@
     }
 
     /** 图片陆续加载时合并成一次重排，避免每张图各触发一轮整页布局 */
-    scheduleRelayout() {
-      if (this._dormant || this._suppressRefresh) return;
-      if (this._relayoutScheduled) return;
-      this._relayoutScheduled = true;
-      const self = this;
-      if (this._relayoutTimer) clearTimeout(this._relayoutTimer);
-      this._relayoutTimer = setTimeout(function () {
-        self._relayoutTimer = null;
-        if (self._destroyed || self._dormant) { self._relayoutScheduled = false; return; }
-        requestAnimationFrame(function () {
-          self._relayoutScheduled = false;
-          if (self._destroyed || self._dormant || !self._active) return;
-          self.relayout();
-        });
-      }, 60);
+    scheduleRelayout(element) {
+      this.invalidation.request('layout', element || null, 'resource-or-size');
     }
 
     paintOverlay() {
@@ -1847,178 +2081,242 @@
       // 由外壳 UI 读取 engine.url / engine.title
     }
 
-    scrollTo(y) {
-      const max = this.maxScrollY();
-      this.scrollY = clamp(y, 0, max);
-      this.paint();
-      this.paintOverlay();
+    maxScrollX() {
+      if (!this.layoutResult) return 0;
+      return Math.max(0, Math.max(this.layoutResult.docWidth, this.layoutResult.rootBox.scrollW || 0) - this.viewport.width);
+    }
+
+    scrollTo(y, x) {
+      this.scrollY = clamp(y, 0, this.maxScrollY());
+      if (x != null) this.scrollX = clamp(x, 0, this.maxScrollX());
+      this.invalidation.request('paint', null, 'scroll');
+      this.captureHistory();
+      this.emitUpdate(true);
     }
 
     scrollIntoView(el) {
       if (!el || !el._box) return;
-      const box = el._box;
-      const target = box.y - 16;
-      this.scrollTo(target);
+      const box = el._box, V = global.Aurora.Visual;
+      for (let parent = box.parent; parent; parent = parent.parent) {
+        const r = V.rect(box, this), offset = V.offset(parent, this);
+        const left = parent.contentX + offset.x, top = parent.contentY + offset.y;
+        if (/^(auto|scroll|hidden)$/.test(parent.style.overflowY)) {
+          const delta = r.y < top ? r.y - top : Math.max(0, r.y + r.h - top - parent.contentH);
+          parent.scrollY = clamp(parent.scrollY + delta, 0, Math.max(0, parent.scrollH - parent.contentH));
+        }
+        if (/^(auto|scroll|hidden)$/.test(parent.style.overflowX)) {
+          const delta = r.x < left ? r.x - left : Math.max(0, r.x + r.w - left - parent.contentW);
+          parent.scrollX = clamp(parent.scrollX + delta, 0, Math.max(0, parent.scrollW - parent.contentW));
+        }
+      }
+      const r = V.rect(box, this);
+      const dy = r.y < 0 ? r.y : Math.max(0, r.y + r.h - this.viewport.height);
+      const dx = r.x < 0 ? r.x : Math.max(0, r.x + r.w - this.viewport.width);
+      this.scrollTo(this.scrollY + dy, this.scrollX + dx);
     }
 
     /* ---------------- 交互 ---------------- */
 
     bindEvents() {
-      const self = this;
       const canvas = this.canvas;
       canvas.tabIndex = 0;
       canvas.style.outline = 'none';
-
-      let lastHover = 0;
-      canvas.addEventListener('mousemove', function (e) {
-        const now = performance.now();
-        if (now - lastHover < 40) return;
-        lastHover = now;
-        self.handleMouseMove(e);
+      const listen = (target, name, fn, options) => {
+        target.addEventListener(name, fn, options);
+        this._listeners.push([target, name, fn, options]);
+      };
+      listen(canvas, 'mousemove', e => this.handleMouseMove(e));
+      listen(canvas, 'mousedown', e => this.handleMouseDown(e));
+      listen(canvas, 'click', e => this.handleClick(e));
+      listen(canvas, 'auxclick', e => { if (e.button === 1) this.handleClick(e); });
+      listen(canvas, 'wheel', e => { e.preventDefault(); this.markInput(); this.handleWheel(e); }, { passive: false });
+      listen(canvas, 'keydown', e => this.handleKeyDown(e));
+      listen(canvas, 'blur', () => {
+        // 文本编辑器在同一任务中接管焦点，不要把新焦点立即清除。
+        setTimeout(() => {
+          if (this._destroyed) return;
+          if (document.activeElement !== this.textInput.textarea && document.activeElement !== this._selectPopup &&
+              !(this._selectPopup && this._selectPopup.contains(document.activeElement))) this.blurFocus();
+        }, 0);
       });
-
-      canvas.addEventListener('mousedown', function (e) {
-        canvas.focus();
-        self.handleMouseDown(e);
+      listen(document, 'mouseup', e => {
+        this._dragText = null;
+        if (e.target !== canvas) this._pressedElement = null;
+        if (this.state.active) { this.state.active = null; this.scheduleRefresh('active-release'); }
       });
-
-      canvas.addEventListener('mouseup', function (e) {
-        if (self.state.active) {
-          self.state.active = null;
-          self.scheduleRefresh();
-        }
+      listen(document, 'mousemove', e => {
+        if (!this._dragText || !e.buttons || !this.focusElement) return;
+        const pt = this.eventPoint(e), caret = this.caretIndexFromPoint(this.focusElement, pt.x, pt.y);
+        this.textInput.setSelection(this._dragText.anchor, caret);
       });
-
-      canvas.addEventListener('click', function (e) {
-        self.handleClick(e);
-      });
-
-      canvas.addEventListener('wheel', function (e) {
-        e.preventDefault();
-        self.handleWheel(e);
-      }, { passive: false });
-
-      canvas.addEventListener('keydown', function (e) {
-        self.handleKeyDown(e);
-      });
-
-      canvas.addEventListener('blur', function () {
-        self.blurFocus();
-      });
+      listen(window, 'blur', () => { this._pressedElement = null; this.state.active = null; this._dragText = null; this.textInput.blur(); });
+      listen(canvas, 'pointercancel', () => { this._pressedElement = null; this.state.active = null; this._dragText = null; });
     }
 
     eventPoint(e) {
       const rect = this.canvas.getBoundingClientRect();
-      return {
-        x: e.clientX - rect.left,
-        y: e.clientY - rect.top
-      };
+      return { x: (e.clientX - rect.left) * this.viewport.width / (rect.width || this.viewport.width),
+        y: (e.clientY - rect.top) * this.viewport.height / (rect.height || this.viewport.height) };
     }
 
     hitAt(x, y) {
-      if (!this.layoutResult) return null;
-      return global.Aurora.Layout.hitTest(this.layoutResult.rootBox, x, y, {
-        scrollX: this.scrollX,
-        scrollY: this.scrollY,
-        viewport: this.viewport
-      });
+      // 分带尚未完成时新盒几何与显示像素不一致，暂缓激活而不是命中旧帧。
+      if (!this.layoutResult || this._paintRAF || this._destroyed) return null;
+      return global.Aurora.Layout.hitTest(this.layoutResult.rootBox, x, y, this);
     }
 
     handleMouseMove(e) {
-      const pt = this.eventPoint(e);
-      const hit = this.hitAt(pt.x, pt.y);
-      const el = hit ? hit.element : null;
+      const pt = this.eventPoint(e), hit = this.hitAt(pt.x, pt.y), el = hit ? hit.element : null;
       this._hoverElement = el;
-
       const hover = new Set();
-      let node = el;
-      while (node) {
-        if (node.nodeType === 1) hover.add(node);
-        node = node.parent;
-      }
-      if (!setEquals(hover, this.state.hover)) {
-        this.state.hover = hover;
-        this.scheduleRefresh();
-      }
+      for (let node = el; node; node = node.parent) if (node.nodeType === 1) hover.add(node);
+      if (!setEquals(hover, this.state.hover)) { this.state.hover = hover; this.scheduleRefresh('hover'); }
       this.updateCursor(el);
     }
 
     updateCursor(el) {
       let cursor = 'default';
-      let node = el;
-      while (node) {
-        if (node.nodeType === 1 && node._style) {
-          if (node._style.cursor && node._style.cursor !== 'auto') {
-            cursor = node._style.cursor;
-            break;
-          }
-        }
-        node = node.parent;
+      for (let node = el; node; node = node.parent) {
+        if (node._style && node._style.cursor && node._style.cursor !== 'auto') { cursor = node._style.cursor; break; }
       }
-      if (cursor === 'default') {
-        const link = this.closestTag(el, 'a');
-        if (link && link.attributes.href) cursor = 'pointer';
-      }
+      if (cursor === 'default' && this.closestTag(el, 'a')) cursor = 'pointer';
       this.canvas.style.cursor = cursor;
     }
 
     closestTag(el, tag) {
-      let node = el;
-      while (node) {
-        if (node.nodeType === 1 && node.tagName === tag.toLowerCase()) return node;
-        node = node.parent;
-      }
+      for (let node = el; node; node = node.parent) if (node.tagName === tag) return node;
       return null;
     }
 
     closestControl(el) {
-      let node = el;
-      while (node) {
-        if (node.nodeType === 1 && ['input', 'textarea', 'select', 'button'].indexOf(node.tagName) !== -1) return node;
-        node = node.parent;
-      }
+      for (let node = el; node; node = node.parent) if (/^(input|textarea|select|button)$/.test(node.tagName)) return node;
       return null;
     }
 
+    activationTarget(el) {
+      return this.closestControl(el) || this.closestTag(el, 'a') ||
+        global.Aurora.Forms.labelControl(this.closestTag(el, 'label'), this.doc) || el;
+    }
+
     handleMouseDown(e) {
-      const pt = this.eventPoint(e);
-      const hit = this.hitAt(pt.x, pt.y);
+      if (e.button > 1 || !this._active) return;
+      this.markInput();
+      const pt = this.eventPoint(e), hit = this.hitAt(pt.x, pt.y);
+      this._pressedElement = hit ? this.activationTarget(hit.element) : null;
       if (!hit) return;
       this.state.active = hit.element;
-
       const control = this.closestControl(hit.element);
-      if (control) {
+      const target = control || this.closestTag(hit.element, 'a');
+      if (target && !global.Aurora.Forms.disabled(target)) {
         e.preventDefault();
-        if (control.tagName === 'input' && (control.attributes.type === 'checkbox' || control.attributes.type === 'radio')) {
-          control._checked = !(control._checked != null ? control._checked : 'checked' in control.attributes);
-          this.log('info', '控件交互: ' + control.tagName + ' = ' + control._checked);
-          this.scheduleRefresh();
-          return;
-        }
-        this.focusControl(control, pt.x, pt.y);
-        this.scheduleRefresh();
-      } else if (hit.element && this.focusElement) {
+        this.focusControl(target, pt.x, pt.y);
+        if (this.textInput.textarea && /^(input|textarea)$/.test(target.tagName)) this._dragText = { anchor: target._caret || 0 };
+      } else {
         this.blurFocus();
+        this.canvas.focus({ preventScroll: true });
       }
-      this.scheduleRefresh();
+      this.scheduleRefresh('active');
     }
 
     handleClick(e) {
-      const pt = this.eventPoint(e);
-      const hit = this.hitAt(pt.x, pt.y);
-      if (!hit) return;
+      const pt = this.eventPoint(e), hit = this.hitAt(pt.x, pt.y);
+      if (!hit || e.button > 1) return;
+      const target = this.activationTarget(hit.element);
+      const pressed = this._pressedElement;
+      this._pressedElement = null;
+      if (e.detail !== 0 && pressed !== target) return;
+      e.preventDefault();
+      this.markInput();
+      this.activateElement(target, e);
+    }
 
-      const link = this.closestTag(hit.element, 'a');
-      if (link && link.attributes.href) {
-        e.preventDefault();
-        this.followLink(link.attributes.href);
-        return;
-      }
+    activateElement(el, event) {
+      const F = global.Aurora.Forms;
+      if (!el || F.disabled(el)) return;
+      if (el.tagName === 'a' && el.attributes.href) return this.followLink(el, event);
+      this.focusControl(el);
+      if (F.activate(el, this.doc)) { this.scheduleRefresh('checked'); return; }
+      if (el.tagName === 'select') { this.openSelect(el); return; }
+      const type = (el.attributes.type || (el.tagName === 'button' ? 'submit' : 'text')).toLowerCase();
+      if (type === 'reset') {
+        const form = F.formOwner(el, this.doc);
+        if (form) { F.reset(form, this.doc); this.scheduleRefresh('form-reset'); }
+      } else if (type === 'submit' || type === 'image') return this.submitForm(el);
+    }
 
-      const control = this.closestControl(hit.element);
-      if (control && control.tagName === 'button') {
-        this.log('info', '按钮被点击: ' + (control._style ? this.elementLabel(control) : 'button'));
+    async submitForm(control) {
+      const F = global.Aurora.Forms;
+      const form = control && control.tagName === 'form' ? control : F.formOwner(control, this.doc);
+      if (!form) return false;
+      const explicit = control && /^(button|input)$/.test(control.tagName) && /^(submit|image)$/.test(control.attributes.type || (control.tagName === 'button' ? 'submit' : 'text'));
+      const submitter = explicit ? control : F.formControls(form, this.doc).find(el =>
+        !F.disabled(el) && (el.tagName === 'button' && (!el.attributes.type || el.attributes.type === 'submit') || el.tagName === 'input' && /^(submit|image)$/.test(el.attributes.type)));
+      const request = F.buildSubmission(form, submitter, this.doc, this.baseURL);
+      if (!request.valid) {
+        this.focusControl(request.validation.firstInvalid);
+        this.scrollIntoView(request.validation.firstInvalid);
+        this.log('warn', '请填写必填字段');
+        this.invalidation.request('paint', null, 'validation');
+        return false;
       }
+      if (!/^https?:\/\//i.test(request.url) || !/^(GET|POST)$/.test(request.method) ||
+          request.enctype !== 'application/x-www-form-urlencoded') {
+        this.log('warn', '不支持的表单协议、方法或编码'); return false;
+      }
+      if (request.target && !/^(_self|_top|_parent)$/i.test(request.target)) {
+        if (request.method === 'GET') { this.openExternally(request.url, 'newtab'); return true; }
+        this.log('warn', 'POST 表单仅支持当前标签'); return false;
+      }
+      await this.navigate(request.url, request);
+      return !this._loadError;
+    }
+
+    controlEdited(el) {
+      if (!el || this._destroyed || this._dormant || !this._active) return;
+      this.markInput();
+      this.invalidation.bump('paint');
+      // 固定尺寸控件内容变化不会影响布局；原生 textarea 负责选择/撤销/组合。
+      this.invalidation.request('paint', el, 'control-edit');
+    }
+
+    openSelect(el) {
+      this.closeSelect();
+      const F = global.Aurora.Forms, options = F.optionElements(el);
+      const popup = document.createElement('div');
+      popup.tabIndex = -1; popup.setAttribute('role', 'listbox');
+      const r = global.Aurora.Visual.rect(el._box, this), canvas = this.canvas.getBoundingClientRect();
+      popup.style.cssText = 'position:fixed;z-index:2147483645;background:white;color:black;border:1px solid #777;max-height:240px;overflow:auto;box-shadow:0 3px 12px #888;';
+      popup.style.left = canvas.left + r.x + 'px'; popup.style.top = Math.min(canvas.top + r.y + r.h, window.innerHeight - 100) + 'px';
+      popup.style.minWidth = Math.max(80, r.w) + 'px';
+      options.forEach((option, index) => {
+        const button = document.createElement('button'); button.type = 'button'; button.setAttribute('role', 'option');
+        button.textContent = F.textValue(option) || this.elementLabel(option);
+        button.style.cssText = 'display:block;width:100%;text-align:left;border:0;padding:5px 12px;background:white;color:black;';
+        button.disabled = 'disabled' in option.attributes || (option.parent.tagName === 'optgroup' && 'disabled' in option.parent.attributes);
+        button.addEventListener('click', event => { event.stopPropagation(); this.selectOption(el, index); this.closeSelect(); this.canvas.focus(); });
+        popup.appendChild(button);
+      });
+      popup.addEventListener('keydown', event => {
+        if (event.key === 'Escape') { this.closeSelect(); this.canvas.focus(); event.preventDefault(); }
+      });
+      document.body.appendChild(popup); this._selectPopup = popup; popup.focus();
+      this._selectDismiss = event => { if (!popup.contains(event.target) && event.target !== this.canvas) this.closeSelect(); };
+      document.addEventListener('mousedown', this._selectDismiss);
+    }
+
+    selectOption(el, index) {
+      const options = global.Aurora.Forms.optionElements(el);
+      if (!options[index] || 'disabled' in options[index].attributes) return;
+      options.forEach((option, i) => { option._selected = i === index; });
+      el._selectedIndex = index;
+      this.controlEdited(el);
+    }
+
+    closeSelect() {
+      if (this._selectDismiss) document.removeEventListener('mousedown', this._selectDismiss);
+      this._selectDismiss = null;
+      if (this._selectPopup) this._selectPopup.remove();
+      this._selectPopup = null;
     }
 
     elementLabel(el) {
@@ -2031,29 +2329,36 @@
       return text.trim().slice(0, 40) || el.tagName.toLowerCase();
     }
 
-    followLink(href) {
-      if (!href) return;
-      if (href.charAt(0) === '#') {
-        const id = href.slice(1);
-        if (!id) {
-          this.scrollTo(0);
-          return;
-        }
-        const target = this.findElementById(id) || this.findElementByName(id);
-        if (target) this.scrollIntoView(target);
-        else this.log('warn', '未找到锚点: #' + id);
+    followLink(link, event) {
+      const attrs = link && link.attributes || {};
+      const href = link && link.attributes ? attrs.href : link;
+      if (!href || /^javascript:/i.test(href)) return;
+      const abs = this.resolveURL(href);
+      if (/^aurora:\/\//i.test(href)) return this.loadBuiltIn(href.slice('aurora://'.length).replace(/\/$/, ''));
+      if (!/^https?:\/\//i.test(abs)) {
+        if (/^(mailto|tel):/i.test(abs)) this.openExternally(abs, 'system');
+        else this.log('warn', '已阻止不安全的外部协议');
         return;
       }
-      if (/^javascript:/i.test(href)) {
-        this.log('warn', '本内核不执行 JavaScript 链接');
-        return;
+      if (attrs.download != null || /^_blank$/i.test(attrs.target || '') || event && (event.metaKey || event.ctrlKey || event.button === 1)) {
+        return this.openExternally(abs, attrs.download != null ? 'download' : 'newtab');
       }
-      if (/^aurora:\/\//i.test(href)) {
-        const key = href.slice('aurora://'.length).replace(/\/$/, '');
-        this.loadBuiltIn(key);
-        return;
+      const targetURL = new URL(abs), currentURL = new URL(this.url, this.baseURL);
+      if ((href.charAt(0) === '#' || targetURL.hash) && targetURL.origin === currentURL.origin && targetURL.pathname === currentURL.pathname && targetURL.search === currentURL.search) {
+        this.captureHistory();
+        this.url = abs;
+        let id = targetURL.hash.slice(1);
+        try { id = decodeURIComponent(id); } catch (e) { /* 无效转义按字面查找 */ }
+        const target = id && (this.findElementById(id) || this.findElementByName(id));
+        if (target) this.scrollIntoView(target); else if (!id) this.scrollTo(0);
+        this.pushHistory(); this.emitUpdate(); return;
       }
-      this.navigate(this.resolveURL(href));
+      return this.navigate(abs);
+    }
+
+    openExternally(url, mode) {
+      if (global.AuroraShell && typeof global.AuroraShell.openExternal === 'function') global.AuroraShell.openExternal(url, mode || 'newtab');
+      else this.log('warn', '当前宿主不支持外部打开');
     }
 
     findElementById(id) {
@@ -2087,38 +2392,36 @@
     }
 
     focusControl(el, clickX, clickY) {
-      this.focusElement = el;
-      this.state.focus = el;
-      el._focused = true;
-      if (el.tagName === 'input' || el.tagName === 'textarea') {
-        const value = el._value != null ? el._value : (el.attributes.value || '');
-        if (el._value == null) el._value = value;
-        el._caret = this.caretIndexFromPoint(el, clickX);
+      if (!el || global.Aurora.Forms.disabled(el)) return;
+      if (this.focusElement && this.focusElement !== el) this.focusElement._focused = false;
+      this.focusElement = el; this.state.focus = el; el._focused = true;
+      if (/^(input|textarea)$/.test(el.tagName)) {
+        const caret = clickX == null ? (el._caret == null ? global.Aurora.Forms.textValue(el).length : el._caret) : this.caretIndexFromPoint(el, clickX, clickY);
+        el._caret = caret;
+        if (!this.textInput.attach(el, caret)) this.canvas.focus({ preventScroll: true });
         this.startCaretBlink();
-      } else if (el.tagName === 'select') {
-        el._caret = 0;
-      } else {
-        this.startCaretBlink();
-      }
-      this.log('info', '元素聚焦: ' + el.tagName.toLowerCase() + (el.attributes.type ? '[' + el.attributes.type + ']' : ''));
+      } else { this.textInput.blur(); this.canvas.focus({ preventScroll: true }); this.stopCaretBlink(); }
+      this.scheduleRefresh('focus');
     }
 
-    caretIndexFromPoint(el, clickX) {
+    caretIndexFromPoint(el, clickX, clickY) {
       if (!el._box) return 0;
-      const box = el._box;
-      const ctx = this.measureCtx;
+      const box = el._box, ctx = this.measureCtx, o = global.Aurora.Visual.offset(box, this);
       ctx.font = global.Aurora.Layout.fontString(box.style);
-      const text = el._value != null ? el._value : (el.attributes.value || '');
-      const startX = box.contentX - 0 + 2;
-      let best = 0;
-      let bestDist = Infinity;
-      let acc = 0;
-      for (let i = 0; i <= text.length; i++) {
-        const x = startX + ctx.measureText(text.slice(0, i)).width;
-        const d = Math.abs(x - clickX);
-        if (d < bestDist) { bestDist = d; best = i; }
+      const text = global.Aurora.Forms.textValue(el);
+      const lines = el.tagName === 'textarea' ? text.split('\n') : [text];
+      const lineHeight = box.style.lineHeight || box.style.fontSize * 1.2;
+      const row = clamp(Math.floor(((clickY == null ? box.contentY + o.y : clickY) - box.contentY - o.y + (el._textScrollY || 0)) / lineHeight), 0, lines.length - 1);
+      const startX = box.contentX + o.x + 2 - (el._textScrollX || 0);
+      let prefix = 0;
+      for (let i = 0; i < row; i++) prefix += lines[i].length + 1;
+      let best = 0, distance = Infinity, index = 0;
+      for (const ch of [''].concat(Array.from(lines[row]))) {
+        index += ch.length;
+        const d = Math.abs(startX + ctx.measureText(lines[row].slice(0, index)).width - clickX);
+        if (d < distance) { distance = d; best = index; }
       }
-      return best;
+      return prefix + best;
     }
 
     startCaretBlink() {
@@ -2142,32 +2445,18 @@
     }
 
     blurFocus() {
-      if (this.focusElement) {
-        this.focusElement._focused = false;
-        this.log('info', '元素失焦: ' + this.focusElement.tagName.toLowerCase());
-      }
-      this.focusElement = null;
-      this.state.focus = null;
+      this.textInput.blur();
+      if (this.focusElement) this.focusElement._focused = false;
+      this.focusElement = null; this.state.focus = null;
       this.stopCaretBlink();
-      this.scheduleRefresh();
+      this.scheduleRefresh('blur');
     }
 
     focusables() {
-      const list = [];
-      (function walk(node) {
-        if (!node.children) return;
-        for (let i = 0; i < node.children.length; i++) {
-          const c = node.children[i];
-          if (c.nodeType === 1) {
-            if (['input', 'textarea', 'select', 'button'].indexOf(c.tagName) !== -1) {
-              const type = (c.attributes.type || '').toLowerCase();
-              if (type !== 'hidden' && !('disabled' in c.attributes)) list.push(c);
-            }
-            walk(c);
-          }
-        }
-      })(this.doc);
-      return list;
+      return global.Aurora.Forms.focusables(this.doc).filter(el => {
+        for (let p = el; p && p.nodeType === 1; p = p.parent) if (p._style && (p._style.display === 'none' || p._style.visibility === 'hidden')) return false;
+        return !!el._box;
+      });
     }
 
     moveFocus(delta) {
@@ -2176,142 +2465,80 @@
       let idx = list.indexOf(this.focusElement);
       if (idx === -1) idx = delta > 0 ? -1 : list.length;
       const next = list[(idx + delta + list.length) % list.length];
-      this.focusControl(next, next._box ? next._box.contentX + 2 : 0, 0);
-      this.scrollIntoView(next);
-      this.scheduleRefresh();
+      this.focusControl(next); this.scrollIntoView(next);
     }
 
     handleKeyDown(e) {
-      const mod = e.metaKey || e.ctrlKey;
-      if (mod) return;
+      if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
+      this.markInput();
       const el = this.focusElement;
-
-      if (!el) {
-        if (e.key === 'Tab') {
-          e.preventDefault();
-          this.moveFocus(e.shiftKey ? -1 : 1);
-        }
-        return;
-      }
-
-      if (e.key === 'Tab') {
+      if (e.key === 'Tab') { e.preventDefault(); this.moveFocus(e.shiftKey ? -1 : 1); return; }
+      if (e.key === 'Escape') { this.closeSelect(); this.blurFocus(); return; }
+      if (el && el.tagName === 'select' && /^(ArrowDown|ArrowUp|Home|End)$/.test(e.key)) {
         e.preventDefault();
-        this.moveFocus(e.shiftKey ? -1 : 1);
+        const options = global.Aurora.Forms.optionElements(el);
+        const direction = e.key === 'ArrowUp' ? -1 : 1;
+        let index = e.key === 'Home' ? -1 : e.key === 'End' ? options.length : el._selectedIndex;
+        const step = e.key === 'End' ? -1 : direction;
+        for (index += step; index >= 0 && index < options.length; index += step) {
+          if (!('disabled' in options[index].attributes) && !(options[index].parent.tagName === 'optgroup' && 'disabled' in options[index].parent.attributes)) { this.selectOption(el, index); break; }
+        }
         return;
       }
-      if (e.key === 'Escape') {
-        this.blurFocus();
-        return;
+      if (el && (e.key === 'Enter' || e.key === ' ') && !this.textInput.textarea) {
+        e.preventDefault(); this.activateElement(el, e); return;
       }
-
-      if (el.tagName === 'input' || el.tagName === 'textarea') {
-        const value = el._value != null ? el._value : (el.attributes.value || '');
-        el._value = value;
-        let caret = el._caret != null ? el._caret : value.length;
-        const type = (el.attributes.type || 'text').toLowerCase();
-
-        if (e.key === 'Enter') {
-          e.preventDefault();
-          if (el.tagName === 'input') this.log('info', '输入框回车: ' + value);
-          this.scheduleRefresh();
-          return;
-        }
-        if (e.key === 'Backspace') {
-          e.preventDefault();
-          if (caret > 0) {
-            el._value = value.slice(0, caret - 1) + value.slice(caret);
-            el._caret = caret - 1;
-          }
-        } else if (e.key === 'Delete') {
-          e.preventDefault();
-          el._value = value.slice(0, caret) + value.slice(caret + 1);
-        } else if (e.key === 'ArrowLeft') {
-          e.preventDefault();
-          el._caret = Math.max(0, caret - 1);
-        } else if (e.key === 'ArrowRight') {
-          e.preventDefault();
-          el._caret = Math.min(value.length, caret + 1);
-        } else if (e.key === 'Home') {
-          e.preventDefault();
-          el._caret = 0;
-        } else if (e.key === 'End') {
-          e.preventDefault();
-          el._caret = value.length;
-        } else if (e.key === ' ') {
-          if (el.tagName === 'input' && (type === 'checkbox' || type === 'radio')) {
-            e.preventDefault();
-            el._checked = !(el._checked != null ? el._checked : 'checked' in el.attributes);
-          } else {
-            e.preventDefault();
-            this.insertText(el, ' ');
-          }
-        } else if (e.key.length === 1) {
-          e.preventDefault();
-          this.insertText(el, e.key);
-        } else {
-          return;
-        }
-        this.caretVisible = true;
-        this.scheduleRefresh();
-      } else if (el.tagName === 'select') {
-        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-          e.preventDefault();
-          this.log('info', '下拉框交互（简化的 select 模拟）');
-        }
-      } else if (el.tagName === 'button') {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          this.log('info', '按钮被激活: ' + this.elementLabel(el));
-        }
+      const amount = e.key === 'PageDown' || e.key === ' ' ? this.viewport.height * 0.9 * (e.shiftKey ? -1 : 1) :
+        e.key === 'PageUp' ? -this.viewport.height * 0.9 : e.key === 'ArrowDown' ? 40 : e.key === 'ArrowUp' ? -40 : 0;
+      if (amount || /^(Home|End|ArrowLeft|ArrowRight)$/.test(e.key)) {
+        e.preventDefault();
+        if (e.key === 'Home' || e.key === 'End') this.scrollTo(e.key === 'Home' ? 0 : this.maxScrollY());
+        else this.applyWheel(null, e.key === 'ArrowLeft' ? -40 : e.key === 'ArrowRight' ? 40 : 0, amount);
       }
     }
 
     insertText(el, str) {
-      const value = el._value != null ? el._value : (el.attributes.value || '');
-      const caret = el._caret != null ? el._caret : value.length;
-      el._value = value.slice(0, caret) + str + value.slice(caret);
-      el._caret = caret + str.length;
+      if (!el || global.Aurora.Forms.disabled(el) || 'readonly' in el.attributes) return;
+      const value = global.Aurora.Forms.textValue(el), start = el._selectionStart == null ? (el._caret || 0) : el._selectionStart;
+      const end = el._selectionEnd == null ? start : el._selectionEnd;
+      el._value = value.slice(0, start) + str + value.slice(end);
+      el._caret = el._selectionStart = el._selectionEnd = start + str.length;
+      if (this.textInput.textarea) this.textInput.attach(el, el._caret);
+      this.controlEdited(el);
     }
 
     handleWheel(e) {
-      const self = this;
-      this._wheelDX = (this._wheelDX || 0) + e.deltaX;
-      this._wheelDY = (this._wheelDY || 0) + e.deltaY;
+      const unitX = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? this.viewport.width : 1;
+      const unitY = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? this.viewport.height : 1;
+      this._wheelDX = (this._wheelDX || 0) + (e.deltaX || 0) * unitX;
+      this._wheelDY = (this._wheelDY || 0) + (e.deltaY || 0) * unitY;
+      this._wheelEvent = e;
       if (this._wheelRAF) return;
-      this._wheelRAF = requestAnimationFrame(function () {
-        self._wheelRAF = null;
-        if (!self._active || self._destroyed) return;
-        self.applyWheel(e, self._wheelDX, self._wheelDY);
-        self._wheelDX = self._wheelDY = 0;
+      this._wheelRAF = requestAnimationFrame(() => {
+        this._wheelRAF = null;
+        if (!this._active || this._destroyed) return;
+        this.applyWheel(this._wheelEvent, this._wheelDX, this._wheelDY);
+        this._wheelDX = this._wheelDY = 0; this._wheelEvent = null;
       });
     }
 
     applyWheel(e, dx, dy) {
-      const pt = this.eventPoint(e);
-      const hit = this.hitAt(pt.x, pt.y);
-
-      if (hit && hit.box) {
-        let box = hit.box;
-        while (box && box.parent) {
-          const canScrollY = (box.style.overflowY === 'auto' || box.style.overflowY === 'scroll') &&
-            box.scrollH > box.contentH + 1;
-          const canScrollX = (box.style.overflowX === 'auto' || box.style.overflowX === 'scroll') &&
-            box.scrollW > box.contentW + 1;
-          if ((Math.abs(dy) > Math.abs(dx) && canScrollY) || (Math.abs(dx) >= Math.abs(dy) && canScrollX)) {
-            if (canScrollY) box.scrollY = clamp((box.scrollY || 0) + dy, 0, box.scrollH - box.contentH);
-            if (canScrollX) box.scrollX = clamp((box.scrollX || 0) + dx, 0, box.scrollW - box.contentW);
-            this.paint();
-            this.paintOverlay();
-            if (Math.abs(dy) >= Math.abs(dx)) return;
-          }
-          box = box.parent;
+      const pt = e ? this.eventPoint(e) : null;
+      const hit = pt ? this.hitAt(pt.x, pt.y) : this.focusElement && { box: this.focusElement._box };
+      for (let box = hit && hit.box; box; box = box.parent) {
+        if (box.anonymous) continue;
+        if (/^(auto|scroll)$/.test(box.style.overflowY)) {
+          const before = box.scrollY;
+          box.scrollY = clamp(before + dy, 0, Math.max(0, box.scrollH - box.contentH));
+          dy -= box.scrollY - before;
+        }
+        if (/^(auto|scroll)$/.test(box.style.overflowX)) {
+          const before = box.scrollX;
+          box.scrollX = clamp(before + dx, 0, Math.max(0, box.scrollW - box.contentW));
+          dx -= box.scrollX - before;
         }
       }
-
-      const max = this.maxScrollY();
-      this.scrollY = clamp(this.scrollY + dy, 0, max);
-      this.paint();
-      this.paintOverlay();
+      this.scrollTo(this.scrollY + dy, this.scrollX + dx);
     }
 
     /* ---------------- 信息 ---------------- */
@@ -2357,7 +2584,14 @@
         trace: (this._progTrace || []).join(' '),
         sandboxMode: this.stats.sandboxMode || '',
         backend: this.backend,
-        wasmStatus: this.wasmStatus
+        wasmStatus: this.wasmStatus,
+        hostType: global.webkit ? 'WKWebView' : 'browser', renderer: 'aurora-canvas',
+        customRenderer: true, fallbackUsed: this._fallbackUsed,
+        layoutMode: this._layoutMode || 'full', layoutFallback: this._layoutFallback,
+        documentGeneration: this.docGen, frameGeneration: this._frameGeneration,
+        versions: Object.assign({}, this.invalidation.versions),
+        metrics: Object.assign({}, this.invalidation.counters),
+        inputSamples: this._inputSamples.slice(), loading: this._loading, loadError: this._loadError || null
       };
     }
 
@@ -2368,6 +2602,15 @@
      */
     destroy() {
       this._destroyed = true;
+      this._navigationGen++;
+      this.invalidation.cancel(true);
+      this.timeline.reset();
+      this.textInput.destroy();
+      this.closeSelect();
+      this._resourceControllers.forEach(controller => controller.abort());
+      this._resourceControllers.clear();
+      this._listeners.forEach(entry => entry[0].removeEventListener(entry[1], entry[2], entry[3]));
+      this._listeners = [];
       this._suppressRefresh = true;
       this.cancelProgressivePaint();
       if (this._transitionRAF) {

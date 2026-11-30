@@ -513,24 +513,28 @@
 
   /* ---------------- 滚动条 ---------------- */
 
-  function paintScrollbar(ctx, x, y, w, h, contentSize, viewSize, horizontal) {
+  function paintScrollbar(ctx, x, y, w, h, contentSize, viewSize, horizontal, scrollOffset) {
     if (contentSize <= viewSize + 1) return;
     const trackAlpha = 0.06;
     const thumbAlpha = 0.24;
+    const maxOffset = Math.max(0, contentSize - viewSize);
+    const ratio = viewSize / contentSize;
     if (horizontal) {
       ctx.fillStyle = 'rgba(0,0,0,' + trackAlpha + ')';
       ctx.fillRect(x, y + h - 3, w, 3);
-      const ratio = viewSize / contentSize;
       const thumbW = Math.max(24, w * ratio);
+      const travel = Math.max(0, w - thumbW);
+      const thumbX = x + (maxOffset ? travel * Math.max(0, Math.min(1, (scrollOffset || 0) / maxOffset)) : 0);
       ctx.fillStyle = 'rgba(0,0,0,' + thumbAlpha + ')';
-      ctx.fillRect(x, y + h - 3, thumbW, 3);
+      ctx.fillRect(thumbX, y + h - 3, thumbW, 3);
     } else {
       ctx.fillStyle = 'rgba(0,0,0,' + trackAlpha + ')';
       ctx.fillRect(x + w - 3, y, 3, h);
-      const ratio = viewSize / contentSize;
       const thumbH = Math.max(24, h * ratio);
+      const travel = Math.max(0, h - thumbH);
+      const thumbY = y + (maxOffset ? travel * Math.max(0, Math.min(1, (scrollOffset || 0) / maxOffset)) : 0);
       ctx.fillStyle = 'rgba(0,0,0,' + thumbAlpha + ')';
-      ctx.fillRect(x + w - 3, y, 3, thumbH);
+      ctx.fillRect(x + w - 3, thumbY, 3, thumbH);
     }
   }
 
@@ -729,32 +733,77 @@
       return;
     }
 
+    const rawText = placeholder ? '' : String(text);
+    const selStart = Math.max(0, Math.min(rawText.length, el._selectionStart != null ? el._selectionStart : -1));
+    const selEnd = Math.max(selStart, Math.min(rawText.length, el._selectionEnd != null ? el._selectionEnd : -1));
+
     if (info.tag === 'textarea') {
       const lines = String(showText).split('\n');
+      const rawLines = rawText.split('\n');
       const lh = s.lineHeight;
-      for (let i = 0; i < lines.length && i * lh < ch; i++) {
-        ctx.fillText(lines[i], cx + 1, cy + i * lh + s.fontSize * 0.85);
+      let beforeChars = 0;
+      let scrollX = Number(el._scrollX) || 0;
+      let scrollY = Number(el._scrollY) || 0;
+      let caretLine = 0, caretColumn = 0;
+      if (isFocused) {
+        const caretIndex = el._caret != null ? Math.max(0, Math.min(rawText.length, el._caret)) : rawText.length;
+        const prefix = rawText.slice(0, caretIndex).split('\n');
+        caretLine = prefix.length - 1;
+        caretColumn = prefix[prefix.length - 1].length;
+        const caretWidth = measureText(ctx, prefix[prefix.length - 1]);
+        if (caretWidth - scrollX > cw - 4) scrollX = Math.max(0, caretWidth - cw + 4);
+        if (caretWidth - scrollX < 0) scrollX = Math.max(0, caretWidth);
+        if (caretLine * lh - scrollY > ch - lh) scrollY = Math.max(0, caretLine * lh - ch + lh);
+        if (caretLine * lh - scrollY < 0) scrollY = Math.max(0, caretLine * lh);
+        el._scrollX = scrollX; el._scrollY = scrollY;
+      }
+      for (let i = 0; i < lines.length && i * lh - scrollY < ch; i++) {
+        const lineY = cy + i * lh - scrollY;
+        if (lineY + lh < cy) { beforeChars += rawLines[i].length + 1; continue; }
+        if (selEnd > selStart) {
+          const lineStart = beforeChars, lineEnd = beforeChars + rawLines[i].length;
+          const a = Math.max(selStart, lineStart), b = Math.min(selEnd, lineEnd);
+          if (b > a) {
+            const left = measureText(ctx, rawText.slice(lineStart, a));
+            const width = measureText(ctx, rawText.slice(a, b));
+            ctx.fillStyle = 'rgba(26,115,232,0.28)';
+            ctx.fillRect(cx + 1 + left - scrollX, lineY, width, lh);
+            ctx.fillStyle = placeholder ? '#9aa1ad' : s.color;
+          }
+        }
+        ctx.fillText(lines[i], cx + 1 - scrollX, lineY + s.fontSize * 0.85);
+        beforeChars += rawLines[i].length + 1;
       }
       if (isFocused) {
-        const caretIndex = el._caret != null ? el._caret : String(showText).length;
-        const before = String(showText).slice(0, caretIndex);
-        const caretLines = before.split('\n');
-        const lastLine = caretLines[caretLines.length - 1];
-        const caretX = cx + 1 + measureText(ctx, lastLine).width;
-        const caretY = cy + (caretLines.length - 1) * lh;
+        const caretX = cx + 1 + measureText(ctx, rawLines[caretLine].slice(0, caretColumn)) - scrollX;
+        const caretY = cy + caretLine * lh - scrollY;
         drawCaret(ctx, caretX, caretY, s.fontSize, engine.caretVisible);
       }
       ctx.restore();
       return;
     }
 
-    // 单行输入框
-    const ty = cy + ch / 2 + s.fontSize * 0.35;
-    ctx.fillText(showText, cx + 2, ty);
+    // 单行输入框：保留水平滚动状态，使焦点处 caret 始终可见。
+    let scrollX = Number(el._scrollX) || 0;
+    const caretIndex = el._caret != null ? Math.max(0, Math.min(rawText.length, el._caret)) : rawText.length;
+    const before = rawText.slice(0, caretIndex);
     if (isFocused) {
-      const caretIndex = el._caret != null ? el._caret : String(text).length;
-      const before = String(text).slice(0, caretIndex);
-      const caretX = cx + 2 + measureText(ctx, before).width;
+      const caretWidth = measureText(ctx, before);
+      if (caretWidth - scrollX > cw - 4) scrollX = Math.max(0, caretWidth - cw + 4);
+      if (caretWidth - scrollX < 0) scrollX = Math.max(0, caretWidth);
+      el._scrollX = scrollX;
+    }
+    if (selEnd > selStart) {
+      const left = measureText(ctx, rawText.slice(0, selStart));
+      const width = measureText(ctx, rawText.slice(selStart, selEnd));
+      ctx.fillStyle = 'rgba(26,115,232,0.28)';
+      ctx.fillRect(cx + 2 + left - scrollX, cy + (ch - s.fontSize * 1.2) / 2, width, s.fontSize * 1.2);
+      ctx.fillStyle = placeholder ? '#9aa1ad' : s.color;
+    }
+    const ty = cy + ch / 2 + s.fontSize * 0.35;
+    ctx.fillText(showText, cx + 2 - scrollX, ty);
+    if (isFocused) {
+      const caretX = cx + 2 + measureText(ctx, before).width - scrollX;
       drawCaret(ctx, caretX, cy + (ch - s.fontSize * 1.2) / 2, s.fontSize, engine.caretVisible);
     }
     ctx.restore();
@@ -816,7 +865,8 @@
     // 文档滚动条只在末带绘制，放在带裁剪之外以覆盖完整视口
     const docH = layoutResult.docHeight;
     if ((!opts || opts.isLast) && docH > viewport.height + 1) {
-      paintScrollbar(ctx, viewport.width - 10, 0, 10, viewport.height, docH, viewport.height, false);
+      paintScrollbar(ctx, viewport.width - 10, 0, 10, viewport.height, docH, viewport.height, false,
+        engine.scrollY || 0);
     }
   }
 
@@ -910,6 +960,8 @@
 
   // 仅处理 translate 类变换：作为视觉偏移，不建立新的包含块
   function boxTranslate(box) {
+    const visual = global.Aurora.Visual;
+    if (visual && visual.boxTranslate) return visual.boxTranslate(box);
     const t = box.style && box.style.translate;
     if (!t) return null;
     return { x: translateValue(t.x, box.w), y: translateValue(t.y, box.h) };
@@ -929,6 +981,8 @@
 
   // 取子树中最大的显式 z-index，近似 CSS 非层叠上下文子树的绘制层级
   function effectiveZ(box) {
+    const visual = global.Aurora.Visual;
+    if (visual && visual.effectiveZ) return visual.effectiveZ(box);
     if (box._effZ != null) return box._effZ;
     let z = 0;
     const raw = box.style && box.style.zIndex;
@@ -939,18 +993,15 @@
       const n = parseInt(raw, 10);
       if (!isNaN(n)) z = n;
     }
-    // 递归全部后代（z-index 可出现在更深层，祖先需随之提升）
-    if (box.children) {
-      for (let i = 0; i < box.children.length; i++) {
-        z = Math.max(z, effectiveZ(box.children[i]));
-      }
-    }
+    if (box.children) for (let i = 0; i < box.children.length; i++) z = Math.max(z, effectiveZ(box.children[i]));
     box._effZ = z;
     return z;
   }
 
   // 传统「视觉隐藏」写法：clip: rect(0 0 0 0) + 1px 尺寸，或 clip-path 全裁
   function isVisuallyHidden(box) {
+    const visual = global.Aurora.Visual;
+    if (visual && visual.isVisuallyHidden) return visual.isVisuallyHidden(box);
     const s = box.style;
     if (!s || !box.element) return false;
     if (s.clip && /rect/i.test(s.clip)) {
@@ -981,6 +1032,11 @@
   // 计算 position:sticky 的绘制偏移（纯视觉偏移，不改变布局坐标）
   // 思路：在页面坐标系下，让元素贴住滚动视口的 inset 边，并用包含块钳制，最终差值即为屏幕偏移
   function computeStickyOffset(box, engine) {
+    const visual = global.Aurora.Visual;
+    if (visual && visual.stickyOffset) {
+      const result = visual.stickyOffset(box, engine);
+      return { dx: result.x || 0, dy: result.y || 0 };
+    }
     const s = box.style;
     if (!s) return { dx: 0, dy: 0 };
     let dx = 0, dy = 0;
@@ -1057,24 +1113,32 @@
     if (box.type === 'br') return;
     if (isVisuallyHidden(box)) return;
 
-    if (box.fixed && box.element) {
-      // 固定定位：使用视口坐标
-      offX = 0;
-      offY = 0;
+    const visual = global.Aurora.Visual;
+    let tx = 0, ty = 0, x, y;
+    if (visual && visual.offset) {
+      const displayed = visual.offset(box, engine);
+      offX = displayed.x;
+      offY = displayed.y;
+      x = box.x + offX;
+      y = box.y + offY;
+    } else {
+      if (box.fixed && box.element) {
+        // 固定定位：使用视口坐标
+        offX = 0;
+        offY = 0;
+      }
+      if (box.style && box.style.position === 'sticky') {
+        // 吸附：仅在绘制期施加偏移，子树随之整体移动，布局坐标保持不变
+        const so = computeStickyOffset(box, engine);
+        offX += so.dx;
+        offY += so.dy;
+      }
+      const tr = boxTranslate(box);
+      tx = tr ? tr.x : 0;
+      ty = tr ? tr.y : 0;
+      x = box.x + offX + tx;
+      y = box.y + offY + ty;
     }
-
-    if (box.style && box.style.position === 'sticky') {
-      // 吸附：仅在绘制期施加偏移，子树随之整体移动，布局坐标保持不变
-      const so = computeStickyOffset(box, engine);
-      offX += so.dx;
-      offY += so.dy;
-    }
-
-    const tr = boxTranslate(box);
-    const tx = tr ? tr.x : 0;
-    const ty = tr ? tr.y : 0;
-    const x = box.x + offX + tx;
-    const y = box.y + offY + ty;
     const vw = engine.viewport.width;
     const vh = engine.viewport.height;
 
@@ -1116,13 +1180,16 @@
       const childOffX = offX + tx - (box.scrollX || 0);
       const childOffY = offY + ty - (box.scrollY || 0);
       // 所有定位元素（含 relative）都晚于流内内容绘制，按子树最大 z-index 排序
-      const positioned = [];
-      const normal = [];
-      for (let i = 0; i < box.children.length; i++) {
-        const child = box.children[i];
-        const pos = child.style.position;
-        if (pos === 'absolute' || pos === 'fixed' || pos === 'relative' || pos === 'sticky') positioned.push(child);
-        else normal.push(child);
+      const visualOrder = visual && visual.order ? visual.order(box) : null;
+      const positioned = visualOrder ? visualOrder.positioned : [];
+      const normal = visualOrder ? visualOrder.normal : [];
+      if (!visualOrder) {
+        for (let i = 0; i < box.children.length; i++) {
+          const child = box.children[i];
+          const pos = child.style.position;
+          if (pos === 'absolute' || pos === 'fixed' || pos === 'relative' || pos === 'sticky') positioned.push(child);
+          else normal.push(child);
+        }
       }
 
       // 行内装饰先于文字
@@ -1167,10 +1234,12 @@
       if (clip) {
         // 滚动条
         if (box.scrollH > box.contentH + 1 && (box.style.overflowY === 'auto' || box.style.overflowY === 'scroll')) {
-          paintScrollbar(ctx, clip.x, clip.y, clip.w, clip.h, box.scrollH, box.contentH, false);
+          paintScrollbar(ctx, clip.x, clip.y, clip.w, clip.h, box.scrollH, box.contentH, false,
+            box.scrollY || 0);
         }
         if (box.scrollW > box.contentW + 1 && (box.style.overflowX === 'auto' || box.style.overflowX === 'scroll')) {
-          paintScrollbar(ctx, clip.x, clip.y, clip.w, clip.h, box.scrollW, box.contentW, true);
+          paintScrollbar(ctx, clip.x, clip.y, clip.w, clip.h, box.scrollW, box.contentW, true,
+            box.scrollX || 0);
         }
         ctx.restore();
       }

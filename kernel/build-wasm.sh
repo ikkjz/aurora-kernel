@@ -55,6 +55,7 @@ EXPORTS=(
   --export=aurora_paint_ready
   --export=aurora_paint_debug_stage
   --export=aurora_css_ready
+  --export=aurora_css_capabilities
   --export=aurora_css_parse
   --export=aurora_css_parse_declarations
   --export=aurora_mem_base

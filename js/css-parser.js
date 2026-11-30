@@ -86,7 +86,9 @@
       if (!part) continue;
       const colon = findTopLevel(part, 0, ':');
       if (colon === -1) continue;
-      let prop = part.slice(0, colon).trim().toLowerCase();
+      const rawProp = part.slice(0, colon).trim();
+      // 自定义属性（-- 开头）按 CSS 规范区分大小写，不能小写化，否则 var(--Wh0_u) 等变量链断裂
+      let prop = rawProp.startsWith('--') ? rawProp : rawProp.toLowerCase();
       let value = part.slice(colon + 1).trim();
       if (!prop || !value) continue;
       let important = false;
@@ -143,7 +145,7 @@
     'any-pointer': true, 'update': true };
 
   /** 解析单个媒体特性表达式（已去掉外层括号） */
-  function mediaFeature(inner, vw, vh) {
+  function mediaFeature(inner, vw, vh, viewport) {
     const q = String(inner || '').trim().toLowerCase().replace(/\s+/g, ' ');
     if (!q) return true;
     const dims = { width: vw, height: vh };
@@ -229,6 +231,11 @@
         return Math.abs(actual - ratio) < 0.01;
       }
       if (name === 'orientation') return value === (vw >= vh ? 'landscape' : 'portrait');
+      if (name === 'prefers-reduced-motion') {
+        const reduced = viewport && typeof viewport.reducedMotion === 'boolean' ? viewport.reducedMotion :
+          !!(global.matchMedia && global.matchMedia('(prefers-reduced-motion: reduce)').matches);
+        return value === (reduced ? 'reduce' : 'no-preference');
+      }
       if (Object.prototype.hasOwnProperty.call(MEDIA_FEATURE_DEFAULTS, name)) {
         return MEDIA_FEATURE_DEFAULTS[name] === value;
       }
@@ -265,7 +272,7 @@
       let ok = true;
       for (let i = 0; i < conditions.length; i++) {
         const inner = conditions[i].slice(1, -1).trim();
-        if (!mediaFeature(inner, viewportW, viewportH)) { ok = false; break; }
+        if (!mediaFeature(inner, viewportW, viewportH, viewport)) { ok = false; break; }
       }
       return negate ? !ok : ok;
     });
@@ -273,6 +280,8 @@
 
   /* 优先走 C++/WASM，不可用或失败时回退纯 JS */
   function matchesMedia(query, viewport) {
+    // WASM 的静态桌面默认值无法表达系统/测试注入的减少动态效果偏好。
+    if (/prefers-reduced-motion/i.test(query || '')) return matchesMediaJs(query, viewport);
     if (query) {
       const kernel = global.AuroraKernel;
       if (kernel && kernel.mediaMatches) {
@@ -283,6 +292,35 @@
       }
     }
     return matchesMediaJs(query, viewport);
+  }
+
+  // keyframes 保留源顺序；重复偏移的声明在时间线中按属性合并。
+  function keyframeOffsets(text) {
+    const offsets = [];
+    splitTopLevel(text, ',').forEach(function (part) {
+      const token = part.trim().toLowerCase();
+      const n = token === 'from' ? 0 : token === 'to' ? 1 :
+        /^[+-]?(?:\d+\.?\d*|\.\d+)%$/.test(token) ? parseFloat(token) / 100 : NaN;
+      if (isFinite(n) && n >= 0 && n <= 1 && offsets.indexOf(n) === -1) offsets.push(n);
+    });
+    return offsets;
+  }
+
+  function parseKeyframes(text) {
+    const frames = [];
+    let i = 0;
+    let guard = 0;
+    while (i < text.length && guard++ < 20000) {
+      const brace = findTopLevel(text, i, '{;');
+      if (brace === -1) break;
+      if (text[brace] === ';') { i = brace + 1; continue; }
+      const offsets = keyframeOffsets(text.slice(i, brace));
+      const block = readBlock(text, brace);
+      i = block.end;
+      const declarations = parseDeclarationsJs(block.content).filter(function (d) { return !d.important; });
+      if (offsets.length && declarations.length) frames.push({ offsets: offsets, declarations: declarations });
+    }
+    return frames;
   }
 
   function parseJs(css, options) {
@@ -302,7 +340,7 @@
         const semi = findTopLevel(text, i, ';{');
         if (semi === -1) break;
         const prelude = text.slice(i, semi).trim();
-        const atName = (prelude.match(/^@([\w-]+)/) || [])[1] || '';
+        const atName = ((prelude.match(/^@([\w-]+)/) || [])[1] || '').toLowerCase();
         if (text[semi] === ';') {
           i = semi + 1;
           continue;
@@ -326,8 +364,11 @@
           if (declarations.length) {
             rules.push({ type: 'font-face', declarations: declarations, order: order++ });
           }
+        } else if (atName === 'keyframes' || atName === '-webkit-keyframes') {
+          const name = prelude.replace(/^@(?:-webkit-)?keyframes\s*/i, '').trim().replace(/^(['"])(.*)\1$/, '$2');
+          if (name) rules.push({ type: 'keyframes', name: name, keyframes: parseKeyframes(block.content), order: order++ });
         }
-        // @keyframes / @import 等目前忽略
+        // @import 等其他规则继续忽略
         continue;
       }
 
@@ -379,16 +420,36 @@
     return out;
   }
 
-  /* 优先走 C++/WASM，不可用或失败时回退纯 JS */
+  let parseState = { backend: 'js', fallbackUsed: false, reason: '', keyframes: true, wasmKeyframes: false };
+
+  function parsedWithState(rules) {
+    // 保留每张样式表的路径证据，后续解析 UA/内联样式不会擦掉此记录。
+    Object.defineProperty(rules, 'parseInfo', { value: Object.assign({}, parseState), configurable: true });
+    return rules;
+  }
+
+  /* 老 WASM 没有 keyframes 能力时整张表回退，防止丢失媒体规则里的动画。 */
   function parse(css, options) {
-    if (!(options && options.orderOffset)) {
-      const kernel = global.AuroraKernel;
-      if (kernel && kernel.cssParse) {
-        const rules = kernel.cssParse(String(css || ''));
-        if (rules) return hydrateRules(rules);
+    const text = String(css || '');
+    const kernel = global.AuroraKernel;
+    const caps = kernel && kernel.cssCapabilities ? kernel.cssCapabilities() : {};
+    const needsKeyframes = /@(?:-webkit-)?keyframes\b/i.test(removeComments(text));
+    let reason = '';
+    if (!(options && options.orderOffset) && kernel && kernel.cssParse) {
+      if (needsKeyframes && !caps.keyframes) reason = 'wasm-keyframes-unsupported';
+      else {
+        try {
+          const rules = kernel.cssParse(text);
+          if (rules) {
+            parseState = { backend: 'wasm', fallbackUsed: false, reason: '', keyframes: true, wasmKeyframes: !!caps.keyframes };
+            return parsedWithState(hydrateRules(rules));
+          }
+          reason = 'wasm-css-unavailable';
+        } catch (err) { reason = 'wasm-css-decode-failed'; }
       }
     }
-    return parseJs(css, options);
+    parseState = { backend: 'js', fallbackUsed: !!reason, reason: reason, keyframes: true, wasmKeyframes: !!caps.keyframes };
+    return parsedWithState(parseJs(text, options));
   }
 
   function parseDeclarations(text) {
@@ -402,6 +463,9 @@
 
   global.Aurora.CSS = {
     parse: parse,
+    parseJs: parseJs,
+    keyframeOffsets: keyframeOffsets,
+    getParseState: function () { return Object.assign({}, parseState); },
     parseDeclarations: parseDeclarations,
     splitTopLevel: splitTopLevel,
     matchesMedia: matchesMedia,

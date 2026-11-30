@@ -3,6 +3,7 @@
   'use strict';
 
   const Style = global.Aurora.Style;
+  const Forms = global.Aurora.Forms || null;
 
   const INLINE_TYPES = { text: 1, inline: 1, 'inline-block': 1, image: 1, control: 1, br: 1 };
   const CJK_RE = /[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef\u3040-\u30ff\uac00-\ud7af]/;
@@ -53,7 +54,9 @@
   /* ---------------- 盒树构建 ---------------- */
 
   function newBox(type, element, style, parent) {
-    return {
+    const initialScrollX = element && isFinite(element._scrollX) ? Math.max(0, element._scrollX) : 0;
+    const initialScrollY = element && isFinite(element._scrollY) ? Math.max(0, element._scrollY) : 0;
+    const box = {
       type: type,
       element: element || null,
       style: style,
@@ -65,13 +68,40 @@
       margin: { top: 0, right: 0, bottom: 0, left: 0 },
       padding: { top: 0, right: 0, bottom: 0, left: 0 },
       border: { top: 0, right: 0, bottom: 0, left: 0 },
-      scrollX: 0, scrollY: 0, scrollW: 0, scrollH: 0,
+      scrollW: 0, scrollH: 0,
       fixed: false,
       lines: null,
       marker: null,
       control: null,
-      _maxW: null
+      _maxW: null,
+      _scrollX: initialScrollX,
+      _scrollY: initialScrollY
     };
+    // Engine wheel handling mutates box.scrollX/scrollY directly. Accessors make
+    // those writes durable on the DOM element before the next full layout.
+    Object.defineProperties(box, {
+      scrollX: {
+        enumerable: true,
+        configurable: true,
+        get: function () { return this._scrollX; },
+        set: function (value) {
+          const n = Number(value);
+          this._scrollX = isFinite(n) ? Math.max(0, n) : 0;
+          if (this.element) this.element._scrollX = this._scrollX;
+        }
+      },
+      scrollY: {
+        enumerable: true,
+        configurable: true,
+        get: function () { return this._scrollY; },
+        set: function (value) {
+          const n = Number(value);
+          this._scrollY = isFinite(n) ? Math.max(0, n) : 0;
+          if (this.element) this.element._scrollY = this._scrollY;
+        }
+      }
+    });
+    return box;
   }
 
   function createBoxForElement(el, parent, engine) {
@@ -230,9 +260,17 @@
       }
       const child = createBoxForElement(node, box, engine);
       if (!child) return;
+      // CSS 规范：flex/grid 容器的在流子项一律 blockify（inline/inline-block → block）。
+      // 否则行内级 flex 项虽经 layoutBlockLike 生成了文本行盒，但 paint 阶段按 type==='inline'
+      // 跳过行盒绘制，且 flex 祖先不会像块级容器那样回收行内片段，导致文字静默丢失。
+      if ((box.type === 'flex' || box.type === 'grid') &&
+          (child.type === 'inline' || child.type === 'inline-block')) {
+        child.type = 'block';
+      }
       buildChildren(child, engine);
 
-      if (wrap && isInlineLevel(child)) {
+      // Flex/Grid 的元素子节点直接成为布局项，不能包进匿名行内盒。
+      if (wrap && box.type !== 'flex' && box.type !== 'grid' && isInlineLevel(child)) {
         if (!run) run = createAnon(box);
         child.parent = run;
         run.children.push(child);
@@ -261,7 +299,8 @@
         child.children.push(textBox);
       }
       child.pseudoOf = box.element;
-      if (wrap && isInlineLevel(child)) {
+      // Flex/Grid 的元素子节点直接成为布局项，不能包进匿名行内盒。
+      if (wrap && box.type !== 'flex' && box.type !== 'grid' && isInlineLevel(child)) {
         if (!run) run = createAnon(box);
         child.parent = run;
         run.children.push(child);
@@ -353,21 +392,23 @@
   }
 
   function controlInfo(box, ctx) {
+    const Forms = global.Aurora.Forms;
     const el = box.element;
     const tag = el.tagName;
     const attrs = el.attributes || {};
     const type = tag === 'input' ? (attrs.type || 'text').toLowerCase() : tag;
     let label = '';
+    const formText = Forms && typeof Forms.textValue === 'function' ? Forms.textValue(el) : null;
     if (tag === 'input') {
       if (type === 'checkbox' || type === 'radio') label = '';
       else if (type === 'submit') label = attrs.value || 'Submit';
       else if (type === 'reset') label = attrs.value || 'Reset';
       else if (type === 'button') label = attrs.value || '';
-      else label = el._value != null ? el._value : (attrs.value || '');
+      else label = formText != null ? String(formText) : (el._value != null ? el._value : (attrs.value || ''));
     } else if (tag === 'button') {
-      label = el._value != null ? el._value : textOf(el);
+      label = formText != null ? String(formText) : (el._value != null ? el._value : textOf(el));
     } else if (tag === 'textarea') {
-      label = el._value != null ? el._value : textOf(el);
+      label = formText != null ? String(formText) : (el._value != null ? el._value : textOf(el));
     } else if (tag === 'select') {
       label = selectedOptionText(el);
     }
@@ -392,32 +433,35 @@
   }
 
   function selectedOptionText(el) {
-    let found = '';
+    const Forms = global.Aurora.Forms;
+    if (Forms && typeof Forms.selectedOption === 'function') {
+      const selected = Forms.selectedOption(el);
+      if (selected != null) {
+        if (typeof selected === 'string') return selected;
+        if (selected.text != null) return String(selected.text);
+        if (selected.label != null) return String(selected.label);
+        if (selected.element) return textOf(selected.element);
+      }
+    }
+    const options = [];
     function walk(node) {
       for (let i = 0; i < node.children.length; i++) {
         const c = node.children[i];
         if (c.nodeType !== 1) continue;
-        if (c.tagName === 'option') {
-          if (!found && ('selected' in c.attributes)) found = textOf(c);
-        } else {
-          walk(c);
-        }
+        if (c.tagName === 'option') options.push(c);
+        else walk(c);
       }
     }
     walk(el);
-    if (found) return found;
-    // 第一个 option
-    function first(node) {
-      for (let i = 0; i < node.children.length; i++) {
-        const c = node.children[i];
-        if (c.nodeType !== 1) continue;
-        if (c.tagName === 'option') return textOf(c);
-        const r = first(c);
-        if (r != null) return r;
-      }
-      return null;
+    if (!options.length) return '';
+    let index = Number.isInteger(el._selectedIndex) ? el._selectedIndex : -1;
+    if (index < 0) {
+      index = options.findIndex(function (option) {
+        return option._selected === true || ('selected' in (option.attributes || {}));
+      });
     }
-    return first(el) || '';
+    if (index < 0) index = 0;
+    return textOf(options[Math.max(0, Math.min(options.length - 1, index))]);
   }
 
   function intrinsicControlWidth(box, ctx) {
@@ -436,16 +480,25 @@
     return w + padH;
   }
 
-  // 内联 SVG 的固有尺寸：优先取 width/height 属性，其次用 viewBox 比例
-  function svgSize(el) {
+  // 内联 SVG 的固有尺寸：属性提供尺寸，viewBox 提供比例；无尺寸时使用默认尺寸约束。
+  // cbW/cbH 为包含块尺寸；未知时百分比属性按 auto 处理。
+  function svgSize(el, cbW, cbH, ctx) {
     const a = (el && el.attributes) || {};
-    const num = function (v) {
+    const num = function (v, base) {
       if (v == null) return null;
       const s = String(v).trim();
+      const pm = /^(-?(?:\d+\.?\d*|\.\d+))%$/.exec(s);
+      if (pm) {
+        // 百分比宽度属性按包含块解析；包含块不定（固有尺寸场景）时视为 auto
+        if (base == null || !isFinite(base) || base <= 0) return null;
+        return parseFloat(pm[1]) / 100 * base;
+      }
       if (/%$/.test(s)) return null;
-      const n = parseFloat(s);
-      if (!isFinite(n)) return null;
-      return /em$/i.test(s) ? n * 16 : n;
+      const n = Style.resolveLength(s, {
+        base: base, fontSize: el._style ? el._style.fontSize : 16,
+        rootFontSize: ctx.rootFontSize, viewport: ctx.viewport
+      });
+      return n != null && isFinite(n) && n >= 0 ? n : null;
     };
     let vb = null;
     const raw = a.viewBox || a.viewbox;
@@ -455,13 +508,67 @@
         vb = { x: p[0], y: p[1], w: p[2], h: p[3] };
       }
     }
-    let w = num(a.width);
-    let h = num(a.height);
-    if (w == null && h == null && vb) { w = vb.w; h = vb.h; }
-    if (w == null && h == null) { w = 300; h = 150; }
-    if (w == null) w = vb && vb.h ? h * vb.w / vb.h : h;
-    if (h == null) h = vb && vb.w ? w * vb.h / vb.w : w;
+    let w = num(a.width, cbW);
+    let h = num(a.height, cbH);
+    const ratio = vb ? vb.w / vb.h : 0;
+    if (w == null && h == null) {
+      // viewBox 只提供比例；无固有尺寸时在默认 300×150 矩形中等比容纳。
+      w = ratio ? Math.min(300, 150 * ratio) : 300;
+      h = ratio ? w / ratio : 150;
+    } else {
+      if (w == null) w = ratio ? h * ratio : 300;
+      if (h == null) h = ratio ? w / ratio : 150;
+    }
     return { w: w, h: h, vb: vb };
+  }
+
+  function imageDimensions(box, cb, ctx, opts) {
+    const s = box.style;
+    const el = box.element;
+    const nat = el && el.tagName === 'svg' ? svgSize(el, cb.w, cb.h, ctx) :
+      ctx.engine.getImageSize(ctx.engine.imageSourceOf(el), el);
+    const edges = resolveEdges(s, cb.w, ctx);
+    const extraW = edges.p.left + edges.p.right + edges.b.left + edges.b.right;
+    const extraH = edges.p.top + edges.p.bottom + edges.b.top + edges.b.bottom;
+    const bs = s.boxSizing === 'border-box';
+    function dimension(value, base, extra) {
+      if (!value || value === 'auto' || value === 'none') return null;
+      const n = len(value, base, s, ctx);
+      return n == null ? null : Math.max(0, n - (bs ? extra : 0));
+    }
+    let w = opts.forcedContentWidth != null ? Math.max(0, opts.forcedContentWidth) : dimension(s.width, cb.w, extraW);
+    let h = opts.forcedContentHeight != null ? Math.max(0, opts.forcedContentHeight) : dimension(s.height, cb.h, extraH);
+    const autoW = w == null, autoH = h == null;
+    const naturalRatio = nat && nat.w > 0 && nat.h > 0 ? nat.w / nat.h : 0;
+    const ratio = /\bauto\b/.test(s.aspectRatio || '') ?
+      (naturalRatio || aspectRatioValue(s.aspectRatio)) : (aspectRatioValue(s.aspectRatio) || naturalRatio);
+    if (autoW && autoH) {
+      w = nat ? nat.w : 0;
+      h = ratio && w ? w / ratio : (nat ? nat.h : 0);
+    } else if (autoH) h = ratio ? w / ratio : (nat ? nat.h : 0);
+    else if (autoW) w = ratio ? h * ratio : (nat ? nat.w : 0);
+
+    const minW = dimension(s.minWidth, cb.w, extraW) || 0;
+    const minH = dimension(s.minHeight, cb.h, extraH) || 0;
+    const rawMaxW = dimension(s.maxWidth, cb.w, extraW);
+    const rawMaxH = dimension(s.maxHeight, cb.h, extraH);
+    const maxW = Math.max(minW, rawMaxW == null ? Infinity : rawMaxW);
+    const maxH = Math.max(minH, rawMaxH == null ? Infinity : rawMaxH);
+    const boundW = function (n) { return Math.max(minW, Math.min(maxW, n)); };
+    const boundH = function (n) { return Math.max(minH, Math.min(maxH, n)); };
+    if (ratio && autoW && autoH && w > 0 && h > 0) {
+      const low = Math.max(minW / w, minH / h);
+      const high = Math.min(maxW / w, maxH / h);
+      if (low <= high) {
+        const scale = Math.max(low, Math.min(high, 1));
+        w *= scale; h *= scale;
+      } else { w = boundW(w); h = boundH(h); }
+    } else if (ratio && autoH && !autoW) {
+      w = boundW(w); h = boundH(w / ratio);
+    } else if (ratio && autoW && !autoH) {
+      h = boundH(h); w = boundW(h * ratio);
+    } else { w = boundW(w); h = boundH(h); }
+    return { w: w, h: h };
   }
 
   function isOutOfFlowChild(child) {
@@ -470,9 +577,11 @@
       (child.style.position === 'absolute' || child.style.position === 'fixed');
   }
 
-  function maxContentWidth(box, ctx) {
-    if (box._maxW != null) return box._maxW;
+  // cbW 为包含块宽度；固有尺寸计算中未知的百分比保持未确定，不借用视口宽度。
+  function maxContentWidth(box, ctx, cbW) {
+    const pctBase = cbW != null ? cbW : null;
     const s = box.style;
+    if (box._maxW != null && box._maxWBase === pctBase) return box._maxW;
     const pads = resolveEdges(s, ctx.viewport.width, ctx);
     const padH = pads.p.left + pads.p.right + pads.b.left + pads.b.right;
     // 子盒的外边距会计入父级固有宽度（shrink-to-fit 时必须有足够空间容纳 margin）
@@ -485,20 +594,8 @@
     if (box.type === 'text') {
       width = maxLineWidth(box.text, box.style, ctx.mctx);
     } else if (box.type === 'image') {
-      const isSvg = box.element && box.element.tagName === 'svg';
-      const nat = isSvg ? svgSize(box.element) : ctx.engine.getImageSize(ctx.engine.imageSourceOf(box.element));
-      const hasW = s.width && s.width !== 'auto';
-      const hasH = s.height && s.height !== 'auto';
-      let wp = null;
-      if (hasW) {
-        wp = len(s.width, ctx.viewport.width, s, ctx);
-      } else if (hasH) {
-        const hp = len(s.height, ctx.viewport.height, s, ctx);
-        wp = (nat && nat.h) ? hp * nat.w / nat.h : 0;
-      } else {
-        wp = nat ? nat.w : 0;
-      }
-      width = (s.boxSizing === 'border-box' ? wp || 0 : (wp || 0) + padH);
+      const size = imageDimensions(box, { w: pctBase, h: null }, ctx, {});
+      width = size.w + padH;
     } else if (box.type === 'control') {
       if (s.width && s.width !== 'auto') {
         const wp = len(s.width, ctx.viewport.width, s, ctx) || 0;
@@ -522,7 +619,7 @@
         const child = box.children[i];
         if (isOutOfFlowChild(child)) continue;
         const c = idx % n;
-        perCol[c] = Math.max(perCol[c] || 0, maxContentWidth(child, ctx) + marginX(child));
+        perCol[c] = Math.max(perCol[c] || 0, maxContentWidth(child, ctx, cbW) + marginX(child));
         idx++;
       }
       let total = 0;
@@ -539,7 +636,7 @@
       for (let i = 0; i < box.children.length; i++) {
         const child = box.children[i];
         if (isOutOfFlowChild(child)) continue;
-        const cw = maxContentWidth(child, ctx) + marginX(child);
+        const cw = maxContentWidth(child, ctx, cbW) + marginX(child);
         if (isInlineLevel(child)) inlineSum += cw;
         else blockMax = Math.max(blockMax, cw);
       }
@@ -551,13 +648,14 @@
           for (let i = 0; i < box.children.length; i++) {
             const child = box.children[i];
             if (isOutOfFlowChild(child)) continue;
-            content += maxContentWidth(child, ctx) + marginX(child);
+            content += maxContentWidth(child, ctx, cbW) + marginX(child);
           }
         }
       }
       width = content + padH;
     }
 
+    box._maxWBase = pctBase;
     box._maxW = Math.max(0, width);
     return box._maxW;
   }
@@ -600,6 +698,8 @@
     const viewport = engine.viewport;
     const rootEl = doc.documentElement;
     if (!rootEl || !rootEl._style) return null;
+    const formAPI = global.Aurora.Forms;
+    if (formAPI && typeof formAPI.initialize === 'function') formAPI.initialize(doc);
 
     const ctx = {
       engine: engine,
@@ -618,24 +718,218 @@
     layoutBox(rootBox, { x: 0, y: 0, w: viewport.width, h: viewport.height }, ctx, {});
     processAbsolutes(rootBox, ctx);
 
-    const docHeight = Math.max(viewport.height, rootBox.y + rootBox.h);
-    const docWidth = Math.max(viewport.width, rootBox.x + rootBox.w);
+    finalizeScroll(rootBox);
+    const result = makeResult(rootBox, doc, engine, ctx, t0);
+    result.mode = 'full';
+    result.incremental = { used: false, reason: null, visited: result.boxCount, reused: 0, scanned: 0, shifted: 0 };
+    return result;
+  }
 
-    let boxCount = 0;
-    (function count(b) { boxCount++; for (let i = 0; i < b.children.length; i++) count(b.children[i]); })(rootBox);
+  function countBoxes(box) {
+    let n = 1;
+    for (let i = 0; i < box.children.length; i++) n += countBoxes(box.children[i]);
+    return n;
+  }
 
-    return {
-      rootBox: rootBox,
-      docWidth: docWidth,
-      docHeight: docHeight,
-      boxCount: boxCount,
-      time: performance.now() - t0,
-      ctx: ctx
+  // 初始增量子集：独立块流 + 纯文本/inline 叶子格式化上下文。
+  // 不支持 Flex/Grid/table、替换/固有尺寸、float、定位、相对长度/百分比高度。
+  function incrementalEligibility(box) {
+    const s = box.style || {};
+    if (!box.anonymous && s.position && s.position !== 'static') return 'positioned-flow';
+    if (!box.anonymous && s.float && s.float !== 'none') return 'float-flow';
+    if (!/^(block|text|inline|br)$/.test(box.type)) return 'unsupported-box:' + box.type;
+    if (box.element && (box.element._before || box.element._after)) return 'generated-content';
+    const lengths = ['width', 'height', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight'];
+    for (let i = 0; i < lengths.length; i++) {
+      const value = s[lengths[i]];
+      if (value != null && value !== '' && !/^(auto|none|normal)$/.test(value) &&
+          !/^-?(?:\d+(?:\.\d+)?|\.\d+)(?:px)?$/.test(String(value))) return 'relative-or-intrinsic-size';
+    }
+    for (let i = 0; i < box.children.length; i++) {
+      const reason = incrementalEligibility(box.children[i]);
+      if (reason) return reason;
+    }
+    return null;
+  }
+
+  function metricStamp(engine) {
+    // 宿主必须在字体测量发生变化时递增 fontVersion（或 metricVersion）。
+    return [engine.viewport.width, engine.viewport.height, engine.fontVersion || 0,
+      engine.metricVersion || 0, engine.docGen || 0].join('|');
+  }
+
+  function layoutMetadata(result, doc, engine) {
+    const nodes = new Map(), elements = new Map();
+    function remember(node) {
+      nodes.set(node, {
+        parent: node.parent,
+        children: (node.children || []).slice(),
+        data: node.nodeType === 3 ? node.data : null,
+        attributes: node.nodeType === 1 ? JSON.stringify(node.attributes || {}) : null,
+        style: node._style ? JSON.stringify(node._style) : null,
+        before: node._before ? JSON.stringify(node._before) : null,
+        after: node._after ? JSON.stringify(node._after) : null
+      });
+      for (let i = 0; node.children && i < node.children.length; i++) remember(node.children[i]);
+    }
+    remember(doc.documentElement);
+    (function boxes(box) {
+      if (box.element) elements.set(box.element, box);
+      for (let i = 0; i < box.children.length; i++) boxes(box.children[i]);
+    })(result.rootBox);
+    result._incrementalState = {
+      doc: doc, stamp: metricStamp(engine), measureCtx: engine.measureCtx,
+      nodes: nodes, elements: elements, reason: incrementalEligibility(result.rootBox)
     };
+    return result;
+  }
+
+  function incrementalFallback(doc, engine, reason, scanned) {
+    const result = layout(doc, engine);
+    if (result) {
+      result.incremental = { used: false, reason: reason, visited: result.boxCount, reused: 0, scanned: scanned || 0, shifted: 0 };
+      result.mode = 'full';
+      result.fallback = { reason: reason };
+    }
+    return result;
+  }
+
+  /*
+   * 真正的有界布局复用：检查依赖后，只重建 dirty 子树；沿祖先路径重算块流，
+   * 干净兄弟直接复用原盒（高度变化只平移）。返回新 result，原盒按约定原地更新。
+   * 宿主在调用前取消渐进绘制，并在最终帧完成前禁止命中旧帧；invalidate WASM/DL。
+   * scanned 单独记录依赖验证开销；visited 是实际重排的唯一盒数，shifted 是平移盒数。
+   */
+  function incremental(previous, doc, engine, dirtyElements) {
+    const started = performance.now();
+    const state = previous && previous._incrementalState;
+    if (!state || state.doc !== doc || previous.rootBox.element !== doc.documentElement) return incrementalFallback(doc, engine, 'document-mismatch');
+    if (state.stamp !== metricStamp(engine) || state.measureCtx !== engine.measureCtx) return incrementalFallback(doc, engine, 'viewport-font-or-document-version');
+    if (state.reason) return incrementalFallback(doc, engine, state.reason);
+    const input = dirtyElements ? Array.from(dirtyElements) : [];
+    if (!input.length) return incrementalFallback(doc, engine, 'missing-dirty-elements');
+    const dirty = new Set();
+    for (let i = 0; i < input.length; i++) {
+      let el = input[i];
+      if (el && el.element) el = el.element;
+      if (el && el.nodeType === 3) el = el.parent;
+      let box = state.elements.get(el);
+      while (box && box.type !== 'block') box = box.parent;
+      while (box && box.anonymous) box = box.parent;
+      if (!box || !box.element) return incrementalFallback(doc, engine, 'dirty-element-missing');
+      dirty.add(box.element);
+    }
+    const roots = Array.from(dirty).filter(function (el) {
+      for (let p = el.parent; p; p = p.parent) if (dirty.has(p)) return false;
+      return true;
+    });
+    const rootSet = new Set(roots);
+    let scanned = 0, reason = null;
+    const seen = new Set();
+    function validate(node, insideDirty) {
+      if (reason) return;
+      scanned++; seen.add(node);
+      const prior = state.nodes.get(node);
+      const inside = insideDirty || rootSet.has(node);
+      if (!inside) {
+        if (!prior || prior.parent !== node.parent) { reason = 'untracked-structure-change'; return; }
+        const children = node.children || [];
+        if (children.length !== prior.children.length || children.some(function (child, i) { return child !== prior.children[i]; })) { reason = 'untracked-structure-change'; return; }
+        if ((node.nodeType === 3 ? node.data : null) !== prior.data ||
+            (node.nodeType === 1 ? JSON.stringify(node.attributes || {}) : null) !== prior.attributes ||
+            (node._style ? JSON.stringify(node._style) : null) !== prior.style ||
+            (node._before ? JSON.stringify(node._before) : null) !== prior.before ||
+            (node._after ? JSON.stringify(node._after) : null) !== prior.after) { reason = 'untracked-style-or-content-change'; return; }
+      }
+      for (let i = 0; node.children && i < node.children.length; i++) validate(node.children[i], inside);
+    }
+    validate(doc.documentElement, false);
+    for (let i = 0; i < roots.length; i++) if (!seen.has(roots[i])) reason = 'dirty-element-detached';
+    if (reason) return incrementalFallback(doc, engine, reason, scanned);
+
+    // 所有候选先验证，不能在发现复杂依赖前修改上一帧的几何。
+    const replacements = [];
+    for (let i = 0; i < roots.length; i++) {
+      const oldBox = state.elements.get(roots[i]);
+      const fresh = createBoxForElement(roots[i], oldBox.parent, engine);
+      if (!fresh || fresh.type !== 'block') { reason = 'dirty-formatting-root-changed'; break; }
+      buildChildren(fresh, engine);
+      reason = incrementalEligibility(fresh);
+      if (reason) break;
+      replacements.push({ oldBox: oldBox, box: fresh });
+    }
+    if (reason) return incrementalFallback(doc, engine, reason, scanned);
+
+    const active = new Set();
+    let rootBox = previous.rootBox;
+    const damage = [];
+    for (let i = 0; i < replacements.length; i++) {
+      const replacement = replacements[i], oldBox = replacement.oldBox;
+      damage.push({ x: oldBox.x, y: oldBox.y, w: oldBox.w, h: oldBox.h });
+      if (!oldBox.parent) rootBox = replacement.box;
+      else oldBox.parent.children[oldBox.parent.children.indexOf(oldBox)] = replacement.box;
+      (function mark(box) {
+        active.add(box);
+        for (let k = 0; k < box.children.length; k++) mark(box.children[k]);
+      })(replacement.box);
+      for (let p = replacement.box.parent; p; p = p.parent) active.add(p);
+    }
+    const ctx = {
+      engine: engine, viewport: engine.viewport, mctx: engine.measureCtx,
+      rootFontSize: doc.documentElement._style.fontSize || 16,
+      incrementalActive: active, visitedBoxes: new Set(), shiftedBoxes: new Set()
+    };
+    layoutBox(rootBox, { x: 0, y: 0, w: engine.viewport.width, h: engine.viewport.height }, ctx, {});
+    finalizeScroll(rootBox);
+    const result = makeResult(rootBox, doc, engine, ctx, started);
+    result.mode = 'incremental';
+    result.incremental = {
+      used: true, reason: null, visited: ctx.visitedBoxes.size,
+      reused: Math.max(0, result.boxCount - ctx.visitedBoxes.size),
+      scanned: scanned, shifted: ctx.shiftedBoxes.size
+    };
+    result.fallback = null;
+    // 当前宿主整帧重绘；damage 包含整个旧/新文档，避免旧兄弟位置残像。
+    result.damage = [{ x: 0, y: 0, w: previous.docWidth, h: previous.docHeight },
+      { x: 0, y: 0, w: result.docWidth, h: result.docHeight }];
+    return result;
+  }
+
+  function finalizeScroll(box) {
+    const s = box.style || {};
+    box.scrollX = /^(auto|scroll|hidden)$/.test(s.overflowX) ? Math.min(box.scrollX || 0, Math.max(0, (box.scrollW || box.contentW) - box.contentW)) : 0;
+    box.scrollY = /^(auto|scroll|hidden)$/.test(s.overflowY) ? Math.min(box.scrollY || 0, Math.max(0, (box.scrollH || box.contentH) - box.contentH)) : 0;
+    for (let i = 0; i < box.children.length; i++) finalizeScroll(box.children[i]);
+  }
+
+  function makeResult(rootBox, doc, engine, ctx, started) {
+    const result = {
+      rootBox: rootBox,
+      docWidth: Math.max(engine.viewport.width, rootBox.x + rootBox.w),
+      docHeight: Math.max(engine.viewport.height, rootBox.y + rootBox.h),
+      boxCount: countBoxes(rootBox), time: performance.now() - started, ctx: ctx
+    };
+    return layoutMetadata(result, doc, engine);
   }
 
   function layoutBox(box, cb, ctx, opts) {
     opts = opts || {};
+    if (ctx.incrementalActive && !ctx.incrementalActive.has(box)) {
+      const dx = cb.x + box.margin.left - box.x;
+      const dy = cb.y + box.margin.top - box.y;
+      if (dx || dy) {
+        (function shifted(b) {
+          ctx.shiftedBoxes.add(b);
+          for (let i = 0; i < b.children.length; i++) shifted(b.children[i]);
+        })(box);
+        shiftBox(box, dx, dy);
+      }
+      return box;
+    }
+    if (ctx.visitedBoxes) ctx.visitedBoxes.add(box);
+    box._baselineFromTop = null;
+    box._contentBottom = null;
+    box._maxW = null;
     if (box.type === 'image') return layoutImage(box, cb, ctx, opts);
     if (box.type === 'control') return layoutControl(box, cb, ctx, opts);
     if (box.type === 'br') {
@@ -676,7 +970,7 @@
       const mr0 = m.right.auto ? 0 : m.right.px;
       if (shrink) {
         const avail = Math.max(0, cbW - ml0 - mr0 - padH - borH);
-        const mc = maxContentWidth(box, ctx) - padH - borH;
+        const mc = maxContentWidth(box, ctx, cbW) - padH - borH;
         contentW = Math.max(0, Math.min(mc, avail));
       } else {
         contentW = cbW - ml0 - mr0 - padH - borH;
@@ -962,8 +1256,10 @@
   }
 
   function collectInlineItems(box, chain, items, ctx, containerW) {
+    if (ctx.visitedBoxes) ctx.visitedBoxes.add(box);
     for (let i = 0; i < box.children.length; i++) {
       const child = box.children[i];
+      if (ctx.visitedBoxes) ctx.visitedBoxes.add(child);
       if (child.type === 'text') {
         const tokens = tokenize(child.text, child.style);
         for (let k = 0; k < tokens.length; k++) {
@@ -997,7 +1293,7 @@
           child.type === 'block' ? { shrinkToFit: true } : {});
         // 行内块被压成 0 宽时按固有宽度重新布局（常见于外层宽度未定的行内容器）
         if (child.w === 0) {
-          const mw = maxContentWidth(child, ctx);
+          const mw = maxContentWidth(child, ctx, containerW);
           if (mw > 1) {
             const padH = child.padding.left + child.padding.right;
             const borH = child.border.left + child.border.right;
@@ -1956,7 +2252,7 @@
         return { x: trackX, w: trackW };
       }
       // start / center / end 按内容收缩，不强行拉伸到整个轨道
-      const itemW = Math.max(0, Math.min(trackW, maxContentWidth(p.item, ctx)));
+      const itemW = Math.max(0, Math.min(trackW, maxContentWidth(p.item, ctx, trackW)));
       let x = trackX;
       if (mode === 'center' || mode === 'safe center' || mode === 'unsafe center') x += (trackW - itemW) / 2;
       else if (mode === 'end' || mode === 'right' || mode === 'flex-end') x += trackW - itemW;
@@ -2067,7 +2363,7 @@
       if (bp != null) content = bp;
     }
     if (content == null) {
-      const mc = Math.max(0, Math.ceil(maxContentWidth(item, ctx) - padH));
+      const mc = Math.max(0, Math.ceil(maxContentWidth(item, ctx, cbW) - padH));
       content = Math.max(0, Math.min(mc, cbW - padH - ml - mr));
     }
     content = Math.max(0, content);
@@ -2420,41 +2716,8 @@
     const padV = p.top + p.bottom;
     const borH = b.left + b.right;
     const borV = b.top + b.bottom;
-    const bs = s.boxSizing === 'border-box';
-
-    const isSvg = box.element && box.element.tagName === 'svg';
-    const nat = isSvg ? svgSize(box.element) : ctx.engine.getImageSize(ctx.engine.imageSourceOf(box.element));
-    const ratio = aspectRatioValue(s.aspectRatio);
-    let wpx = s.width && s.width !== 'auto' ? len(s.width, cb.w, s, ctx) : null;
-    let hpx = s.height && s.height !== 'auto' ? len(s.height, cb.h, s, ctx) : null;
-    if (wpx == null && hpx == null) {
-      wpx = nat ? nat.w : 0;
-      hpx = nat ? nat.h : 0;
-      if (ratio && wpx) hpx = wpx / ratio;
-    } else if (wpx != null && hpx == null) {
-      hpx = ratio ? wpx / ratio : (nat && nat.w ? wpx * nat.h / nat.w : 0);
-    } else if (hpx != null && wpx == null) {
-      wpx = ratio ? hpx * ratio : (nat && nat.h ? hpx * nat.w / nat.h : 0);
-    }
-    if (wpx == null) wpx = 0;
-    if (hpx == null) hpx = 0;
-
-    if (bs) {
-      wpx = Math.max(0, wpx - padH - borH);
-      hpx = Math.max(0, hpx - padV - borV);
-    }
-
-    // 图片同样受 min/max 尺寸约束
-    const maxW = s.maxWidth && s.maxWidth !== 'none' ? len(s.maxWidth, cb.w, s, ctx) : null;
-    const maxH = s.maxHeight && s.maxHeight !== 'none' ? len(s.maxHeight, cb.h, s, ctx) : null;
-    const minW = s.minWidth && s.minWidth !== 'none' ? len(s.minWidth, cb.w, s, ctx) : null;
-    const minH = s.minHeight && s.minHeight !== 'none' ? len(s.minHeight, cb.h, s, ctx) : null;
-    if (maxW != null) wpx = Math.min(wpx, maxW);
-    if (maxH != null) hpx = Math.min(hpx, maxH);
-    if (minW != null) wpx = Math.max(wpx, minW);
-    if (minH != null) hpx = Math.max(hpx, minH);
-    wpx = Math.max(0, wpx);
-    hpx = Math.max(0, hpx);
+    const size = imageDimensions(box, cb, ctx, opts);
+    const wpx = size.w, hpx = size.h;
 
     const ml = m.left.auto ? 0 : m.left.px;
     box.margin = { top: m.top.px, right: m.right.auto ? 0 : m.right.px, bottom: m.bottom.px, left: ml };
@@ -2586,7 +2849,7 @@
       if (left != null && right != null) {
         contentW = Math.max(0, cb.w - left - right - ml - mr - outerPad);
       } else {
-        const mc = maxContentWidth(box, ctx) - outerPad;
+        const mc = maxContentWidth(box, ctx, cb.w) - outerPad;
         contentW = Math.max(0, Math.min(mc, cb.w - outerPad));
       }
     }
@@ -2640,6 +2903,7 @@
     if (!dx && !dy) return;
     box.x += dx; box.y += dy;
     box.contentX += dx; box.contentY += dy;
+    if (box._contentBottom != null) box._contentBottom += dy;
     if (box.staticX != null) box.staticX += dx;
     if (box.staticY != null) box.staticY += dy;
     if (box.lines) {
@@ -2662,105 +2926,61 @@
     for (let i = 0; i < box.children.length; i++) shiftBox(box.children[i], dx, dy);
   }
 
-  /* ---------------- 点击命中 ---------------- */
-
-  function boxTranslate(box) {
-    const t = box.style && box.style.translate;
-    if (!t) return null;
-    return { x: translateValue(t.x, box.w), y: translateValue(t.y, box.h) };
-  }
+  /* ---------------- 点击命中（与绘制共用视觉树） ---------------- */
 
   function translateValue(value, base) {
-    if (value == null) return 0;
-    const v = String(value).trim();
-    if (!v) return 0;
-    if (v.charAt(v.length - 1) === '%') {
-      const n = parseFloat(v);
-      return isNaN(n) ? 0 : n / 100 * base;
-    }
-    const n = parseFloat(v);
-    return isNaN(n) ? 0 : n;
+    const raw = String(value == null ? '' : value).trim();
+    const n = parseFloat(raw);
+    return isFinite(n) ? (/%$/.test(raw) ? n * base / 100 : n) : 0;
   }
 
   function hitTest(rootBox, clientX, clientY, opts) {
-    const scrollX = opts && opts.scrollX ? opts.scrollX : 0;
-    const scrollY = opts && opts.scrollY ? opts.scrollY : 0;
-    const vw = opts && opts.viewport ? opts.viewport.width : 1200;
-    const vh = opts && opts.viewport ? opts.viewport.height : 800;
-
+    const visual = global.Aurora.Visual;
+    if (visual && typeof visual.hitTest === 'function') return visual.hitTest(rootBox, clientX, clientY, opts || {});
+    // Compatibility path for hosts that have not yet loaded visual-tree.js.
+    const scrollX = opts && opts.scrollX || 0, scrollY = opts && opts.scrollY || 0;
+    const viewport = opts && opts.viewport || { width: 1200, height: 800 };
     let best = null;
-
-    function consider(element, box, frag) {
-      if (element) best = { element: element, box: box, frag: frag };
-    }
-
-    function visit(box, px, py, scX, scY, fixedCtx) {
-      if (box.style && box.style.visibility === 'hidden') return;
-
-      const tr = boxTranslate(box);
-      const tx = tr ? tr.x : 0;
-      const ty = tr ? tr.y : 0;
-      const bx = (box.fixed ? box.x : box.x - scX) + tx;
-      const by = (box.fixed ? box.y : box.y - scY) + ty;
-
-      // 平移后完全离开视口的子树不参与命中
-      if (tr && (bx + box.w < 0 || bx > vw || by + box.h < 0 || by > vh)) return;
-
-      const insideBorder = px >= bx && px <= bx + box.w && py >= by && py <= by + box.h;
-
-      // 自身背景
-      if (insideBorder && box.element) {
-        consider(box.element, box, null);
-      }
-
-      const childScX = (box.fixed ? 0 : scX) + (box.scrollX || 0) - tx;
-      const childScY = (box.fixed ? 0 : scY) + (box.scrollY || 0) - ty;
-
-      // 裁剪
+    function visit(box, sx, sy) {
+      if (!box || box.style && box.style.visibility === 'hidden') return;
+      const tr = box.style && box.style.translate;
+      const tx = tr ? translateValue(tr.x, box.w) : 0, ty = tr ? translateValue(tr.y, box.h) : 0;
+      const bx = (box.fixed ? box.x : box.x - sx) + tx, by = (box.fixed ? box.y : box.y - sy) + ty;
+      const inside = clientX >= bx && clientX <= bx + box.w && clientY >= by && clientY <= by + box.h;
+      if (inside && box.element && (!box.style || box.style.pointerEvents !== 'none')) best = { element: box.element, box: box, frag: null };
       let clipped = false;
-      if (box.style.overflowX !== 'visible' || box.style.overflowY !== 'visible') {
-        const clipX = bx + box.border.left;
-        const clipY = by + box.border.top;
-        const clipW = box.w - box.border.left - box.border.right;
-        const clipH = box.h - box.border.top - box.border.bottom;
-        if (box.style.overflowX !== 'visible' && (px < clipX || px > clipX + clipW)) clipped = true;
-        if (box.style.overflowY !== 'visible' && (py < clipY || py > clipY + clipH)) clipped = true;
+      if (box.style && (box.style.overflowX !== 'visible' || box.style.overflowY !== 'visible')) {
+        const cx = bx + box.border.left, cy = by + box.border.top;
+        if (box.style.overflowX !== 'visible' && (clientX < cx || clientX > cx + box.w - box.border.left - box.border.right)) clipped = true;
+        if (box.style.overflowY !== 'visible' && (clientY < cy || clientY > cy + box.h - box.border.top - box.border.bottom)) clipped = true;
       }
-
-      if (!clipped) {
-        for (let i = 0; i < box.children.length; i++) {
-          visit(box.children[i], px, py, childScX, childScY, fixedCtx || box.fixed);
-        }
-
-        if (box.lines) {
-          for (let li = 0; li < box.lines.length; li++) {
-            const line = box.lines[li];
-            for (let fi = 0; fi < line.fragments.length; fi++) {
-              const frag = line.fragments[fi];
-              if (frag.kind === 'break') continue;
-              const fx = frag.x - childScX;
-              const fyBase = (frag.kind === 'text' || frag.kind === 'inline-space' ? line.top : frag.y) - childScY;
-              const fw = frag.w;
-              const fh = (frag.kind === 'text' || frag.kind === 'inline-space') ? line.height : (frag.h || 0);
-              if (px >= fx && px <= fx + fw && py >= fyBase && py <= fyBase + fh) {
-                let element = box.element;
-                if (frag.chain.length) element = frag.chain[frag.chain.length - 1].element;
-                else if (frag.node && frag.node.parent) element = frag.node.parent;
-                consider(element, box, frag);
-              }
-            }
+      if (clipped) return;
+      const childSX = (box.fixed ? 0 : sx) + (box.scrollX || 0) - tx;
+      const childSY = (box.fixed ? 0 : sy) + (box.scrollY || 0) - ty;
+      for (let i = 0; i < box.children.length; i++) visit(box.children[i], childSX, childSY);
+      if (box.lines) for (let li = 0; li < box.lines.length; li++) {
+        const line = box.lines[li];
+        for (let fi = 0; fi < line.fragments.length; fi++) {
+          const frag = line.fragments[fi];
+          if (frag.kind === 'break') continue;
+          const fx = frag.x - childSX, fy = (frag.kind === 'text' ? line.top : frag.y) - childSY;
+          const fh = frag.kind === 'text' ? line.height : frag.h || 0;
+          if (clientX >= fx && clientX <= fx + frag.w && clientY >= fy && clientY <= fy + fh) {
+            let element = box.element;
+            if (frag.chain && frag.chain.length) element = frag.chain[frag.chain.length - 1].element;
+            else if (frag.node && frag.node.parent) element = frag.node.parent;
+            if (element && (!element._style || element._style.pointerEvents !== 'none')) best = { element: element, box: box, frag: frag };
           }
         }
       }
     }
-
-    // 根盒子：使用视口坐标 + 文档滚动偏移
-    visit(rootBox, clientX, clientY, scrollX, scrollY, false);
+    visit(rootBox, scrollX, scrollY);
     return best;
   }
 
   global.Aurora.Layout = {
     layout: layout,
+    incremental: incremental,
     hitTest: hitTest,
     fontString: fontString,
     measureText: measureText,

@@ -359,7 +359,7 @@
 
   const INHERITED = ['color', 'font-size', 'font-weight', 'font-style', 'font-family',
     'line-height', 'text-align', 'letter-spacing', 'word-spacing', 'text-transform',
-    'white-space', 'list-style-type', 'visibility', 'cursor'];
+    'white-space', 'list-style-type', 'visibility', 'cursor', 'pointer-events'];
   // 继承属性名预先转成驼峰，避免每个元素每轮都跑一遍正则替换
   const INHERITED_CAMEL = INHERITED.map(function (k) { return camel(k); });
 
@@ -494,7 +494,8 @@
     if (!value || value === 'none') return null;
     const m = /translate(3d|x|y)?\s*\(([^)]*)\)/i.exec(value);
     if (!m) return null;
-    const parts = m[2].split(',').map(function (s) { return s.trim(); }).filter(Boolean);
+    const args = CSS.splitTopLevel(m[2], ',');
+    const parts = (args.length === 1 ? CSS.splitTopLevel(args[0].trim(), ' ') : args).map(function (s) { return s.trim(); }).filter(Boolean);
     const axis = (m[1] || '').toLowerCase();
     if (axis === 'x') return { x: parts[0] || '0px', y: '0px' };
     if (axis === 'y') return { x: '0px', y: parts[0] || '0px' };
@@ -505,6 +506,12 @@
 
   function applyDeclaration(raw, prop, value) {
     const p = prop;
+    if (p === 'animation' || p === '-webkit-animation') {
+      const expanded = expandAnimation(value);
+      for (const key in expanded) raw[key] = expanded[key];
+      return;
+    }
+    if (p.indexOf('-webkit-animation-') === 0) { raw[p.slice(8)] = value; return; }
     if (p === 'margin' || p === 'padding') {
       const sides = mapSides(value);
       if (!sides) return;
@@ -733,8 +740,12 @@
       listStyleType: 'disc',
       listStylePosition: 'outside',
       cursor: 'auto',
+      pointerEvents: 'auto',
       boxShadow: null,
       transitions: [],
+      animations: [],
+      _animationRaw: ANIMATION_DEFAULTS,
+      _important: {},
       objectFit: 'fill',
       aspectRatio: null,
       clip: null,
@@ -850,11 +861,20 @@
     if (!custom) custom = {};
 
     const raw = {};
+    // HTML 尺寸属性是低优先级的呈现提示，作者 CSS（包括 auto）仍可覆盖。
+    if (!pseudoName && el.tagName === 'img') {
+      ['width', 'height'].forEach(function (name) {
+        const value = String(el.attributes[name] == null ? '' : el.attributes[name]).trim();
+        if (/^\d+(?:\.\d+)?%?$/.test(value)) raw[name] = /%$/.test(value) ? value : value + 'px';
+      });
+    }
+    const important = {};
     for (let i = 0; i < declared.length; i++) {
       const d = declared[i];
       if (d.prop.indexOf('--') === 0) continue;
       const value = substituteVars(d.value, custom);
       applyDeclaration(raw, d.prop, value);
+      if (d.important) applyDeclaration(important, d.prop, value);
     }
 
     const viewport = ctx.viewport;
@@ -863,6 +883,7 @@
 
     const style = defaultStyle();
     style._custom = custom;
+    style._important = important;
 
     // 继承
     if (parentStyle) {
@@ -1125,6 +1146,12 @@
     if (raw['list-style-type']) style.listStyleType = raw['list-style-type'].toLowerCase();
     if (raw['list-style-position']) style.listStylePosition = raw['list-style-position'].toLowerCase();
     if (raw['cursor']) style.cursor = raw['cursor'];
+    if (raw['pointer-events']) {
+      const pe = raw['pointer-events'].trim().toLowerCase();
+      if (pe === 'auto' || pe === 'none') style.pointerEvents = pe;
+      else if (/^(initial|revert)$/.test(pe)) style.pointerEvents = 'auto';
+      // inherit/unset 保留继承值；SVG 专用取值不在当前支持范围内。
+    }
 
     if (raw['box-shadow']) style.boxShadow = parseShadow(raw['box-shadow']);
     if (raw['object-fit']) style.objectFit = raw['object-fit'].toLowerCase();
@@ -1143,6 +1170,16 @@
     const trans = parseTransitions(raw);
     if (trans.length) {
       style.transitions = trans.filter(function (t) { return t.duration > 0; });
+    }
+    if (ANIMATION_KEYS.some(function (key) { return raw[key] != null; })) {
+      style._animationRaw = {};
+      for (const key in ANIMATION_DEFAULTS) {
+        let value = raw[key];
+        if (/^inherit$/i.test(value || '')) value = parentStyle && parentStyle._animationRaw[key];
+        if (value == null || /^(initial|unset|revert)$/i.test(value)) value = ANIMATION_DEFAULTS[key];
+        style._animationRaw[key] = value;
+      }
+      style.animations = parseAnimations(style._animationRaw);
     }
 
     return style;
@@ -1235,6 +1272,78 @@
       list.push({ property: property, duration: Math.max(0, duration), delay: delay, easing: easing });
     }
     return list;
+  }
+
+  /* ---------------- 动画声明（毫秒；name 列表决定动画数量） ---------------- */
+
+  const ANIMATION_DEFAULTS = Object.freeze({
+    'animation-name': 'none', 'animation-duration': '0s', 'animation-delay': '0s',
+    'animation-iteration-count': '1', 'animation-direction': 'normal',
+    'animation-fill-mode': 'none', 'animation-timing-function': 'ease', 'animation-play-state': 'running'
+  });
+  const ANIMATION_KEYS = Object.keys(ANIMATION_DEFAULTS);
+
+  function expandAnimation(value) {
+    const out = {};
+    const text = String(value).trim();
+    if (/^(inherit|initial|unset|revert)$/i.test(text)) {
+      for (const key in ANIMATION_DEFAULTS) out[key] = text.toLowerCase();
+      return out;
+    }
+    const entries = CSS.splitTopLevel(text, ',').map(function (entry) {
+      const item = Object.assign({}, ANIMATION_DEFAULTS);
+      let timeSeen = 0;
+      CSS.splitTopLevel(entry.replace(/\s+/g, ' ').trim(), ' ').filter(Boolean).forEach(function (token) {
+        const t = token.toLowerCase();
+        if (/^[+-]?(?:\d+\.?\d*|\.\d+)(ms|s)$/i.test(t)) {
+          item[timeSeen++ === 0 ? 'animation-duration' : 'animation-delay'] = t;
+        } else if (isEasingToken(t)) item['animation-timing-function'] = token;
+        else if (t === 'infinite' || /^(?:\d+\.?\d*|\.\d+)$/.test(t)) item['animation-iteration-count'] = t;
+        else if (/^(normal|reverse|alternate|alternate-reverse)$/.test(t)) item['animation-direction'] = t;
+        else if (/^(none|forwards|backwards|both)$/.test(t)) item['animation-fill-mode'] = t;
+        else if (/^(running|paused)$/.test(t)) item['animation-play-state'] = t;
+        else item['animation-name'] = token;
+      });
+      return item;
+    });
+    for (const key in ANIMATION_DEFAULTS) out[key] = entries.map(function (e) { return e[key]; }).join(', ');
+    return out;
+  }
+
+  function parseAnimations(raw) {
+    if (raw.animation != null) raw = Object.assign({}, expandAnimation(raw.animation), raw);
+    if (String(raw['animation-name'] == null ? 'none' : raw['animation-name']).trim() === 'none') return [];
+    const lists = {};
+    for (const key in ANIMATION_DEFAULTS) lists[key] = CSS.splitTopLevel(String(raw[key] == null ? ANIMATION_DEFAULTS[key] : raw[key]), ',');
+    function at(key, i) { const a = lists[key]; return a[i % a.length].trim(); }
+    return lists['animation-name'].map(function (name, i) {
+      const count = at('animation-iteration-count', i).toLowerCase();
+      const direction = at('animation-direction', i).toLowerCase();
+      const fill = at('animation-fill-mode', i).toLowerCase();
+      return {
+        name: name.trim().replace(/^(['"])(.*)\1$/, '$2'),
+        duration: Math.max(0, parseTransitionTime(at('animation-duration', i)) || 0),
+        delay: parseTransitionTime(at('animation-delay', i)) || 0,
+        iterations: count === 'infinite' ? Infinity : Math.max(0, isFinite(Number(count)) ? Number(count) : 1),
+        direction: /^(normal|reverse|alternate|alternate-reverse)$/.test(direction) ? direction : 'normal',
+        fillMode: /^(none|forwards|backwards|both)$/.test(fill) ? fill : 'none',
+        easing: at('animation-timing-function', i),
+        playState: at('animation-play-state', i).toLowerCase() === 'paused' ? 'paused' : 'running'
+      };
+    }).filter(function (a) { return a.name && a.name !== 'none'; });
+  }
+
+  function collectKeyframes(sheets, viewport) {
+    const map = new Map();
+    function visit(rules) {
+      for (let i = 0; i < rules.length; i++) {
+        const r = rules[i];
+        if (r.type === 'keyframes') map.set(r.name, r);
+        else if (r.type === 'media' && CSS.matchesMedia(r.query, viewport)) visit(r.rules || []);
+      }
+    }
+    for (let i = 0; i < sheets.length; i++) visit(sheets[i]);
+    return map;
   }
 
   function normalizeOverflow(value) {
@@ -1352,7 +1461,9 @@
     let ruleCount = rules.length;
     // 记录带过渡的元素，供引擎在样式重算后做过渡动画（避免动画期全量遍历 DOM）
     const transitionElements = [];
+    const animationElements = [];
     let transitionCount = 0;
+    let animationCount = 0;
 
     function pseudoVisible(style) {
       if (!style) return false;
@@ -1376,6 +1487,10 @@
       if (style.transitions && style.transitions.length) {
         transitionElements.push(el);
         transitionCount += style.transitions.length;
+      }
+      if (style.animations.length) {
+        animationElements.push(el);
+        animationCount += style.animations.length;
       }
       el._before = null;
       el._after = null;
@@ -1412,6 +1527,10 @@
       nodeCount: nodeCount,
       transitionElements: transitionElements,
       transitionCount: transitionCount,
+      animationElements: animationElements,
+      animationCount: animationCount,
+      keyframes: collectKeyframes(sheets, viewport),
+      viewport: viewport,
       kernelStyle: !!ctx.useKernelCascade,
       time: t1 - t0,
       getStyle: function (el) { return el._style; }
@@ -1426,6 +1545,10 @@
     UA_CSS: UA_CSS,
     NAMED_COLORS: NAMED_COLORS,
     camel: camel,
-    defaultStyle: defaultStyle
+    defaultStyle: defaultStyle,
+    parseAnimations: parseAnimations,
+    collectKeyframes: collectKeyframes,
+    parseTranslate: parseTranslate,
+    substituteVars: substituteVars
   };
 })(window);

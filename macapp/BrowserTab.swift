@@ -72,14 +72,26 @@ enum WebTranslationURLBuilder {
     }
 }
 
+struct KernelNavigationState {
+    var url: String
+    var title: String
+    var canGoBack: Bool
+    var canGoForward: Bool
+    var loading: Bool
+    var method: String
+    var scrollX: Double
+    var scrollY: Double
+    var generation: Int?
+}
+
 /// 单个标签：持有一个真实 WKWebView，并负责把状态同步给原生外壳
 final class BrowserTab: NSObject {
     let id = UUID()
     /// 休眠标签会真正销毁 WKWebView；所有访问都必须处理空值
     private(set) var webView: WKWebView?
     private(set) var bridge: AuroraKernelBridge?
-    /// 页面配置类型：远程网页 / 起始页 / 自研内核页
-    let kind: AuroraPageKind
+    /// 页面配置类型：起始页 / 自研内核页（远程网页一律走自研内核渲染）
+    var kind: AuroraPageKind
 
     weak var windowController: BrowserWindowController?
 
@@ -87,6 +99,12 @@ final class BrowserTab: NSObject {
     var isLoading: Bool = false
     var progress: Double = 0
     var lastRequestedURL: String?
+    /// 自研内核模式下当前加载的真实 http(s) URL；非空时地址栏显示它，而非 aurora://kernel?url=...
+    var selfEngineTargetURL: String?
+    /// Read-only API for the shell/test harness. Updated only by this tab's trusted main frame.
+    private(set) var kernelNavigationState: KernelNavigationState?
+    private var kernelRequestWasPOST = false
+    private var kernelStateGeneration: Int?
     private(set) var lastActiveAt = Date()
     private(set) var isHibernating = false
     private(set) var snapshot: NSImage?
@@ -101,8 +119,14 @@ final class BrowserTab: NSObject {
     private var restoredForwardURLs: [URL] = []
 
     var isHibernated: Bool { webView == nil }
-    var canGoBack: Bool { !restoredBackURLs.isEmpty || (webView?.canGoBack ?? false) }
-    var canGoForward: Bool { !restoredForwardURLs.isEmpty || (webView?.canGoForward ?? false) }
+    var canGoBack: Bool {
+        kind == .kernel ? (kernelNavigationState?.canGoBack ?? false)
+            : (!restoredBackURLs.isEmpty || (webView?.canGoBack ?? false))
+    }
+    var canGoForward: Bool {
+        kind == .kernel ? (kernelNavigationState?.canGoForward ?? false)
+            : (!restoredForwardURLs.isEmpty || (webView?.canGoForward ?? false))
+    }
 
     init(kind: AuroraPageKind) {
         self.kind = kind
@@ -127,6 +151,7 @@ final class BrowserTab: NSObject {
     func cleanup() {
         observations.forEach { $0.invalidate() }
         observations.removeAll()
+        bridge?.invalidate()
         webView?.stopLoading()
         webView?.navigationDelegate = nil
         webView?.uiDelegate = nil
@@ -154,9 +179,11 @@ final class BrowserTab: NSObject {
         return url.scheme?.lowercased() == "aurora" && url.host?.lowercased() == "start"
     }
 
-    /// 地址栏展示用的 URL：起始页留空，错误页保留失败前的地址
+    /// 地址栏展示用的 URL：起始页留空，错误页保留失败前的地址；
+    /// 自研内核模式优先展示真实 URL，掩盖底层的 aurora://kernel?url=...
     var displayURL: String {
         if let originalURL = translation?.originalURL { return originalURL.absoluteString }
+        if let target = selfEngineTargetURL, !target.isEmpty { return target }
         if isStartPage { return "" }
         if showingErrorPage { return lastRequestedURL ?? "" }
         let current = currentURL?.absoluteString ?? ""
@@ -164,17 +191,87 @@ final class BrowserTab: NSObject {
         return current
     }
 
-    /// 会话恢复用的 URL：跳过错误页的 about:blank，休眠标签使用保存的地址
+    /// Persist the latest committed custom URL, with one encoding pass and the wrapper's other settings intact.
     var sessionURL: String {
         if let originalURL = translation?.originalURL { return originalURL.absoluteString }
+        if kind == .kernel, let target = selfEngineTargetURL, let url = URL(string: target), ResourceLoader.validURL(url) {
+            let wrapper = currentURL?.absoluteString ?? lastRequestedURL ?? "aurora://kernel/"
+            return Self.kernelSessionURL(wrapper: wrapper, target: target, post: kernelRequestWasPOST,
+                                         scrollX: kernelNavigationState?.scrollX ?? savedScrollX,
+                                         scrollY: kernelNavigationState?.scrollY ?? savedScrollY)
+        }
         if isStartPage { return "aurora://start/" }
         let current = currentURL?.absoluteString ?? ""
         if current.isEmpty || current == "about:blank" { return lastRequestedURL ?? hibernatedURL ?? "" }
         return current
     }
 
+    static func kernelSessionURL(wrapper: String, target: String, post: Bool, scrollX: Double?, scrollY: Double?) -> String {
+        var components = URLComponents(string: wrapper) ?? URLComponents(string: "aurora://kernel/")!
+        if components.scheme != "aurora" || components.host != "kernel" {
+            components = URLComponents(string: "aurora://kernel/")!
+        }
+        var items = (components.queryItems ?? []).filter { !["url", "auroraRestoreMethod", "auroraScrollX", "auroraScrollY"].contains($0.name) }
+        items.append(URLQueryItem(name: "url", value: target))
+        if post { items.append(URLQueryItem(name: "auroraRestoreMethod", value: "POST")) }
+        if let x = scrollX, x.isFinite { items.append(URLQueryItem(name: "auroraScrollX", value: String(x))) }
+        if let y = scrollY, y.isFinite { items.append(URLQueryItem(name: "auroraScrollY", value: String(y))) }
+        components.percentEncodedQuery = items.map { $0.name.auroraKernelQueryEncoded() + "=" + ($0.value ?? "").auroraKernelQueryEncoded() }.joined(separator: "&")
+        return components.string ?? "aurora://kernel/"
+    }
+
+    func updateSelfEngineTargetURL(_ url: String) {
+        guard kernelNavigationState == nil, let target = URL(string: url), ResourceLoader.validURL(target) else { return }
+        selfEngineTargetURL = url
+        notifyChange()
+    }
+
+    func updateKernelNavigationState(_ payload: [String: Any]) {
+        guard kind == .kernel, let url = payload["url"] as? String,
+              let title = payload["title"] as? String,
+              let back = (payload["canGoBack"] ?? payload["back"]) as? Bool,
+              let forward = (payload["canGoForward"] ?? payload["forward"]) as? Bool,
+              let loading = (payload["loading"] ?? payload["isLoading"]) as? Bool,
+              url.utf8.count <= 16_384, title.utf8.count <= 8192 else { return }
+        guard let stateURL = URL(string: url), ResourceLoader.validURL(stateURL)
+                || url == "about:start" || (stateURL.scheme == "aurora" && stateURL.user == nil && stateURL.password == nil) else { return }
+        let generation = ((payload["documentGeneration"] ?? payload["generation"]) as? NSNumber)?.intValue
+        if let generation = generation, let previous = kernelStateGeneration, generation < previous { return }
+        if let generation = generation { kernelStateGeneration = generation }
+        let method = (payload["method"] as? String ?? payload["requestMethod"] as? String ?? "GET").uppercased()
+        guard method == "GET" || method == "POST" else { return }
+        let x = (payload["scrollX"] as? NSNumber)?.doubleValue ?? 0
+        let y = (payload["scrollY"] as? NSNumber)?.doubleValue ?? 0
+        kernelNavigationState = KernelNavigationState(url: url, title: title, canGoBack: back,
+            canGoForward: forward, loading: loading, method: method,
+            scrollX: x.isFinite ? x : 0, scrollY: y.isFinite ? y : 0, generation: generation)
+        isLoading = loading
+        progress = loading ? 0.5 : 1
+        // Loading messages describe a pending target. Persist only committed URLs.
+        if !loading && payload["failed"] as? Bool != true {
+            if let target = URL(string: url), ResourceLoader.validURL(target) {
+                selfEngineTargetURL = url
+                kernelRequestWasPOST = method == "POST"
+            }
+            if !title.isEmpty { self.title = title }
+        }
+        notifyChange()
+    }
+
+    private func prepareKernelLoad(_ url: URL) {
+        guard kind == .kernel else { return }
+        kernelNavigationState = nil
+        kernelStateGeneration = nil
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        selfEngineTargetURL = items.first { $0.name == "url" }?.value
+        kernelRequestWasPOST = items.first { $0.name == "auroraRestoreMethod" }?.value == "POST"
+        savedScrollX = items.first { $0.name == "auroraScrollX" }.flatMap { Double($0.value ?? "") }
+        savedScrollY = items.first { $0.name == "auroraScrollY" }.flatMap { Double($0.value ?? "") }
+    }
+
     func load(_ url: URL) {
         clearTranslation()
+        prepareKernelLoad(url)
         // 直接输入/粘贴的二进制地址：WebKit 不会发起主框架导航，改用 WebKit 下载接口
         if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
            DownloadManager.isLikelyDownload(url) {
@@ -213,6 +310,7 @@ final class BrowserTab: NSObject {
 
     func load(_ request: URLRequest) {
         clearTranslation()
+        if let url = request.url { prepareKernelLoad(url) }
         showingErrorPage = false
         lastRequestedURL = request.url?.absoluteString
         hibernatedURL = nil
@@ -247,7 +345,19 @@ final class BrowserTab: NSObject {
         translationNavigation = nil
     }
 
+    /// Never reload a kernel wrapper: the engine owns history and POST resubmission decisions.
+    private func performKernelCommand(_ command: String) {
+        guard kind == .kernel, ["reload", "goBack", "goForward"].contains(command),
+              let webView = webView, webView.url.map(AuroraKernelBridge.trustedHostURL) == true else { return }
+        let js = "(function(){var e=window.AuroraApp&&AuroraApp.engine;if(!e||typeof e.\(command)!=='function')return false;"
+            + "Promise.resolve().then(function(){return e.\(command)();}).catch(function(err){console.error('Native navigation',err);});return true;})()"
+        webView.evaluateJavaScript(js) { value, error in
+            if error != nil || value as? Bool != true { auroraDebugLog("Kernel command unavailable: \(command)") }
+        }
+    }
+
     func reload() {
+        if kind == .kernel { performKernelCommand("reload"); return }
         guard let webView = webView else { return }
         showingErrorPage = false
         isLoading = true
@@ -255,6 +365,7 @@ final class BrowserTab: NSObject {
     }
 
     func goBack() {
+        if kind == .kernel { performKernelCommand("goBack"); return }
         guard let webView = webView else { return }
         if let target = restoredBackURLs.popLast() {
             if let current = currentURL { restoredForwardURLs.append(current) }
@@ -268,6 +379,7 @@ final class BrowserTab: NSObject {
     }
 
     func goForward() {
+        if kind == .kernel { performKernelCommand("goForward"); return }
         guard let webView = webView else { return }
         if let target = restoredForwardURLs.popLast() {
             if let current = currentURL { restoredBackURLs.append(current) }
@@ -289,6 +401,9 @@ final class BrowserTab: NSObject {
         lastRequestedURL = text
         showingErrorPage = false
         isLoading = true
+        kernelStateGeneration = nil
+        kernelNavigationState = nil
+        bridge?.documentWillChange()
         webView.load(URLRequest(url: url))
         notifyChange()
     }
@@ -333,7 +448,12 @@ final class BrowserTab: NSObject {
                 completion(false)
                 return
             }
-            self.hibernatedURL = savedURL
+            if var state = self.kernelNavigationState {
+                state.scrollX = scrollX
+                state.scrollY = scrollY
+                self.kernelNavigationState = state
+            }
+            self.hibernatedURL = self.kind == .kernel ? self.sessionURL : savedURL
             self.savedScrollX = scrollX
             self.savedScrollY = scrollY
             self.restoredBackURLs = backURLs
@@ -368,8 +488,9 @@ final class BrowserTab: NSObject {
     /// 内核页在 WK didFinish 后仍会异步解析文档，等待 Engine 就绪再恢复滚动
     private func restoreKernelScroll(on webView: WKWebView, x: Double, y: Double, attempts: Int) {
         guard self.webView === webView else { return }
-        let js = "(function(){var e=window.AuroraApp&&AuroraApp.engine;if(!e||!e.doc)return false;"
-            + "e.scrollX=\(x);e.scrollY=\(y);e.paint();e.paintOverlay();return true;})()"
+        let js = "(function(){var e=window.AuroraApp&&AuroraApp.engine;"
+            + "if(!e||!e.doc||!e.layoutResult||e._loading||e._refreshScheduled||e._paintRAF||(e.pendingSheets&&e.pendingSheets()))return false;"
+            + "e.scrollX=\(x);if(e.scrollTo)e.scrollTo(\(y));else e.scrollY=\(y);e.paint();e.paintOverlay();return true;})()"
         webView.evaluateJavaScript(js) { [weak self, weak webView] value, _ in
             guard let self = self, let webView = webView else { return }
             if (value as? Bool) == true {
@@ -402,12 +523,15 @@ final class BrowserTab: NSObject {
         })
         observations.append(webView.observe(\.estimatedProgress, options: [.new]) { [weak self, weak webView] _, _ in
             guard let self = self else { return }
-            self.progress = webView?.estimatedProgress ?? 0
+            if self.kind == .kernel, let state = self.kernelNavigationState {
+                self.progress = state.loading ? 0.5 : 1
+            } else { self.progress = webView?.estimatedProgress ?? 0 }
             self.notifyChange()
         })
         observations.append(webView.observe(\.isLoading, options: [.new]) { [weak self, weak webView] _, _ in
             guard let self = self else { return }
-            self.isLoading = webView?.isLoading ?? false
+            self.isLoading = self.kind == .kernel ? (self.kernelNavigationState?.loading ?? (webView?.isLoading ?? false))
+                : (webView?.isLoading ?? false)
             self.notifyChange()
         })
         observations.append(webView.observe(\.canGoBack, options: [.new]) { [weak self] _, _ in
@@ -419,6 +543,11 @@ final class BrowserTab: NSObject {
     }
 
     private func syncTitle() {
+        if kind == .kernel, let state = kernelNavigationState, !state.title.isEmpty {
+            title = state.title
+            notifyChange()
+            return
+        }
         let raw = webView?.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if isStartPage {
             title = "新标签页"
@@ -474,6 +603,9 @@ final class BrowserTab: NSObject {
 extension BrowserTab: WKNavigationDelegate {
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         auroraDebugLog("START \(webView.url?.absoluteString ?? "")")
+        bridge?.documentWillChange()
+        kernelNavigationState = nil
+        kernelStateGeneration = nil
         isLoading = true
         progress = 0
         notifyChange()
@@ -484,8 +616,8 @@ extension BrowserTab: WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        isLoading = false
-        progress = 1
+        isLoading = kind == .kernel ? (kernelNavigationState?.loading ?? false) : false
+        progress = isLoading ? 0.5 : 1
         if translationNavigation === navigation {
             translationNavigation = nil
         } else if translationNavigation == nil,
@@ -540,6 +672,17 @@ extension BrowserTab: WKNavigationDelegate {
             decisionHandler(.cancel)
             return
         }
+        // 自研内核宿主只允许自身 aurora:// 主文档；子框架仅允许 http(s)/about/data。
+        if navigationAction.targetFrame?.isMainFrame != false {
+            guard AuroraKernelBridge.trustedHostURL(url),
+                  url.host?.lowercased() == (kind == .kernel ? "kernel" : "start") else {
+                decisionHandler(.cancel)
+                return
+            }
+        } else if !["http", "https", "about", "data"].contains(url.scheme?.lowercased() ?? "") {
+            decisionHandler(.cancel)
+            return
+        }
         // 用户进入新页面后，休眠前的历史栈不再与当前 WebKit 导航树混用
         if navigationAction.navigationType == .linkActivated || navigationAction.navigationType == .formSubmitted {
             restoredBackURLs.removeAll()
@@ -554,8 +697,7 @@ extension BrowserTab: WKNavigationDelegate {
             NSWorkspace.shared.open(url)
             decisionHandler(.cancel)
         default:
-            // 未知协议交给系统尝试，避免页面卡死
-            NSWorkspace.shared.open(url)
+            // Unknown and script schemes are blocked; only explicit mailto/tel actions leave the app.
             decisionHandler(.cancel)
         }
     }
@@ -592,8 +734,9 @@ extension BrowserTab: WKNavigationDelegate {
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        // 内容进程崩溃时自动恢复
-        webView.reload()
+        // Kernel recovery uses the safe persisted wrapper, including POST restoration protection.
+        if kind == .kernel, let url = URL(string: sessionURL) { load(url) }
+        else { webView.reload() }
     }
 }
 
@@ -605,8 +748,14 @@ extension BrowserTab: WKUIDelegate {
                  for navigationAction: WKNavigationAction,
                  windowFeatures: WKWindowFeatures) -> WKWebView? {
         guard navigationAction.targetFrame == nil, let controller = windowController else { return nil }
-        let tab = controller.createTab(configuration: configuration, activate: true)
-        return tab.webView
+        // 弹出窗口同样走自研内核：从导航请求取真实地址新建内核标签，不创建 WebKit 页面
+        if let url = navigationAction.request.url {
+            let scheme = url.scheme?.lowercased() ?? ""
+            if scheme == "http" || scheme == "https" {
+                controller.createTab(url: url, activate: true)
+            }
+        }
+        return nil
     }
 
     func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,

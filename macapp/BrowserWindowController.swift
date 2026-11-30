@@ -250,25 +250,36 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
 
     @discardableResult
     func createTab(url: URL? = nil,
-                   configuration: WKWebViewConfiguration? = nil,
-                   activate shouldActivate: Bool = true) -> BrowserTab {
-        // 新标签页没有 URL，按起始页配置创建；弹出窗口沿用 WebKit 传入的配置
-        let kind: AuroraPageKind = configuration != nil
-            ? .web
-            : (url == nil ? .start : WebViewFactory.kind(for: url))
+                   activate shouldActivate: Bool = true,
+                   selfEngineTarget: String? = nil) -> BrowserTab {
+        // 远程地址一律包装成自研内核页；无 URL 时加载起始页
+        var kind: AuroraPageKind = .start
+        var loadURL = url
+        var target = selfEngineTarget
+        if let url = url {
+            if let kernel = WebViewFactory.kernelURL(for: url) {
+                kind = .kernel
+                loadURL = kernel
+                target = url.absoluteString
+            } else {
+                kind = WebViewFactory.kind(for: url)
+            }
+        }
         let tab = BrowserTab(kind: kind)
+        // 自研内核标签：预置真实目标 URL，地址栏在 urlSync 到达前即可显示真实地址
+        tab.selfEngineTargetURL = target
         tab.windowController = self
         tabs.append(tab)
-        attachWebView(for: tab, configuration: configuration)
+        attachWebView(for: tab)
 
         if shouldActivate {
             activate(tab)
         }
         renderTabsIfNeeded()
 
-        if let url = url {
-            tab.load(url)
-        } else if configuration == nil {
+        if let loadURL = loadURL {
+            tab.load(loadURL)
+        } else {
             // 新标签页：加载本地起始页
             tab.load(URL(string: "aurora://start/")!)
         }
@@ -278,18 +289,11 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
 
     /// 新建与唤醒共用同一套配置和约束；WebViewFactory 内部复用单一 WKProcessPool
     @discardableResult
-    private func attachWebView(for tab: BrowserTab,
-                               configuration: WKWebViewConfiguration? = nil) -> WKWebView {
+    private func attachWebView(for tab: BrowserTab) -> WKWebView {
         if let existing = tab.webView { return existing }
-        var bridge: AuroraKernelBridge?
-        let config: WKWebViewConfiguration
-        if let configuration = configuration {
-            config = configuration
-        } else {
-            let made = WebViewFactory.make(kind: tab.kind, shellHandler: self)
-            config = made.0
-            bridge = made.1
-        }
+        let made = WebViewFactory.make(kind: tab.kind, shellHandler: self)
+        let config = made.0
+        let bridge = made.1
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.customUserAgent = WebViewFactory.userAgent
@@ -385,10 +389,8 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
             updateChrome()
             return
         }
-        // 页面配置必须匹配：起始页/内核页带注入脚本，真实网页必须使用干净配置
-        let desiredKind: AuroraPageKind = url.scheme?.lowercased() == "aurora"
-            ? WebViewFactory.kind(for: url)
-            : .web
+        // 远程地址一律走自研内核；aurora:// 按起始页/内核页区分
+        let desiredKind: AuroraPageKind = WebViewFactory.kind(for: url)
         if let tab = activeTab, tab.kind != desiredKind {
             let old = tab
             createTab(url: url)
@@ -396,7 +398,8 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
             return
         }
         if let tab = activeTab {
-            tab.load(url)
+            // 内核标签需要加载包装后的 aurora://kernel?url=...，而非远程地址本身
+            tab.load(WebViewFactory.kernelURL(for: url) ?? url)
         } else {
             createTab(url: url)
         }
@@ -457,6 +460,24 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
 
     @objc func openKernelDemo() {
         createTab(url: URL(string: "aurora://kernel?page=typeset")!)
+    }
+
+    /// 菜单/快捷键“用自研内核打开当前页”：仅当活动标签为 http(s) 时新建自研标签
+    @objc func openWithSelfEngine() {
+        guard let raw = activeTab?.sessionURL,
+              let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            NSSound.beep()
+            return
+        }
+        let encoded = raw.auroraKernelQueryEncoded()
+        guard let kernelURL = URL(string: "aurora://kernel?url=\(encoded)") else {
+            NSSound.beep()
+            return
+        }
+        auroraDebugLog("MENU openWithSelfEngine \(raw)")
+        createTab(url: kernelURL, selfEngineTarget: raw)
     }
 
     @objc func zoomIn() {
@@ -688,10 +709,80 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
 
     func userContentController(_ userContentController: WKUserContentController,
                                didReceive message: WKScriptMessage) {
-        guard message.name == "auroraShell",
-              let body = message.body as? [String: Any],
-              let text = body["text"] as? String else { return }
-        navigate(to: text)
+        guard message.name == "auroraShell", let sender = message.webView,
+              AuroraKernelBridge.trusted(message, in: sender),
+              let tab = tabs.first(where: { $0.webView === sender }),
+              let body = message.body as? [String: Any] else { return }
+        let action = body["action"] as? String ?? "navigate"
+        switch action {
+        case "historySync":
+            guard tab.kind == .kernel, let state = body["state"] as? [String: Any] else { return }
+            tab.updateKernelNavigationState(state)
+        case "urlSync":
+            // 自研内核加载真实网页完成：同步真实 URL（T3 用于地址栏覆盖，T5 用于回退目标）
+            guard let url = body["url"] as? String else { return }
+            auroraDebugLog("SHELL urlSync \(url)")
+            handleSelfEngineURLSync(url, from: message.webView)
+        case "fallback":
+            // 自研渲染失败提示（不再回退系统 WebKit）
+            guard let url = body["url"] as? String else { return }
+            auroraDebugLog("SHELL fallback \(url)")
+            handleSelfEngineFallback(url, from: message.webView)
+        case "openExternal":
+            // 自研模式链接：_blank/下载/非 http 交给外壳（T6）
+            guard let url = body["url"] as? String, let targetURL = URL(string: url) else { return }
+            let mode = (body["mode"] as? String) ?? "newtab"
+            auroraDebugLog("SHELL openExternal \(mode) \(url)")
+            handleOpenExternal(url: targetURL, mode: mode, from: message.webView)
+        case "navigate":
+            guard let text = body["text"] as? String, let target = Self.resolveURL(text),
+                  ResourceLoader.validURL(target) else { return }
+            // Background messages must not navigate whichever tab happens to be active.
+            if tab === activeTab { navigate(to: target.absoluteString) }
+            else { createTab(url: target, activate: false) }
+        default:
+            break
+        }
+    }
+
+    /// 自研模式 URL 同步：定位发送消息的自研标签，把地址栏显示覆盖为真实 URL
+    private func handleSelfEngineURLSync(_ url: String, from webView: WKWebView?) {
+        guard let tab = (tabs.first { $0.webView === webView }),
+              tab.kind == .kernel else { return }
+        tab.updateSelfEngineTargetURL(url)
+        auroraDebugLog("TAB urlSync kind=\(tab.kind) displayURL=\(tab.displayURL)")
+    }
+
+    /// 自研模式渲染失败：已移除系统 WebKit 回退，这里只记录日志，
+    /// 由内核页自身的提示条告知用户当前页面可能渲染不完整。
+    private func handleSelfEngineFallback(_ url: String, from webView: WKWebView?) {
+        guard let tab = (tabs.first { $0.webView === webView }),
+              tab.kind == .kernel else { return }
+        auroraDebugLog("FALLBACK suppressed tab=\(tab.id.uuidString.prefix(8)) url=\(url)")
+    }
+
+    /// T6：自研模式下 _blank / 下载 / 非 http 链接交给外壳处理，当前自研标签保留
+    private func handleOpenExternal(url: URL, mode: String, from webView: WKWebView?) {
+        guard tabs.contains(where: { $0.webView === webView }) else { return }
+        switch mode {
+        case "system":
+            guard ["mailto", "tel"].contains(url.scheme?.lowercased() ?? "") else { return }
+            NSWorkspace.shared.open(url)
+        case "download":
+            guard ResourceLoader.validURL(url) else { return }
+            // 按发消息的 webView 定位发送标签（失败回退活动标签），避免后台标签触发的下载错绑前台
+            let tab = (tabs.first { $0.webView === webView })
+            if let tab = tab {
+                tab.startDownload(url)
+                showToast("已开始下载：\(url.lastPathComponent)")
+            }
+        case "newtab":
+            guard ResourceLoader.validURL(url) else { return }
+            createTab(url: url)
+        default:
+            return
+        }
+        updateChrome()
     }
 }
 
@@ -743,5 +834,19 @@ final class ProgressBarView: NSView {
                                  width: bounds.width * CGFloat(progress),
                                  height: bounds.height)
         CATransaction.commit()
+    }
+}
+
+// MARK: - aurora://kernel?url= 参数编码
+
+/// 把真实 URL 编码为 aurora://kernel?url= 的 query 值。
+/// 仅保留 RFC3986 非保留字符（字母数字与 -._~），其余（含 & = ? # : / % 等）全部百分号编码，
+/// 避免带查询串 / 片段的真实 URL 被内核 URL 拆散（.urlQueryAllowed 不编码这些字符，会截断）。
+/// 解码侧：app.js 的 URLSearchParams.get 与原生 URLComponents.queryItems 均会自动解码一次。
+extension String {
+    func auroraKernelQueryEncoded() -> String {
+        let allowed = CharacterSet(charactersIn:
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        return addingPercentEncoding(withAllowedCharacters: allowed) ?? self
     }
 }

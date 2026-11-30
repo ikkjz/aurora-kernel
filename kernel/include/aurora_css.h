@@ -17,16 +17,17 @@ extern "C" {
 // 输出编码（小端，流式、可递归）：
 //   u32 ruleCount
 //   rule:
-//     u8  type        0=style 1=media 2=font-face
+//     u8  type        0=style 1=media 2=font-face 3=keyframes 4=keyframe
 //     u8  flags
 //     u16 reserved
 //     u32 order
-//     u32 aLen, aBytes      style: 选择器原文；media: 查询字符串；font-face: 长度 0
+//     u32 aLen, aBytes      style: 选择器；media: 查询；keyframes: 名称；keyframe: 偏移原文
 //     u32 declCount
 //       decl: u32 propLen, propBytes, u32 valLen, valBytes, u8 important
-//     u32 childCount        仅 media 非零
+//     u32 childCount        media / keyframes 非零；keyframes 的子项为 type=4
 //       child...            递归的 rule
-//   font-face / style 的 childCount 恒为 0
+//   其他类型的 childCount 恒为 0；JS 过滤无效偏移和 keyframe 中的 !important。
+//   新 type 只在 aurora_css_capabilities() & 1 为真时解码；旧模块必须回退 JS。
 //
 // 返回值：写入字节数；0 表示输出区不足（调用方扩容后重试）。
 uint32_t aurora_css_parse(uint32_t cssPtr, uint32_t cssLen,
@@ -40,6 +41,9 @@ uint32_t aurora_css_parse_declarations(uint32_t txtPtr, uint32_t txtLen,
 
 // CSS 解析能力就绪标志：1 表示可切换到 C++ 解析
 int aurora_css_ready(void);
+
+// 可叠加能力位：bit 0 = keyframes/type 3+4（核心 ABI 版本保持不变）。
+uint32_t aurora_css_capabilities(void);
 
 // 线性内存中可供 JS 使用的起始地址（静态数据与栈之后），调用方从这里开始
 // 布置输入 / 临时 / 输出区，避免覆盖栈。
