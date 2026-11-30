@@ -187,6 +187,7 @@
       this._paintGen = 0;
       this._paintSeq = 0;
       this._paintRAF = null;
+      this._paintTimer = null;
       this._paintIdleResolvers = [];
       this._active = true;
       this._wheelRAF = null;
@@ -1742,6 +1743,10 @@
         cancelAnimationFrame(this._paintRAF);
         this._paintRAF = null;
       }
+      if (this._paintTimer != null) {
+        clearTimeout(this._paintTimer);
+        this._paintTimer = null;
+      }
       this._finishPaint();
     }
 
@@ -1813,7 +1818,15 @@
         band++;
         // 首带同步，后续每带独占一帧；避免多个单带都很快时累计成新的长任务。
         if (band < totalBands) {
-          self._paintRAF = requestAnimationFrame(function () { self._paintRAF = null; drawBand(); });
+          // 下一带：优先下一帧；窗口被遮挡/后台时 rAF 可能暂停，用定时器兜底，避免绘制与 whenPaintIdle 永久挂起
+          const advance = function () {
+            if (self._paintRAF == null && self._paintTimer == null) return;
+            if (self._paintRAF != null) { cancelAnimationFrame(self._paintRAF); self._paintRAF = null; }
+            if (self._paintTimer != null) { clearTimeout(self._paintTimer); self._paintTimer = null; }
+            drawBand();
+          };
+          self._paintRAF = requestAnimationFrame(advance);
+          self._paintTimer = setTimeout(advance, 100);
         } else {
           self._paintRAF = null;
           self.stats.paintTotalMs = performance.now() - start;
@@ -2220,8 +2233,10 @@
 
     handleClick(e) {
       const pt = this.eventPoint(e), hit = this.hitAt(pt.x, pt.y);
-      if (!hit || e.button > 1) return;
-      const target = this.activationTarget(hit.element);
+      // 分带绘制期间 hitAt 会暂缓命中；同一次点击里按下时已确认过的元素仍然有效，避免吞掉点击
+      const fallback = this._pressedElement;
+      if ((!hit && !fallback) || e.button > 1) return;
+      const target = this.activationTarget(hit ? hit.element : fallback);
       const pressed = this._pressedElement;
       this._pressedElement = null;
       if (e.detail !== 0 && pressed !== target) return;

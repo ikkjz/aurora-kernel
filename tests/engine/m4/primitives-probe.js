@@ -1,0 +1,26 @@
+await settle();
+const img = await nativePixels();
+const ref = referencePixels(img.width, img.height);
+const whole = compare(img, ref, 40);
+evidence.wholeFrame = whole;
+check('frame matches WebKit Canvas reference (<0.5% pixels differ by >40)', !whole.sizeMismatch && whole.ratio < 0.005, whole);
+const regions = {};
+['solid', 'border', 'radius', 'linear', 'radial', 'shadow', 'opacity', 'translate', 'clip', 'vector'].forEach(function (id) {
+  const r = rectOf(id);
+  regions[id] = r ? compare(img, ref, 40, { x: r.x - 8, y: r.y - 8, w: r.w + 24, h: r.h + 24 }) : null;
+});
+evidence.regions = regions;
+const s = rectOf('solid'), b = rectOf('border'), rr = rectOf('radius'), lg = rectOf('linear'), rg = rectOf('radial');
+const sh = rectOf('shadow'), op = rectOf('opacity'), tr = rectOf('translate'), cl = rectOf('clip'), vg = rectOf('vector');
+check('solid color exact', near(pixelAt(img, s.x + 60, s.y + 40), [0x1e, 0x90, 0xff], 2), pixelAt(img, s.x + 60, s.y + 40));
+check('border color and interior', near(pixelAt(img, b.x + 3, b.y + 40), [0xff, 0x45, 0x00], 2) && near(pixelAt(img, b.x + 60, b.y + 40), [255, 255, 255], 2));
+check('border-radius corner clipped', near(pixelAt(img, rr.x + 2, rr.y + 2), [255, 255, 255], 8) && near(pixelAt(img, rr.x + 60, rr.y + 40), [0x2e, 0x8b, 0x57], 2));
+check('linear gradient direction', pixelAt(img, lg.x + 3, lg.y + 40)[0] > 230 && pixelAt(img, lg.x + lg.w - 3, lg.y + 40)[2] > 230);
+check('radial gradient center vs edge', pixelAt(img, rg.x + 60, rg.y + 40)[0] > 200 && pixelAt(img, rg.x + 2, rg.y + 2)[0] < 120);
+check('box-shadow outside box', pixelAt(img, sh.x + sh.w + 3, sh.y + sh.h / 2)[0] < 245);
+check('opacity group composited', near(pixelAt(img, op.x + 60, op.y + 40), [192, 128, 192], 4), pixelAt(img, op.x + 60, op.y + 40));
+check('translate offsets paint', near(pixelAt(img, tr.x + 4, tr.y + 40), [0xff, 0x8c, 0x00], 2) && near(pixelAt(img, tr.x - 4, tr.y + 40), [255, 255, 255], 2));
+check('overflow clip', near(pixelAt(img, cl.x + 100, cl.y + 70), [0xdc, 0x14, 0x3c], 2) && near(pixelAt(img, cl.x + 126, cl.y + 70), [255, 255, 255], 2));
+check('inline SVG paths', near(pixelAt(img, vg.x + 60, vg.y + 50), [0xff, 0xd7, 0x00], 6) && near(pixelAt(img, vg.x + 30, vg.y + 64), [0x00, 0x8b, 0x8b], 6));
+await N.saveSnapshot('primitives').catch(function () {});
+return await finish();

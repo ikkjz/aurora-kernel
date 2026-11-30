@@ -36,6 +36,10 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
         return 7
     }()
     var selfTestRunner: SelfTestRunner?
+    /// M4 原生绘制桥：按发送方 WebView 找到所属标签的渲染器
+    private lazy var paintBridge = NativePaintBridge { [weak self] webView in
+        self?.tabs.first(where: { $0.webView === webView })?.nativeRenderer
+    }
 
     init() {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1380, height: 920),
@@ -291,7 +295,7 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
     @discardableResult
     private func attachWebView(for tab: BrowserTab) -> WKWebView {
         if let existing = tab.webView { return existing }
-        let made = WebViewFactory.make(kind: tab.kind, shellHandler: self)
+        let made = WebViewFactory.make(kind: tab.kind, shellHandler: self, paintHandler: paintBridge)
         let config = made.0
         let bridge = made.1
 
@@ -312,7 +316,31 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
             webView.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor)
         ])
         webView.isHidden = true
+        if tab.kind == .kernel && NativePaintSettings.enabled {
+            attachNativeRenderer(for: tab, webView: webView)
+        }
         return webView
+    }
+
+    /// 原生绘制层在透明 WebView 之下（事件仍由 WebView 命中），媒体视图在其之上
+    private func attachNativeRenderer(for tab: BrowserTab, webView: WKWebView) {
+        webView.setValue(false, forKey: "drawsBackground")
+        if #available(macOS 12.0, *) { webView.underPageBackgroundColor = .clear }
+        let renderer = NativePageRenderer(webView: webView)
+        renderer.media.eventSink = { [weak webView] id, type, state in
+            guard let data = try? JSONSerialization.data(withJSONObject: state),
+                  let json = String(data: data, encoding: .utf8) else { return }
+            webView?.evaluateJavaScript("window.Aurora&&Aurora.NativePaint&&Aurora.NativePaint._mediaEvent("
+                + "\(AuroraKernelBridge.jsString(id)),\(AuroraKernelBridge.jsString(type)),\(json));", completionHandler: nil)
+        }
+        contentHost.addSubview(renderer.view, positioned: .below, relativeTo: webView)
+        tab.attachNativeRenderer(renderer)
+    }
+
+    @objc func toggleNativeRendering() {
+        let next = !UserDefaults.standard.bool(forKey: NativePaintSettings.defaultsKey)
+        UserDefaults.standard.set(next, forKey: NativePaintSettings.defaultsKey)
+        showToast(next ? "原生绘制已开启：对新打开的内核标签生效" : "原生绘制已关闭：对新打开的内核标签生效")
     }
 
     func activate(_ tab: BrowserTab) {

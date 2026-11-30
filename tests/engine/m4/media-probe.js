@@ -1,0 +1,41 @@
+async function waitFor(fn, timeout, label) {
+  const end = performance.now() + timeout;
+  while (performance.now() < end) { if (fn()) return true; await sleep(50); }
+  throw new Error('timeout: ' + label);
+}
+await settle();
+const v = byId('v');
+await waitFor(function () { return v._media && v._media.readyState === 4; }, 10000, 'loadedmetadata');
+check('loadedmetadata duration and size', Math.abs(v._media.duration - 2) < 0.1 && v._media.videoWidth === 320 && v._media.videoHeight === 240, v._media);
+check('video replaced box uses attributes', Math.round(v._box.contentW) === 320 && Math.round(v._box.contentH) === 240, { w: v._box.contentW, h: v._box.contentH });
+let states = await N.mediaStates();
+check('only rendered media get native players', states.length === 2, states.map(function (s) { return s.id; }));
+const video = N.media(v);
+const before = (await video.state()).frame;
+check('player placed at element content box', before && Math.abs(before[2] - 320 * (window.devicePixelRatio / (window.devicePixelRatio || 1))) < 2 && Math.abs(before[3] - 240) < 2, before);
+await video.play();
+await waitFor(function () { return v._mediaEvents.indexOf('playing') >= 0 && v._media.currentTime > 0.3; }, 6000, 'playing');
+check('play advances time', v._media.currentTime > 0.3, v._media.currentTime);
+await video.pause();
+await waitFor(function () { return v._mediaEvents.indexOf('pause') >= 0; }, 3000, 'pause');
+const paused = (await video.state()).currentTime;
+await sleep(300);
+check('pause holds time', Math.abs((await video.state()).currentTime - paused) < 0.02);
+await video.seek(1.0);
+await waitFor(function () { return v._mediaEvents.indexOf('seeked') >= 0; }, 3000, 'seeked');
+check('seek lands precisely', Math.abs(v._media.currentTime - 1.0) < 0.05, v._media.currentTime);
+await video.play();
+await waitFor(function () { return v._mediaEvents.indexOf('ended') >= 0; }, 5000, 'ended');
+check('ended event after playback', v._media.ended === true, v._media);
+const r = e.canvas.getBoundingClientRect();
+e.canvas.dispatchEvent(new WheelEvent('wheel', { clientX: r.left + 600, clientY: r.top + 300, deltaY: 120, bubbles: true, cancelable: true }));
+await settle();
+const moved = (await video.state()).frame;
+check('player follows document scroll', moved && before && moved[1] - before[1] > 30, { before: before, after: moved, scrollY: e.scrollY });
+evidence.events = v._mediaEvents.slice();
+evidence.autoplay = byId('a')._mediaEvents || [];
+await e.loadBuiltIn('typeset');
+await settle();
+states = await N.mediaStates();
+check('navigation releases native players', states.length === 0, states.length);
+return await finish();

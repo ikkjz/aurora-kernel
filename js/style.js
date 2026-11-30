@@ -318,6 +318,7 @@
     'th { font-weight:bold; text-align:center }',
     'img { display:inline-block }',
     'video, audio, canvas, svg, embed, object, iframe { display:inline-block }',
+    'audio:not([controls]) { display:none }',
     'iframe { border:2px inset #a0a0a0 }',
     'a { color:#0645ad; text-decoration:underline; cursor:pointer }',
     'hr { display:block; height:0; margin:0.5em auto; border:0; border-top:1px solid #b3b3b3 }',

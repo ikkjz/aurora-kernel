@@ -22,6 +22,12 @@
   }
   function clearMeasureCache() { measureCaches = new WeakMap(); }
 
+  const graphemeSegmenter = typeof Intl !== 'undefined' && Intl.Segmenter ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
+  function graphemes(text) {
+    if (!graphemeSegmenter) return Array.from(text);
+    return Array.from(graphemeSegmenter.segment(text), function (part) { return part.segment; });
+  }
+
   function radiusPx(value, base, style) {
     if (!value) return 0;
     const v = Style.resolveLength(value, { base: base, fontSize: style.fontSize });
@@ -264,8 +270,28 @@
     ctx.restore();
   }
 
+  // 媒体元素在页面层只画海报（视频）或占位控制条（音频）；播放画面由原生媒体层叠加
+  function paintMediaBox(ctx, box, x, y, engine) {
+    const el = box.element;
+    const cx = x + box.border.left + box.padding.left;
+    const cy = y + box.border.top + box.padding.top;
+    if (el.tagName === 'audio') {
+      ctx.fillStyle = '#f1f3f4';
+      roundedRectPath(ctx, cx, cy, box.contentW, box.contentH, { tl: 16, tr: 16, br: 16, bl: 16 });
+      ctx.fill();
+      return;
+    }
+    const poster = el.attributes.poster;
+    const img = poster ? engine.getImage(poster) : null;
+    if (!img || !img.complete || !img.naturalWidth || box.contentW <= 0 || box.contentH <= 0) return;
+    const scale = Math.min(box.contentW / img.naturalWidth, box.contentH / img.naturalHeight);
+    const dw = img.naturalWidth * scale, dh = img.naturalHeight * scale;
+    ctx.drawImage(img, cx + (box.contentW - dw) / 2, cy + (box.contentH - dh) / 2, dw, dh);
+  }
+
   function paintImageBox(ctx, box, x, y, engine) {
     const el = box.element;
+    if (el && (el.tagName === 'video' || el.tagName === 'audio')) { paintMediaBox(ctx, box, x, y, engine); return; }
     const src = engine.imageSourceOf(el);
     if (!src) return;
     const img = engine.getImage(src);
@@ -551,11 +577,11 @@
     const ty = frag.y + offY;
 
     if (style.letterSpacing) {
+      // 按字素簇逐个绘制，避免把 emoji/组合字符拆成半个代理对
       let cx = tx;
-      for (let i = 0; i < frag.text.length; i++) {
-        const ch = frag.text[i];
+      for (const ch of graphemes(frag.text)) {
         ctx.fillText(ch, cx, ty);
-        cx += measureText(ctx, ch).width + style.letterSpacing;
+        cx += measureText(ctx, ch) + style.letterSpacing;
       }
     } else {
       ctx.fillText(frag.text, tx, ty);
@@ -631,7 +657,7 @@
     ctx.font = fontString(style);
     ctx.fillStyle = style.color;
     ctx.textBaseline = 'alphabetic';
-    const mw = measureText(ctx, text).width;
+    const mw = measureText(ctx, text);
     const lineTop = box.lines && box.lines.length ? box.lines[0].top : box.contentY;
     const baseline = box.lines && box.lines.length
       ? box.lines[0].baseline
@@ -708,7 +734,7 @@
     const showText = placeholder ? info.placeholder : text;
 
     if (info.tag === 'button' || info.type === 'submit' || info.type === 'button' || info.type === 'reset') {
-      const tw = measureText(ctx, showText).width;
+      const tw = measureText(ctx, showText);
       const tx = cx + (cw - tw) / 2;
       const ty = cy + ch / 2 + s.fontSize * 0.35;
       ctx.fillText(showText, tx, ty);
@@ -803,7 +829,7 @@
     const ty = cy + ch / 2 + s.fontSize * 0.35;
     ctx.fillText(showText, cx + 2 - scrollX, ty);
     if (isFocused) {
-      const caretX = cx + 2 + measureText(ctx, before).width - scrollX;
+      const caretX = cx + 2 + measureText(ctx, before) - scrollX;
       drawCaret(ctx, caretX, cy + (ch - s.fontSize * 1.2) / 2, s.fontSize, engine.caretVisible);
     }
     ctx.restore();
@@ -1297,7 +1323,7 @@
     const tag = box.element ? box.element.tagName.toLowerCase() : 'anon';
     ctx.font = '11px -apple-system, sans-serif';
     const label = tag + '  ' + Math.round(box.contentW) + ' × ' + Math.round(box.contentH);
-    const tw = measureText(ctx, label).width;
+    const tw = measureText(ctx, label);
     ctx.fillStyle = 'rgba(47, 111, 237, 0.92)';
     ctx.fillRect(box.contentX - scrollX, box.contentY - scrollY - 18, tw + 10, 17);
     ctx.fillStyle = '#fff';

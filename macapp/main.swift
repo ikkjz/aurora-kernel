@@ -51,6 +51,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func zoomOutAction() { windowController?.zoomOut() }
     @objc private func zoomResetAction() { windowController?.zoomReset() }
     @objc private func devToolsAction() { windowController?.toggleDevToolsHint() }
+    @objc private func nativeRenderAction(_ sender: NSMenuItem) {
+        windowController?.toggleNativeRendering()
+        sender.state = UserDefaults.standard.bool(forKey: NativePaintSettings.defaultsKey) ? .on : .off
+    }
 
     // MARK: - 菜单
 
@@ -115,6 +119,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         addItem(viewMenu, "缩小", "-", [.command], #selector(zoomOutAction))
         addItem(viewMenu, "实际大小", "0", [.command], #selector(zoomResetAction))
         viewMenu.addItem(.separator())
+        addItem(viewMenu, "原生绘制（实验）", "", [], #selector(nativeRenderAction(_:)))
+        viewMenu.items.last?.state = UserDefaults.standard.bool(forKey: NativePaintSettings.defaultsKey) ? .on : .off
         addItem(viewMenu, "开发者工具说明", "i", [.command, .option], #selector(devToolsAction))
 
         // 窗口

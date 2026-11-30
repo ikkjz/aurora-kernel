@@ -90,6 +90,8 @@ final class BrowserTab: NSObject {
     /// 休眠标签会真正销毁 WKWebView；所有访问都必须处理空值
     private(set) var webView: WKWebView?
     private(set) var bridge: AuroraKernelBridge?
+    /// M4：可选的原生绘制层（CoreGraphics + Metal），与 WebView 同生同灭
+    private(set) var nativeRenderer: NativePageRenderer?
     /// 页面配置类型：起始页 / 自研内核页（远程网页一律走自研内核渲染）
     var kind: AuroraPageKind
 
@@ -148,7 +150,14 @@ final class BrowserTab: NSObject {
         cleanup()
     }
 
+    func attachNativeRenderer(_ renderer: NativePageRenderer) {
+        nativeRenderer?.destroy()
+        nativeRenderer = renderer
+    }
+
     func cleanup() {
+        nativeRenderer?.destroy()
+        nativeRenderer = nil
         observations.forEach { $0.invalidate() }
         observations.removeAll()
         bridge?.invalidate()
@@ -164,6 +173,7 @@ final class BrowserTab: NSObject {
 
     /// 内核页即使还未达到休眠上限，隐藏时也先释放画布与渲染缓存
     func setDormant(_ dormant: Bool) {
+        nativeRenderer?.setDormant(dormant)
         guard kind == .kernel, let webView = webView else { return }
         let flag = dormant ? "true" : "false"
         webView.evaluateJavaScript("(function(){var e=window.AuroraApp&&AuroraApp.engine;if(e&&e.setDormant)e.setDormant(\(flag));})()",

@@ -110,7 +110,7 @@
 
     let type = 'block';
     const tag = el.tagName;
-    if (tag === 'img' || tag === 'svg') type = 'image';
+    if (tag === 'img' || tag === 'svg' || tag === 'video' || tag === 'audio') type = 'image';
     else if (tag === 'br') type = 'br';
     else if (tag === 'input' || tag === 'textarea' || tag === 'select' || tag === 'button') type = 'control';
     else {
@@ -522,10 +522,25 @@
     return { w: w, h: h, vb: vb };
   }
 
+  // 媒体替换元素：宽高属性优先，其次原生播放器回报的视频尺寸，最后是 HTML 默认 300×150（音频控件 300×32）
+  function mediaSize(el) {
+    const a = el.attributes || {};
+    const media = el._media || {};
+    const audio = el.tagName === 'audio';
+    const nw = !audio && media.videoWidth > 0 ? media.videoWidth : 300;
+    const nh = !audio && media.videoHeight > 0 ? media.videoHeight : (audio ? 32 : 150);
+    const aw = parseFloat(a.width), ah = parseFloat(a.height);
+    if (aw > 0 && ah > 0) return { w: aw, h: ah };
+    if (aw > 0) return { w: aw, h: aw * nh / nw };
+    if (ah > 0) return { w: ah * nw / nh, h: ah };
+    return { w: nw, h: nh };
+  }
+
   function imageDimensions(box, cb, ctx, opts) {
     const s = box.style;
     const el = box.element;
     const nat = el && el.tagName === 'svg' ? svgSize(el, cb.w, cb.h, ctx) :
+      el && (el.tagName === 'video' || el.tagName === 'audio') ? mediaSize(el) :
       ctx.engine.getImageSize(ctx.engine.imageSourceOf(el), el);
     const edges = resolveEdges(s, cb.w, ctx);
     const extraW = edges.p.left + edges.p.right + edges.b.left + edges.b.right;
@@ -578,15 +593,25 @@
   }
 
   // cbW 为包含块宽度；固有尺寸计算中未知的百分比保持未确定，不借用视口宽度。
-  function maxContentWidth(box, ctx, cbW) {
+  // forceAuto：按「宽度为 auto」求内容尺寸（flex 自动最小尺寸需要忽略该项自身的定宽指定），且不写缓存
+  function maxContentWidth(box, ctx, cbW, forceAuto) {
     const pctBase = cbW != null ? cbW : null;
     const s = box.style;
-    if (box._maxW != null && box._maxWBase === pctBase) return box._maxW;
-    const pads = resolveEdges(s, ctx.viewport.width, ctx);
+    if (!forceAuto && box._maxW != null && box._maxWBase === pctBase) return box._maxW;
+    // 百分比内边距/外边距同样只允许相对包含块；包含块不定宽时按 0 处理，绝不借用视口
+    const padPct = pctBase == null ? 0 : pctBase;
+    const pads = resolveEdges(s, padPct, ctx);
     const padH = pads.p.left + pads.p.right + pads.b.left + pads.b.right;
+    // 子元素的包含块是本盒的内容宽：本盒有定宽指定时可解析，否则求固有尺寸时视为未确定
+    let childBase = null;
+    if (!forceAuto && s.width && s.width !== 'auto') {
+      const wp0 = len(s.width, pctBase, s, ctx);
+      if (wp0 != null) childBase = Math.max(0, s.boxSizing === 'border-box' ? wp0 - padH : wp0);
+    }
+    const childPadPct = childBase == null ? 0 : childBase;
     // 子盒的外边距会计入父级固有宽度（shrink-to-fit 时必须有足够空间容纳 margin）
     function marginX(child) {
-      const e = resolveEdges(child.style, ctx.viewport.width, ctx);
+      const e = resolveEdges(child.style, childPadPct, ctx);
       return (e.m.left.auto ? 0 : e.m.left.px) + (e.m.right.auto ? 0 : e.m.right.px);
     }
     let width;
@@ -594,15 +619,22 @@
     if (box.type === 'text') {
       width = maxLineWidth(box.text, box.style, ctx.mctx);
     } else if (box.type === 'image') {
-      const size = imageDimensions(box, { w: pctBase, h: null }, ctx, {});
+      let size;
+      if (forceAuto) {
+        // 内容尺寸忽略自身定宽：直接取图片/SVG/媒体的自然宽
+        const el = box.element;
+        const nat = el && el.tagName === 'svg' ? svgSize(el, null, null, ctx) :
+          el && (el.tagName === 'video' || el.tagName === 'audio') ? mediaSize(el) :
+          ctx.engine.getImageSize(ctx.engine.imageSourceOf(el), el);
+        size = { w: nat ? nat.w : 0 };
+      } else {
+        size = imageDimensions(box, { w: pctBase, h: null }, ctx, {});
+      }
       width = size.w + padH;
     } else if (box.type === 'control') {
-      if (s.width && s.width !== 'auto') {
-        const wp = len(s.width, ctx.viewport.width, s, ctx) || 0;
-        width = (s.boxSizing === 'border-box' ? wp : wp + padH);
-      } else {
-        width = intrinsicControlWidth(box, ctx);
-      }
+      const wp = !forceAuto && s.width && s.width !== 'auto' ? len(s.width, pctBase, s, ctx) : null;
+      if (wp != null) width = (s.boxSizing === 'border-box' ? wp : wp + padH);
+      else width = intrinsicControlWidth(box, ctx);
     } else if (box.type === 'table') {
       const cols = tableColumns(box, ctx);
       const spacing = tableSpacing(s);
@@ -619,24 +651,23 @@
         const child = box.children[i];
         if (isOutOfFlowChild(child)) continue;
         const c = idx % n;
-        perCol[c] = Math.max(perCol[c] || 0, maxContentWidth(child, ctx, cbW) + marginX(child));
+        perCol[c] = Math.max(perCol[c] || 0, maxContentWidth(child, ctx, childBase) + marginX(child));
         idx++;
       }
       let total = 0;
       for (let i = 0; i < n; i++) total += perCol[i] || 0;
       total += gap * (n - 1);
       width = total + padH;
-    } else if (s.width && s.width !== 'auto') {
-      const wp = len(s.width, ctx.viewport.width, s, ctx);
-      if (wp != null) width = s.boxSizing === 'border-box' ? wp : wp + padH;
-      else width = padH;
+    } else if (!forceAuto && s.width && s.width !== 'auto' && len(s.width, pctBase, s, ctx) != null) {
+      const wp = len(s.width, pctBase, s, ctx);
+      width = s.boxSizing === 'border-box' ? wp : wp + padH;
     } else {
       let inlineSum = 0;
       let blockMax = 0;
       for (let i = 0; i < box.children.length; i++) {
         const child = box.children[i];
         if (isOutOfFlowChild(child)) continue;
-        const cw = maxContentWidth(child, ctx, cbW) + marginX(child);
+        const cw = maxContentWidth(child, ctx, childBase) + marginX(child);
         if (isInlineLevel(child)) inlineSum += cw;
         else blockMax = Math.max(blockMax, cw);
       }
@@ -648,16 +679,18 @@
           for (let i = 0; i < box.children.length; i++) {
             const child = box.children[i];
             if (isOutOfFlowChild(child)) continue;
-            content += maxContentWidth(child, ctx, cbW) + marginX(child);
+            content += maxContentWidth(child, ctx, childBase) + marginX(child);
           }
         }
       }
       width = content + padH;
     }
 
-    box._maxWBase = pctBase;
-    box._maxW = Math.max(0, width);
-    return box._maxW;
+    if (!forceAuto) {
+      box._maxWBase = pctBase;
+      box._maxW = Math.max(0, width);
+    }
+    return Math.max(0, width);
   }
 
   function tableSpacing(style) {
@@ -2376,6 +2409,28 @@
     };
   }
 
+  // CSS Flexbox §4.5：min-width:auto 时，定宽项的自动最小尺寸 = min(内容尺寸, 指定尺寸)。
+  // 没有定宽指定的项不在此收口（否则长文本会被 max-content 下限撑破而无法换行）。
+  function flexAutoMinWidth(item, cbW, ctx) {
+    const s = item.style;
+    const e = resolveEdges(s, cbW, ctx);
+    const padH = e.p.left + e.p.right + e.b.left + e.b.right;
+    let specified = null;
+    if (s.width && s.width !== 'auto') {
+      const wp = len(s.width, cbW, s, ctx);
+      if (wp != null) specified = Math.max(0, s.boxSizing === 'border-box' ? wp - padH : wp);
+    }
+    if (specified == null && s.flexBasis && s.flexBasis !== 'auto' && s.flexBasis !== 'content') {
+      const bp = len(s.flexBasis, cbW, s, ctx);
+      if (bp != null) specified = Math.max(0, bp);
+    }
+    if (specified == null) return null;
+    // 显式 min-width 优先于自动最小尺寸
+    if (s.minWidth && s.minWidth !== 'auto') return null;
+    const contentSize = Math.max(0, maxContentWidth(item, ctx, cbW, true) - padH);
+    return Math.max(0, Math.min(contentSize, specified));
+  }
+
   function layoutFlex(box, ctx) {
     const style = box.style;
     const direction = style.flexDirection || 'row';
@@ -2439,6 +2494,8 @@
             const factor = (items[i].style.flexShrink != null ? items[i].style.flexShrink : 1) * bases[i].content;
             c += free * (factor / shrinkSum);
           }
+          const autoMin = flexAutoMinWidth(items[i], contentW, ctx);
+          if (autoMin != null) c = Math.max(c, autoMin);
           return Math.max(0, c);
         });
 

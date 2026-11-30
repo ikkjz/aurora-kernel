@@ -22,7 +22,8 @@ if [ -d "$ROOT/assets" ]; then
   cp -R "$ROOT/assets" "$APP/Contents/Resources/web/"
 fi
 
-xcrun swiftc -O -framework Cocoa -framework WebKit \
+xcrun swiftc -O -framework Cocoa -framework WebKit -framework Metal -framework QuartzCore \
+  -framework CoreText -framework ImageIO -framework AVFoundation -framework AVKit -framework UniformTypeIdentifiers \
   -o "$APP/Contents/MacOS/Aurora" "$ROOT"/macapp/*.swift
 
 codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true

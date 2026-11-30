@@ -565,7 +565,8 @@
       meta[t].clsOff = strBase + (meta[t].cls ? meta[t].cls.off : 0);
       meta[t].clsLen = meta[t].cls ? meta[t].cls.len : 0;
       var alist = meta[t].attrs;
-      meta[t].attrStart = attrOff + (t === 0 ? 0 : meta[t - 1].attrNext);
+      // 属性表每项 16 字节：前缀累计是条数，必须乘以 ATTR 才是字节偏移
+      meta[t].attrStart = attrOff + (t === 0 ? 0 : meta[t - 1].attrNext) * ATTR;
       meta[t].attrNext = (t === 0 ? 0 : meta[t - 1].attrNext) + alist.length;
     }
 

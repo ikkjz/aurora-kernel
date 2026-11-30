@@ -249,6 +249,12 @@ final class NativeImagePipeline {
 
     // MARK: - 取数
 
+    /// 字体等其他原生资源复用同一取数策略（同样的协议、大小与时间限制）
+    func fetchData(_ text: String, completion: @escaping (Data?) -> Void) {
+        guard NativeResourcePolicy.allowedURLString(text) else { completion(nil); return }
+        fetch(text, completion: completion)
+    }
+
     private func fetch(_ text: String, completion: @escaping (Data?) -> Void) {
         if text.hasPrefix("data:") {
             DispatchQueue.global(qos: .userInitiated).async { completion(Self.decodeDataURL(text)) }

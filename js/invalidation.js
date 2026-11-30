@@ -10,6 +10,7 @@
       this.dirty = new Set();
       this.reasons = new Set();
       this.frame = null;
+      this.timer = null;
       this.versions = { structure: 0, style: 0, geometry: 0, paint: 0, committed: 0 };
       this.counters = { stylePasses: 0, layoutPasses: 0, paintFrames: 0, wakeups: 0, visited: 0, reused: 0 };
     }
@@ -24,15 +25,26 @@
       if (this.frame != null || !e._active || e._dormant || e._suppressRefresh) return;
       this.frame = requestAnimationFrame(() => {
         this.frame = null;
+        if (this.timer != null) { clearTimeout(this.timer); this.timer = null; }
         this.counters.wakeups++;
         this.flush();
       });
+      // 兜底：窗口被遮挡/切到后台时 rAF 可能被暂停甚至不触发，保证合并失效仍能提交
+      this.timer = setTimeout(() => {
+        this.timer = null;
+        if (this.frame == null) return;
+        cancelAnimationFrame(this.frame);
+        this.frame = null;
+        this.counters.wakeups++;
+        this.flush();
+      }, 50);
     }
 
     flush() {
       const e = this.engine;
       if (e._destroyed || e._dormant || !e._active || e._suppressRefresh) return;
       if (this.frame != null) cancelAnimationFrame(this.frame);
+      if (this.timer != null) { clearTimeout(this.timer); this.timer = null; }
       this.frame = null;
       const level = this.level;
       const roots = this.fullLayout ? null : Array.from(this.dirty);
@@ -60,6 +72,7 @@
 
     cancel(clear) {
       if (this.frame != null) cancelAnimationFrame(this.frame);
+      if (this.timer != null) { clearTimeout(this.timer); this.timer = null; }
       this.frame = null;
       if (clear) {
         this.level = 0;

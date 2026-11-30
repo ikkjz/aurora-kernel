@@ -185,9 +185,12 @@ enum WebViewFactory {
 
     /// 返回配置与需要绑定的内核桥（所有页面都挂内核桥）
     static func make(kind: AuroraPageKind,
-                     shellHandler: WKScriptMessageHandler?) -> (WKWebViewConfiguration, AuroraKernelBridge?) {
+                     shellHandler: WKScriptMessageHandler?,
+                     paintHandler: WKScriptMessageHandlerWithReply? = nil) -> (WKWebViewConfiguration, AuroraKernelBridge?) {
         let config = WKWebViewConfiguration()
         config.processPool = processPool
+        // 宿主页面不让 WebKit 自己播放媒体：隐藏沙箱里的 autoplay 不应出声；原生媒体层负责播放
+        config.mediaTypesRequiringUserActionForPlayback = .all
         config.websiteDataStore = .default()
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         // 任何标签都应能打开 aurora://（起始页 / 内核演示）
@@ -214,6 +217,13 @@ enum WebViewFactory {
                     WKUserScript(source: Scripts.serializeDom, injectionTime: .atDocumentEnd, forMainFrameOnly: false)
                 )
                 config.preferences.setValue(true, forKey: "developerExtrasEnabled")
+                if let paintHandler = paintHandler, NativePaintSettings.enabled {
+                    config.userContentController.addScriptMessageHandler(WeakReplyHandler(paintHandler),
+                                                                         contentWorld: .page, name: "auroraPaint")
+                    config.userContentController.addUserScript(
+                        WKUserScript(source: NativePaintSettings.pageFlagScript, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+                    )
+                }
             }
             // 起始页与自研内核页都注入 auroraShell 桥：
             // 起始页用于把搜索/收藏交给原生导航；内核页用于 urlSync（同步真实 URL）与 fallback（回退 WebKit）
