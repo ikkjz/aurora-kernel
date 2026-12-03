@@ -43,7 +43,14 @@ final class SelfTestRunner: NSObject, WKScriptMessageHandler {
         if isM2 {
             m2Started = Date()
             let timeout = DispatchWorkItem { [weak self] in
-                self?.finishM2(result: nil, error: "M2 scenario timed out", tab: self?.targetTab)
+                guard let self = self, let webView = self.targetTab?.webView else {
+                    self?.finishM2(result: nil, error: "M2 scenario timed out", tab: self?.targetTab)
+                    return
+                }
+                // 探针已返回、但结束前的空闲等待超时时，保留部分检查结果以便定位，不把它吞成裸超时。
+                webView.evaluateJavaScript("window.__auroraM2ProbeResult || null") { value, _ in
+                    self.finishM2(result: value as? [String: Any], error: "M2 scenario timed out", tab: self.targetTab)
+                }
             }
             m2Deadline = timeout
             DispatchQueue.main.asyncAfter(deadline: .now() + waitSeconds, execute: timeout)
@@ -108,6 +115,13 @@ final class SelfTestRunner: NSObject, WKScriptMessageHandler {
         let source: String
         do { source = try String(contentsOfFile: path, encoding: .utf8) }
         catch { finishM2(result: nil, error: "Cannot read probe: \(error)", tab: tab); return }
+        // 在探针启动前完成窗口激活，避免第一次输入或 rAF 动画恰好落在后台/非 key 状态。
+        if let window = webView.window {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            window.orderFrontRegardless()
+            window.makeFirstResponder(webView)
+        }
         webView.configuration.userContentController.add(WeakScriptHandler(self), name: "auroraM2Test")
         let js = #"""
         (function () {
@@ -133,18 +147,60 @@ final class SelfTestRunner: NSObject, WKScriptMessageHandler {
             key: function (options) { return input(Object.assign({kind:'key'},options)); },
             shell: function (command) { return input({kind:'shell',command:command}); }
           };
-          var frame = function () { return new Promise(function (resolve) { requestAnimationFrame(resolve); }); };
-          var delay = function () { return new Promise(function (resolve) { setTimeout(resolve,25); }); };
+          // 宿主窗口被遮挡时 WKWebView 会暂停 rAF；用定时器兜底并记录真实来源，
+          // 不把定时器等待冒充成可见帧，也不因环境暂停而误判引擎失败。
+          var frameSources = window.__auroraM2FrameSources = [];
+          var frame = function (ms) {
+            return new Promise(function (resolve) {
+              var done = false;
+              var timer = setTimeout(function () {
+                if (done) return; done = true; frameSources.push('timer'); resolve();
+              }, ms || 250);
+              requestAnimationFrame(function () {
+                if (done) return; done = true; clearTimeout(timer); frameSources.push('raf'); resolve();
+              });
+            });
+          };
+          var delay = function (ms) { return new Promise(function (resolve) { setTimeout(resolve,ms == null ? 25 : ms); }); };
+          function bounded(promise, ms, label) {
+            return new Promise(function (resolve, reject) {
+              var timer = setTimeout(function () { reject(new Error(label + ' timed out')); }, ms);
+              Promise.resolve(promise).then(function (value) { clearTimeout(timer); resolve(value); },
+                function (error) { clearTimeout(timer); reject(error); });
+            });
+          }
+          var sheetStallStart = 0;
+          window.__auroraM2SheetStalled = 0;
+          // 失败时保留已走过的等待阶段，便于区分帧超时与引擎空闲超时。
+          window.__auroraIdleTrace = [];
           async function idle() {
+            var deadline = Date.now() + 25000;
             for (;;) {
               var e = window.AuroraApp && AuroraApp.engine;
-              if (e && e.doc && e.layoutResult && !(e.pendingSheets && e.pendingSheets())
+              if (Date.now() > deadline) {
+                throw new Error('Harness idle timed out: ' + JSON.stringify({hasEngine:!!e,
+                  hasDocument:!!(e&&e.doc),hasLayout:!!(e&&e.layoutResult),loading:!!(e&&(e.loading||e._loading)),
+                  refreshScheduled:!!(e&&e._refreshScheduled),paintPending:!!(e&&e._paintRAF),
+                  invalidationLevel:e&&e.invalidation&&e.invalidation.level,pendingSheets:e&&e.pendingSheets?e.pendingSheets():null}));
+              }
+              // 个别站点的样式表会长期挂起：等待有上限，超过 8s 记为 stalled 并继续，绝不在报告里隐去
+              var pending = e && e.pendingSheets ? e.pendingSheets() : 0;
+              if (pending > 0) { if (!sheetStallStart) sheetStallStart = Date.now(); }
+              else sheetStallStart = 0;
+              var stalled = pending > 0 && (Date.now() - sheetStallStart) > 8000;
+              var sheetsReady = !pending || stalled;
+              if (e && e.doc && e.layoutResult && sheetsReady
                   && !e.loading && !e._loading && !e._refreshScheduled && !e._paintRAF) {
-                if (typeof e.whenIdle === 'function') await e.whenIdle();
-                if (typeof e.whenPaintIdle === 'function') await e.whenPaintIdle();
-                await frame(); await frame();
+                if (typeof e.whenIdle === 'function') { window.__auroraIdleTrace.push('whenIdle'); await bounded(e.whenIdle(),20000,'Engine idle'); }
+                if (typeof e.whenPaintIdle === 'function') { window.__auroraIdleTrace.push('paintIdle'); await bounded(e.whenPaintIdle(),5000,'Paint idle'); }
+                window.__auroraIdleTrace.push('frame1'); await bounded(frame(250),5000,'First host frame');
+                window.__auroraIdleTrace.push('frame2'); await bounded(frame(250),5000,'Second host frame');
+                var left = e.pendingSheets ? e.pendingSheets() : 0;
                 if (!e.loading && !e._loading && !e._refreshScheduled && !e._paintRAF
-                    && !(e.pendingSheets && e.pendingSheets())) return;
+                    && (!left || stalled)) {
+                  if (stalled || left) window.__auroraM2SheetStalled = left || pending;
+                  return;
+                }
               }
               await delay();
             }
@@ -153,17 +209,28 @@ final class SelfTestRunner: NSObject, WKScriptMessageHandler {
           (async function () {
             await idle();
             var result = await (0,eval)(\#(AuroraKernelBridge.jsString(source)));
-            await idle();
+            window.__auroraM2ProbeResult = result;
+            try { await idle(); } catch (error) {
+              if (result && typeof result === 'object' && Array.isArray(result.checks)) {
+                result.passed = false;
+                result.checks.push({name:'harness final idle',passed:false,details:String(error && (error.stack || error))});
+              } else throw error;
+            }
             // Serialization rejects circular/undefined/non-object results rather than manufacturing a pass.
             handler.postMessage({type:'result', result:JSON.stringify(result)});
           })().catch(function (error) {
-            handler.postMessage({type:'exception', error:String(error && (error.stack || error))});
+            handler.postMessage({type:'exception', error:String(error && (error.message || error))
+              + ' | stack=' + String(error && error.stack)
+              + ' | trace=' + JSON.stringify(window.__auroraIdleTrace || [])});
           });
           return 'M2 probe scheduled';
         })();
         """#
-        webView.evaluateJavaScript(js) { [weak self] _, error in
-            if let error = error { self?.finishM2(result: nil, error: "Probe bootstrap: \(error.localizedDescription)", tab: tab) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self, weak webView] in
+            guard let self = self, let webView = webView, !self.m2Finished else { return }
+            webView.evaluateJavaScript(js) { [weak self] _, error in
+                if let error = error { self?.finishM2(result: nil, error: "Probe bootstrap: \(error.localizedDescription)", tab: tab) }
+            }
         }
     }
 
@@ -183,17 +250,18 @@ final class SelfTestRunner: NSObject, WKScriptMessageHandler {
         case "input":
             guard let id = body["id"] as? String, id.utf8.count < 64,
                   let options = body["options"] as? [String: Any] else { return }
-            let result = performM2Input(options, tab: tab)
-            tab.webView?.evaluateJavaScript("window.__auroraM2InputResolve(\(AuroraKernelBridge.jsString(id)),\(Self.jsJSON(result)));", completionHandler: nil)
+            performM2Input(options, tab: tab) { result in
+                tab.webView?.evaluateJavaScript("window.__auroraM2InputResolve(\(AuroraKernelBridge.jsString(id)),\(Self.jsJSON(result)));", completionHandler: nil)
+            }
         default: break
         }
     }
 
     /// AppKit event delivery, not DOM dispatch or direct engine activation. Coordinates are host-view CSS points.
     /// This is synthetic NSEvent input, not hardware/CGEvent injection, and does not establish system IME coverage.
-    private func performM2Input(_ options: [String: Any], tab: BrowserTab) -> [String: Any] {
+    private func performM2Input(_ options: [String: Any], tab: BrowserTab, reply: @escaping ([String: Any]) -> Void) {
         guard let view = tab.webView, let window = view.window, controller?.activeTab === tab else {
-            return ["error": "Input target must be the active visible host"]
+            reply(["error": "Input target must be the active visible host"]); return
         }
         let kind = options["kind"] as? String ?? "click"
         if kind == "shell" {
@@ -202,11 +270,12 @@ final class SelfTestRunner: NSObject, WKScriptMessageHandler {
             case "back": tab.goBack()
             case "forward": tab.goForward()
             case "reload": tab.reload()
-            default: return ["error": "Unsupported shell command"]
+            default: reply(["error": "Unsupported shell command"]); return
             }
             let evidence: [String: Any] = ["kind": "shell", "command": command, "delivery": "native-toolbar-action"]
             m2InputEvidence.append(evidence)
-            return evidence
+            reply(evidence)
+            return
         }
         var flags: NSEvent.ModifierFlags = []
         for name in options["modifiers"] as? [String] ?? [] {
@@ -215,53 +284,75 @@ final class SelfTestRunner: NSObject, WKScriptMessageHandler {
             case "shift": flags.insert(.shift)
             case "option", "alt": flags.insert(.option)
             case "control", "ctrl": flags.insert(.control)
-            default: return ["error": "Unsupported modifier"]
+            default: reply(["error": "Unsupported modifier"]); return
             }
         }
-        window.makeFirstResponder(view)
-        let stamp = ProcessInfo.processInfo.systemUptime
-        if kind == "click" {
-            guard let x = (options["x"] as? NSNumber)?.doubleValue,
-                  let y = (options["y"] as? NSNumber)?.doubleValue, x.isFinite, y.isFinite,
-                  x >= 0, y >= 0, x < view.bounds.width, y < view.bounds.height else { return ["error": "Coordinate outside host"] }
-            let point = NSPoint(x: x, y: view.isFlipped ? y : view.bounds.height - y)
-            let location = view.convert(point, to: nil)
-            let button = options["button"] as? String ?? "left"
-            guard ["left", "middle", "right"].contains(button) else { return ["error": "Unsupported mouse button"] }
-            let down: NSEvent.EventType = button == "middle" ? .otherMouseDown : (button == "right" ? .rightMouseDown : .leftMouseDown)
-            let up: NSEvent.EventType = button == "middle" ? .otherMouseUp : (button == "right" ? .rightMouseUp : .leftMouseUp)
-            guard let downEvent = NSEvent.mouseEvent(with: down, location: location, modifierFlags: flags,
-                timestamp: stamp, windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1),
-                  let upEvent = NSEvent.mouseEvent(with: up, location: location, modifierFlags: flags,
-                timestamp: stamp + 0.01, windowNumber: window.windowNumber, context: nil, eventNumber: 2, clickCount: 1, pressure: 0) else {
-                return ["error": "Cannot construct NSEvent"]
+        // 窗口非 key 时合成鼠标事件只用于激活窗口，不会进入网页；先有界等待可交互状态再投递。
+        waitForInteractiveWindow(window, view: view, attempt: 0) { [weak self] in
+            guard let self = self else { reply(["error": "Host disappeared"]); return }
+            let stamp = ProcessInfo.processInfo.systemUptime
+            if kind == "click" {
+                guard let x = (options["x"] as? NSNumber)?.doubleValue,
+                      let y = (options["y"] as? NSNumber)?.doubleValue, x.isFinite, y.isFinite,
+                      x >= 0, y >= 0, x < view.bounds.width, y < view.bounds.height else { reply(["error": "Coordinate outside host"]); return }
+                let point = NSPoint(x: x, y: view.isFlipped ? y : view.bounds.height - y)
+                let location = view.convert(point, to: nil)
+                let button = options["button"] as? String ?? "left"
+                guard ["left", "middle", "right"].contains(button) else { reply(["error": "Unsupported mouse button"]); return }
+                let down: NSEvent.EventType = button == "middle" ? .otherMouseDown : (button == "right" ? .rightMouseDown : .leftMouseDown)
+                let up: NSEvent.EventType = button == "middle" ? .otherMouseUp : (button == "right" ? .rightMouseUp : .leftMouseUp)
+                guard let downEvent = NSEvent.mouseEvent(with: down, location: location, modifierFlags: flags,
+                    timestamp: stamp, windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1),
+                      let upEvent = NSEvent.mouseEvent(with: up, location: location, modifierFlags: flags,
+                    timestamp: stamp + 0.01, windowNumber: window.windowNumber, context: nil, eventNumber: 2, clickCount: 1, pressure: 0) else {
+                    reply(["error": "Cannot construct NSEvent"]); return
+                }
+                window.sendEvent(downEvent)
+                window.sendEvent(upEvent)
+                let evidence: [String: Any] = ["kind": "click", "x": x, "y": y, "button": button,
+                    "delivery": "NSWindow.sendEvent/NSEvent", "time": stamp, "systemIME": false,
+                    "windowKey": window.isKeyWindow]
+                self.m2InputEvidence.append(evidence)
+                reply(evidence)
+                return
             }
-            window.sendEvent(downEvent)
-            window.sendEvent(upEvent)
-            let evidence: [String: Any] = ["kind": "click", "x": x, "y": y, "button": button,
-                "delivery": "NSWindow.sendEvent/NSEvent", "time": stamp, "systemIME": false]
-            m2InputEvidence.append(evidence)
-            return evidence
+            if kind == "key" {
+                let characters = options["characters"] as? String ?? ""
+                guard let code = (options["keyCode"] as? NSNumber)?.intValue, (0...127).contains(code), characters.utf8.count <= 256 else {
+                    reply(["error": "Key requires keyCode 0...127 and bounded characters"]); return
+                }
+                guard let down = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+                    timestamp: stamp, windowNumber: window.windowNumber, context: nil, characters: characters,
+                    charactersIgnoringModifiers: characters, isARepeat: false, keyCode: UInt16(code)),
+                      let up = NSEvent.keyEvent(with: .keyUp, location: .zero, modifierFlags: flags,
+                    timestamp: stamp + 0.01, windowNumber: window.windowNumber, context: nil, characters: characters,
+                    charactersIgnoringModifiers: characters, isARepeat: false, keyCode: UInt16(code)) else {
+                    reply(["error": "Cannot construct key NSEvent"]); return
+                }
+                window.sendEvent(down); window.sendEvent(up)
+                let evidence: [String: Any] = ["kind": "key", "keyCode": code, "delivery": "NSWindow.sendEvent/NSEvent",
+                    "time": stamp, "systemIME": false, "windowKey": window.isKeyWindow]
+                self.m2InputEvidence.append(evidence)
+                reply(evidence)
+                return
+            }
+            reply(["error": "Unsupported input kind"])
         }
-        if kind == "key" {
-            let characters = options["characters"] as? String ?? ""
-            guard let code = (options["keyCode"] as? NSNumber)?.intValue, (0...127).contains(code), characters.utf8.count <= 256 else {
-                return ["error": "Key requires keyCode 0...127 and bounded characters"]
-            }
-            guard let down = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
-                timestamp: stamp, windowNumber: window.windowNumber, context: nil, characters: characters,
-                charactersIgnoringModifiers: characters, isARepeat: false, keyCode: UInt16(code)),
-                  let up = NSEvent.keyEvent(with: .keyUp, location: .zero, modifierFlags: flags,
-                timestamp: stamp + 0.01, windowNumber: window.windowNumber, context: nil, characters: characters,
-                charactersIgnoringModifiers: characters, isARepeat: false, keyCode: UInt16(code)) else {
-                return ["error": "Cannot construct key NSEvent"]
-            }
-            window.sendEvent(down); window.sendEvent(up)
-            let evidence: [String: Any] = ["kind": "key", "keyCode": code, "delivery": "NSWindow.sendEvent/NSEvent", "time": stamp, "systemIME": false]
-            m2InputEvidence.append(evidence)
-            return evidence
+    }
+
+    /// 合成输入需要窗口处于 key 状态才会进入网页内容；有界等待激活，超时仍投递并由断言判定真实结果。
+    private func waitForInteractiveWindow(_ window: NSWindow, view: NSView, attempt: Int, body: @escaping () -> Void) {
+        if NSApp.isActive && window.isKeyWindow { body(); return }
+        if attempt == 0 {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            window.orderFrontRegardless()
         }
-        return ["error": "Unsupported input kind"]
+        if window.firstResponder !== view { window.makeFirstResponder(view) }
+        if attempt >= 30 { body(); return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak self] in
+            self?.waitForInteractiveWindow(window, view: view, attempt: attempt + 1, body: body)
+        }
     }
 
     private func finishM2(result: [String: Any]?, error: String?, tab: BrowserTab?) {
@@ -336,6 +427,10 @@ final class SelfTestRunner: NSObject, WKScriptMessageHandler {
             frameGeneration:e._frameGeneration==null?(e._paintGen==null?null:e._paintGen):e._frameGeneration,
             paintCount:e._paintCount||0,
             pendingSheets:e.pendingSheets?e.pendingSheets():null, paintPending:!!e._paintRAF,
+            refreshScheduled:!!e._refreshScheduled, invalidationLevel:e.invalidation&&e.invalidation.level,
+            active:!!e._active, dormant:!!e._dormant, suppressRefresh:!!e._suppressRefresh,
+            sheetStalled:window.__auroraM2SheetStalled||(s.stalledSheets||0),
+            frameSources:window.__auroraM2FrameSources||[],
             metrics:s, shellState:e.shellState?e.shellState():null
           }));
         })()
@@ -481,7 +576,7 @@ final class SelfTestRunner: NSObject, WKScriptMessageHandler {
             return
         }
         let tab = controller.createTab(url: url)
-        waitForStressLoad(tab, deadline: Date().addingTimeInterval(15)) { [weak self, weak controller] in
+        waitForStressLoad(tab, deadline: Date().addingTimeInterval(10)) { [weak self, weak controller] in
             guard let self = self, let controller = controller else { return }
             self.createStressTab(index: index + 1, count: count, url: url, controller: controller)
         }
@@ -559,22 +654,28 @@ final class SelfTestRunner: NSObject, WKScriptMessageHandler {
 
     private func pollKernel(_ tab: BrowserTab, deadline: Date) {
         let js = "(function(){try{var e=AuroraApp.engine;if(!e||!e.doc)return false;"
+            + "if(e._loading)return false;"
             + "var p=(e.pendingSheets?e.pendingSheets():0);return p===0;}catch(err){return false;}})()"
         guard let webView = tab.webView else { return }
-        webView.evaluateJavaScript(js) { [weak self] value, _ in
+        // 250ms 高频同步轮询会与沙箱子框架导航形成活锁：WebKit 在导航期间暂停页面
+        // 定时器，轮询又不停发起新求值，导致沙箱自己的 poll/hardTimer 永远不执行。
+        // 1s 间隔既保留自检响应性，也给页面留出完整的事件循环时间片。
+        let interval = max(0.25, Double(env["AURORA_SELFTEST_POLL_MS"] ?? "1000") ?? 1000) / 1000.0
+        let complete: (Any?, Error?) -> Void = { [weak self] value, _ in
             guard let self = self else { return }
             if (value as? Bool) == true {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                     self.runProbeAndReportKernel(tab)
                 }
             } else if Date() < deadline {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + interval) {
                     self.pollKernel(tab, deadline: deadline)
                 }
             } else {
                 self.runProbeAndReportKernel(tab)
             }
         }
+        webView.evaluateJavaScript(js) { value, error in complete(value, error) }
     }
 
     private func runProbeAndReportKernel(_ tab: BrowserTab) {

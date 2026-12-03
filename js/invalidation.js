@@ -23,6 +23,8 @@
       else if (kind === 'layout') this.fullLayout = true;
       if (reason) this.reasons.add(reason);
       if (this.frame != null || !e._active || e._dormant || e._suppressRefresh) return;
+      // 让 whenIdle/测试空闲检测能看到“已排队但未冲刷”的失效（仅在确实会调度时置位）
+      e._refreshScheduled = true;
       this.frame = requestAnimationFrame(() => {
         this.frame = null;
         if (this.timer != null) { clearTimeout(this.timer); this.timer = null; }
@@ -46,6 +48,7 @@
       if (this.frame != null) cancelAnimationFrame(this.frame);
       if (this.timer != null) { clearTimeout(this.timer); this.timer = null; }
       this.frame = null;
+      e._refreshScheduled = false;
       const level = this.level;
       const roots = this.fullLayout ? null : Array.from(this.dirty);
       this.level = 0;
@@ -74,6 +77,7 @@
       if (this.frame != null) cancelAnimationFrame(this.frame);
       if (this.timer != null) { clearTimeout(this.timer); this.timer = null; }
       this.frame = null;
+      if (this.engine) this.engine._refreshScheduled = false;
       if (clear) {
         this.level = 0;
         this.dirty.clear();

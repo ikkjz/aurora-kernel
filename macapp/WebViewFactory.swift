@@ -32,7 +32,9 @@ final class WeakScriptHandler: NSObject, WKScriptMessageHandler {
 
 /// 自研内核页的原生网络桥：fetch 与二进制字体资源
 final class AuroraKernelBridge: NSObject, WKScriptMessageHandler {
-    weak var webView: WKWebView?
+    weak var webView: WKWebView? {
+        didSet { pageScript.webView = webView }
+    }
 
     // 自定义 UA：保留真实 WebKit 内核标识，产品标识为 Aurora（不再对外报 Safari）。
     // WKWebView 的 customUserAgent 与原生 fetch 请求头都用这一份，保证两端一致。
@@ -46,6 +48,8 @@ final class AuroraKernelBridge: NSObject, WKScriptMessageHandler {
             handleFetch(message)
         case "auroraFont":
             handleBinary(message)
+        case "auroraPageScript":
+            handlePageScript(message)
         default:
             break
         }
@@ -54,6 +58,8 @@ final class AuroraKernelBridge: NSObject, WKScriptMessageHandler {
     private let loader = ResourceLoader()
     private var documentToken: String?
     private var documentEpoch = 0
+    /// M3：每宿主一个页面脚本运行时管理器，按文档 ID 持有 QuickJS context
+    let pageScript = PageScriptRuntimeManager()
 
     func documentWillChange() {
         documentEpoch += 1
@@ -64,6 +70,7 @@ final class AuroraKernelBridge: NSObject, WKScriptMessageHandler {
     func invalidate() {
         documentWillChange()
         loader.invalidate()
+        pageScript.releaseAll()
     }
 
     /// Both origin and actual main document must be our bundled host, never a remote/subframe caller.
@@ -149,6 +156,55 @@ final class AuroraKernelBridge: NSObject, WKScriptMessageHandler {
               json.count >= 2 else { return "\"\"" }
         return String(json.dropFirst().dropLast())
     }
+
+    // MARK: - M3 页面脚本运行时桥（auroraPageScript）
+
+    /// 处理来自内核页的页面脚本运行时请求：create/release/eval/diagnostics。
+    /// create/release 为即发即弃；eval/diagnostics 通过 window.__auroraPageScriptReply 回传结果。
+    private func handlePageScript(_ message: WKScriptMessage) {
+        guard Self.trusted(message, in: webView), let body = message.body as? [String: Any] else { return }
+        let action = body["action"] as? String ?? ""
+        let docId = body["docId"] as? String ?? ""
+        switch action {
+        case "create":
+            let url = body["url"] as? String ?? ""
+            let heap = body["heapMB"] as? Int
+            pageScript.create(docId: docId, url: url, heapMB: heap)
+        case "release":
+            pageScript.release(docId: docId)
+        case "releaseAll":
+            pageScript.releaseAll()
+        case "eval":
+            let source = body["source"] as? String ?? ""
+            let budget = (body["budgetMs"] as? NSNumber)?.uint64Value
+            let replyId = body["id"] as? String
+            // 走后台队列：脚本可同步访问 DOM（经 DomBridge 信号量往返），不阻塞主线程
+            pageScript.evalAsync(docId: docId, source: source, budgetMs: budget) { [weak self] result in
+                guard let self = self else { return }
+                let payload: [String: Any]
+                if let result = result {
+                    payload = result.diagnosticsPayload
+                } else {
+                    payload = ["ok": false, "error": "no runtime for docId", "kind": "unavailable"]
+                }
+                self.replyPageScript(replyId, payload: payload)
+            }
+        case "diagnostics":
+            replyPageScript(body["id"] as? String, payload: pageScript.diagnostics)
+        default:
+            break
+        }
+    }
+
+    private func replyPageScript(_ id: String?, payload: [String: Any]) {
+        guard let webView = webView,
+              let data = try? JSONSerialization.data(withJSONObject: payload),
+              let json = String(data: data, encoding: .utf8) else { return }
+        let idStr = id ?? ""
+        webView.evaluateJavaScript(
+            "window.__auroraPageScriptReply&&window.__auroraPageScriptReply(\(Self.jsString(idStr)),\(json));",
+            completionHandler: nil)
+    }
 }
 
 /// 统一的 WKWebView 配置工厂：远程页面零注入，只有 aurora:// 页面才挂桥与脚本
@@ -169,6 +225,11 @@ enum WebViewFactory {
             || ProcessInfo.processInfo.environment["AURORA_M2_TEST"] == "1"
     }
 
+    /// M5 自检独立入口，不复用 SelfTest.swift（该文件由 M4 并行维护）
+    static var isM5Test: Bool {
+        ProcessInfo.processInfo.environment["AURORA_M5_TEST"] == "1"
+    }
+
     static func kind(for url: URL?) -> AuroraPageKind {
         guard let url = url, url.scheme?.lowercased() == "aurora" else { return .kernel }
         return url.host?.lowercased() == "kernel" ? .kernel : .start
@@ -184,14 +245,18 @@ enum WebViewFactory {
     }
 
     /// 返回配置与需要绑定的内核桥（所有页面都挂内核桥）
+    /// isolation/tabID 决定宿主进程边界：shared 复用单一进程池，perTab 每标签独立池。
     static func make(kind: AuroraPageKind,
                      shellHandler: WKScriptMessageHandler?,
-                     paintHandler: WKScriptMessageHandlerWithReply? = nil) -> (WKWebViewConfiguration, AuroraKernelBridge?) {
+                     paintHandler: WKScriptMessageHandlerWithReply? = nil,
+                     isolation: ProcessIsolationMode = .configured,
+                     tabID: UUID? = nil) -> (WKWebViewConfiguration, AuroraKernelBridge?) {
         let config = WKWebViewConfiguration()
-        config.processPool = processPool
+        config.processPool = ProcessIsolation.pool(for: tabID, mode: isolation)
         // 宿主页面不让 WebKit 自己播放媒体：隐藏沙箱里的 autoplay 不应出声；原生媒体层负责播放
         config.mediaTypesRequiringUserActionForPlayback = .all
-        config.websiteDataStore = .default()
+        // 隔离模式不共享 cookie/缓存，避免跨标签数据串号；共享模式保持既有行为
+        config.websiteDataStore = ProcessIsolation.dataStore(for: isolation)
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         // 任何标签都应能打开 aurora://（起始页 / 内核演示）
         config.setURLSchemeHandler(AuroraSchemeHandler(webDir: webDirectory), forURLScheme: "aurora")
@@ -213,6 +278,16 @@ enum WebViewFactory {
                 config.userContentController.addUserScript(
                     WKUserScript(source: Scripts.kernelMode, injectionTime: .atDocumentStart, forMainFrameOnly: true)
                 )
+                // M3：页面脚本改由原生 QuickJS 托管（默认关，不影响 M2 渲染路径）
+                config.userContentController.add(bridge, name: "auroraPageScript")
+                if ProcessInfo.processInfo.environment["AURORA_NATIVE_PAGE_SCRIPT"] == "1" {
+                    config.userContentController.addUserScript(WKUserScript(
+                        source: "window.__auroraNativePageScript=true;", injectionTime: .atDocumentStart, forMainFrameOnly: true))
+                }
+                if isSelfTest && ProcessInfo.processInfo.environment["AURORA_DISABLE_WASM"] == "1" {
+                    config.userContentController.addUserScript(WKUserScript(
+                        source: "window.__AURORA_DISABLE_WASM__=true;", injectionTime: .atDocumentStart, forMainFrameOnly: true))
+                }
                 config.userContentController.addUserScript(
                     WKUserScript(source: Scripts.serializeDom, injectionTime: .atDocumentEnd, forMainFrameOnly: false)
                 )

@@ -21,12 +21,47 @@ FRAMEWORKS = ['Cocoa', 'WebKit', 'Metal', 'QuartzCore', 'CoreText', 'ImageIO', '
 
 
 class Quiet(SimpleHTTPRequestHandler):
+    """静态文件服务 + 单段 Range（AVFoundation 渐进播放 MP4 需要字节范围请求）"""
+
     def log_message(self, *_args):
         pass
 
     def end_headers(self):
         self.send_header('Cache-Control', 'no-store')
+        self.send_header('Accept-Ranges', 'bytes')
         super().end_headers()
+
+    def do_GET(self):
+        header = self.headers.get('Range', '')
+        path = Path(self.translate_path(self.path))
+        if not header.startswith('bytes=') or not path.is_file():
+            return super().do_GET()
+        size = path.stat().st_size
+        first, _, last = header[6:].split(',')[0].strip().partition('-')
+        try:
+            if first == '':
+                start, end = max(0, size - int(last)), size - 1
+            else:
+                start, end = int(first), (int(last) if last else size - 1)
+        except ValueError:
+            return super().do_GET()
+        end = min(end, size - 1)
+        if start > end or start >= size:
+            self.send_response(416)
+            self.send_header('Content-Range', 'bytes */%d' % size)
+            self.end_headers()
+            return
+        self.send_response(206)
+        self.send_header('Content-Type', self.guess_type(str(path)))
+        self.send_header('Content-Range', 'bytes %d-%d/%d' % (start, end, size))
+        self.send_header('Content-Length', str(end - start + 1))
+        self.end_headers()
+        with path.open('rb') as f:
+            f.seek(start)
+            try:
+                self.wfile.write(f.read(end - start + 1))
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
 
 def swift(sources, output):
@@ -76,7 +111,7 @@ def main():
         probe = out / (name + '-probe.js')
         body = (FIXTURES / (name.split('@')[0] + '-probe.js')).read_text()
         probe.write_text('(async function () {\n' + common + '\ntry {\n' + body +
-                         '\n} catch (error) { check("scenario exception", false, String(error && error.stack || error));'
+                         '\n} catch (error) { check("scenario exception", false, String(error && error.message || error) + " | " + String(error && error.stack || ""));'
                          ' return { passed: false, checks: checks, evidence: evidence }; }\n})()\n')
         report = out / (name + '.json')
         if report.exists():

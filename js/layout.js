@@ -2409,6 +2409,61 @@
     };
   }
 
+  // min-content 文本宽：空白与 CJK/假名/谚文逐字都是断点，取最宽的不可断单元
+  function minLineWidth(text, style, mctx) {
+    const ws = style.whiteSpace;
+    const t = transformText(text, style);
+    if (ws === 'pre' || ws === 'pre-wrap') {
+      let max = 0;
+      for (const line of t.split('\n')) max = Math.max(max, measureText(line, style, mctx));
+      return max;
+    }
+    const collapsed = t.replace(/[\t\n\f\r ]+/g, ' ').replace(/^ | $/g, '');
+    if (!collapsed) return 0;
+    const units = [];
+    let run = '';
+    for (const ch of collapsed) {
+      if (/[⺀-鿿豈-﫿＀-￯぀-ヿ가-힯]/.test(ch)) {
+        if (run) { units.push(run); run = ''; }
+        units.push(ch);
+      } else if (ch === ' ') {
+        if (run) { units.push(run); run = ''; }
+      } else run += ch;
+    }
+    if (run) units.push(run);
+    let max = 0;
+    for (const u of units) max = Math.max(max, measureText(u, style, mctx));
+    return max;
+  }
+
+  // 内容最小尺寸（min-content）近似：忽略本盒自身定宽指定；块容器取子项最大，flex 行取子项之和
+  function contentMinWidth(box, ctx, cbW) {
+    if (!box || box.hidden) return 0;
+    const s = box.style;
+    const pads = resolveEdges(s, cbW == null ? 0 : cbW, ctx);
+    const padH = pads.p.left + pads.p.right + pads.b.left + pads.b.right;
+    if (box.type === 'text') return minLineWidth(box.text, s, ctx.mctx) + padH;
+    if (box.type === 'image') {
+      const el = box.element;
+      const nat = el && el.tagName === 'svg' ? svgSize(el, null, null, ctx) :
+        el && (el.tagName === 'video' || el.tagName === 'audio') ? mediaSize(el) :
+        ctx.engine.getImageSize(ctx.engine.imageSourceOf(el), el);
+      return (nat ? nat.w : 0) + padH;
+    }
+    if (box.type === 'control') return intrinsicControlWidth(box, ctx) + padH;
+    let max = 0, sum = 0;
+    for (const child of box.children || []) {
+      if (child.hidden || child.type === 'float') continue;
+      const cs = child.style;
+      if (cs.position === 'absolute' || cs.position === 'fixed') continue;
+      const w = contentMinWidth(child, ctx, null);
+      if (w > max) max = w;
+      sum += w;
+    }
+    if (s.display === 'flex' && s.flexDirection !== 'column' && s.flexDirection !== 'column-reverse') return sum + padH;
+    return max + padH;
+  }
+
   // CSS Flexbox §4.5：min-width:auto 时，定宽项的自动最小尺寸 = min(内容尺寸, 指定尺寸)。
   // 没有定宽指定的项不在此收口（否则长文本会被 max-content 下限撑破而无法换行）。
   function flexAutoMinWidth(item, cbW, ctx) {
@@ -2427,7 +2482,7 @@
     if (specified == null) return null;
     // 显式 min-width 优先于自动最小尺寸
     if (s.minWidth && s.minWidth !== 'auto') return null;
-    const contentSize = Math.max(0, maxContentWidth(item, ctx, cbW, true) - padH);
+    const contentSize = Math.max(0, contentMinWidth(item, ctx, cbW) - padH);
     return Math.max(0, Math.min(contentSize, specified));
   }
 
@@ -2498,6 +2553,34 @@
           if (autoMin != null) c = Math.max(c, autoMin);
           return Math.max(0, c);
         });
+        // §9.9 简化收敛：触及自动最小尺寸的项视为冻结，把超额占用继续分给仍可收缩的项
+        for (let pass = 0; pass < 4; pass++) {
+          let total = gap * Math.max(0, group.length - 1);
+          group.forEach(function (i, k) { total += widths[k] + bases[i].padH + bases[i].ml + bases[i].mr; });
+          const excess = total - contentW;
+          if (excess <= 0.01) break;
+          const movable = [];
+          let movableShrink = 0;
+          group.forEach(function (i, k) {
+            const autoMin = flexAutoMinWidth(items[i], contentW, ctx);
+            const floor = autoMin == null ? 0 : autoMin;
+            if (widths[k] > floor + 0.01) {
+              movable.push(k);
+              movableShrink += (items[i].style.flexShrink != null ? items[i].style.flexShrink : 1) * Math.max(1, bases[i].content);
+            }
+          });
+          if (!movable.length || movableShrink <= 0) break;
+          let changed = false;
+          for (const k of movable) {
+            const i = group[k];
+            const autoMin = flexAutoMinWidth(items[i], contentW, ctx);
+            const floor = autoMin == null ? 0 : autoMin;
+            const share = ((items[i].style.flexShrink != null ? items[i].style.flexShrink : 1) * Math.max(1, bases[i].content)) / movableShrink;
+            const next = Math.max(floor, widths[k] - excess * share);
+            if (Math.abs(next - widths[k]) > 0.01) { widths[k] = next; changed = true; }
+          }
+          if (!changed) break;
+        }
 
         // 先按宽度布局
         let cursor = contentX;

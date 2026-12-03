@@ -1,11 +1,13 @@
 .DS_Store
 dist/
 build/
+.build/
 # wasm 内核为构建产物，由 kernel/build-wasm.sh 生成
 assets/kernel.wasm
 .screenshots/
 .trae/
 .trae-html-share-packages/
+.workbuddy/
 *.log
 node_modules/
 xcuserdata/

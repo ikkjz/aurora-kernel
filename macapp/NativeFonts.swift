@@ -15,6 +15,8 @@ final class NativeFontRegistry {
     private var cache: [NativeFontSpec: CTFont] = [:]
     private(set) var webFontFailures = 0
     private(set) var webFontsRegistered = 0
+    /// 可用字体集合每次变化时递增（文档切换、网页字体注册）
+    private(set) var generation = 0
 
     private static let availableFamilies: [String: String] = {
         let names = (CTFontManagerCopyAvailableFontFamilyNames() as? [String]) ?? []
@@ -29,6 +31,7 @@ final class NativeFontRegistry {
         self.document = document
         faces.removeAll()
         cache.removeAll()
+        generation += 1
     }
 
     @discardableResult
@@ -42,6 +45,7 @@ final class NativeFontRegistry {
         }
         faces[key, default: []].append(Face(weightRange: weight, italic: italic, descriptor: descriptor))
         cache.removeAll()
+        generation += 1
         webFontsRegistered += 1
         return true
     }

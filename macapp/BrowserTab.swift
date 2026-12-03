@@ -113,12 +113,19 @@ final class BrowserTab: NSObject {
     private(set) var translation: WebTranslationSession?
     private var translationNavigation: WKNavigation?
     private var showingErrorPage = false
+    /// loadHTMLString 产生的 about:blank 主框架导航需要放行，否则错误页/崩溃页会被导航策略静默取消
+    private var loadingLocalHTML = false
     private var observations: [NSKeyValueObservation] = []
     private var hibernatedURL: String?
     private var savedScrollX: Double?
     private var savedScrollY: Double?
     private var restoredBackURLs: [URL] = []
     private var restoredForwardURLs: [URL] = []
+    // M5：崩溃恢复状态。恢复期间到达的重复终止回调会被忽略，避免重入。
+    private(set) var isRecoveringFromCrash = false
+    private var crashRecoveryStartedAt: Date?
+    private var crashRecoveryURL: String?
+    private var crashWasSimulated = false
 
     var isHibernated: Bool { webView == nil }
     var canGoBack: Bool {
@@ -222,7 +229,8 @@ final class BrowserTab: NSObject {
             components = URLComponents(string: "aurora://kernel/")!
         }
         var items = (components.queryItems ?? []).filter { !["url", "auroraRestoreMethod", "auroraScrollX", "auroraScrollY"].contains($0.name) }
-        items.append(URLQueryItem(name: "url", value: target))
+        // 内置页（aurora://kernel?page=lab）没有真实目标地址，不能写入空的 url 参数
+        if !target.isEmpty { items.append(URLQueryItem(name: "url", value: target)) }
         if post { items.append(URLQueryItem(name: "auroraRestoreMethod", value: "POST")) }
         if let x = scrollX, x.isFinite { items.append(URLQueryItem(name: "auroraScrollX", value: String(x))) }
         if let y = scrollY, y.isFinite { items.append(URLQueryItem(name: "auroraScrollY", value: String(y))) }
@@ -403,8 +411,7 @@ final class BrowserTab: NSObject {
     }
 
     /// 唤醒：重新加载休眠前地址，原生历史由恢复栈补足，滚动位置在 didFinish 恢复
-    func restoreAfterHibernation() {
-        guard let webView = webView else { return }
+    func restoreAfterHibernation() {        guard let webView = webView else { return }
         let text = hibernatedURL ?? lastRequestedURL ?? "aurora://start/"
         guard let url = URL(string: text) else { return }
         hibernatedURL = nil
@@ -416,6 +423,131 @@ final class BrowserTab: NSObject {
         bridge?.documentWillChange()
         webView.load(URLRequest(url: url))
         notifyChange()
+    }
+
+    // MARK: - M5 崩溃恢复
+
+    struct CrashSnapshot {
+        let url: String
+        let scrollX: Double
+        let scrollY: Double
+        let simulated: Bool
+    }
+
+    /// 崩溃瞬间可可靠取得的状态：URL 与最后一次引擎同步的滚动位置。
+    /// 页面 DOM、表单输入、脚本堆不在此列（休眠唤醒同样不保留），不做虚假承诺。
+    func makeCrashSnapshot(simulated: Bool = false) -> CrashSnapshot? {
+        let x = kernelNavigationState?.scrollX ?? savedScrollX ?? 0
+        let y = kernelNavigationState?.scrollY ?? savedScrollY ?? 0
+        var url = sessionURL
+        // 内置页的 sessionURL 不带真实目标，需要显式补上滚动参数才能还原位置
+        if kind == .kernel, !url.contains("auroraScrollY") {
+            url = Self.kernelSessionURL(wrapper: url, target: selfEngineTargetURL ?? "",
+                                        post: kernelRequestWasPOST, scrollX: x, scrollY: y)
+        }
+        guard !url.isEmpty, URL(string: url) != nil else { return nil }
+        return CrashSnapshot(url: url, scrollX: x, scrollY: y, simulated: simulated)
+    }
+
+    /// 真实 WebContent 终止与 M5 注入共用同一入口，保证两条路径行为一致。
+    func handleWebContentProcessTermination(simulated: Bool) {
+        guard webView != nil, !isRecoveringFromCrash, !isHibernating else { return }
+        isRecoveringFromCrash = true
+        crashWasSimulated = simulated
+        isLoading = false
+        progress = 0
+        let snapshot = makeCrashSnapshot(simulated: simulated)
+        let url = snapshot?.url ?? displayURL
+        let action = PageHealthMonitor.shared.decide(tabID: id, url: url, simulated: simulated)
+        notifyChange()
+        switch action {
+        case .recover(let delay, let attempt):
+            auroraDebugLog("CRASH tab=\(id.uuidString.prefix(8)) attempt=\(attempt) delay=\(delay) simulated=\(simulated)")
+            windowController?.recoverTabAfterCrash(self, snapshot: snapshot, delay: delay, attempt: attempt)
+        case .giveUp(let attempt):
+            auroraDebugLog("CRASH_GIVE_UP tab=\(id.uuidString.prefix(8)) attempt=\(attempt) simulated=\(simulated)")
+            windowController?.abandonTabAfterCrash(self, attempt: attempt)
+        }
+    }
+
+    /// 摘掉已失效的宿主，返回旧 WebView 供调用方从视图树移除
+    @discardableResult
+    func detachForCrashRecovery() -> WKWebView? {
+        let old = webView
+        nativeRenderer?.destroy()
+        nativeRenderer = nil
+        observations.forEach { $0.invalidate() }
+        observations.removeAll()
+        bridge?.invalidate()
+        bridge?.webView = nil
+        old?.stopLoading()
+        old?.navigationDelegate = nil
+        old?.uiDelegate = nil
+        webView = nil
+        bridge = nil
+        isLoading = false
+        progress = 0
+        return old
+    }
+
+    /// 用崩溃快照重建页面；滚动位置由 sessionURL 里的 auroraScrollX/Y 在 didFinish 恢复
+    func restoreAfterCrash(_ snapshot: CrashSnapshot?) {
+        guard let raw = snapshot?.url, let url = URL(string: raw) else {
+            isRecoveringFromCrash = false
+            showCrashPage(attempt: 0)
+            return
+        }
+        crashRecoveryStartedAt = Date()
+        crashRecoveryURL = raw
+        showingErrorPage = false
+        hibernatedURL = nil
+        lastRequestedURL = raw
+        prepareKernelLoad(url)
+        isLoading = true
+        bridge?.documentWillChange()
+        webView?.load(URLRequest(url: url))
+        notifyChange()
+    }
+
+    /// 熔断后的静态崩溃页。调用前宿主必须是新建的健康 WebView，避免在死进程上继续加载。
+    func showCrashPage(attempt: Int) {
+        isRecoveringFromCrash = false
+        crashRecoveryStartedAt = nil
+        showingErrorPage = true
+        isLoading = false
+        progress = 0
+        let failedURL = crashRecoveryURL ?? lastRequestedURL ?? displayURL
+        let html = """
+        <!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+        <style>
+        body{margin:0;font-family:-apple-system,"PingFang SC",sans-serif;background:#f7f8fa;color:#1f2430}
+        .wrap{max-width:560px;margin:12vh auto;padding:0 24px}
+        h1{font-size:22px;margin:0 0 12px}
+        p{color:#5b6472;line-height:1.7;margin:6px 0}
+        code{background:#eef1f4;padding:2px 6px;border-radius:4px;word-break:break-all}
+        </style></head><body><div class="wrap">
+        <h1>页面渲染进程已停止</h1>
+        <p><code>\(Self.escapeHTML(failedURL))</code></p>
+        <p>该页面连续崩溃 \(max(attempt, PageHealthMonitor.shared.maxConsecutiveCrashes)) 次，已停止自动恢复，避免拖垮其他标签。</p>
+        <p>按 ⌘R 重新加载，或关闭此标签。</p>
+        </div></body></html>
+        """
+        loadingLocalHTML = true
+        webView?.loadHTMLString(html, baseURL: nil)
+        notifyChange()
+    }
+
+    /// didFinish / didFail 收口：一次恢复只记一次结果
+    private func finishCrashRecovery(success: Bool) {
+        guard isRecoveringFromCrash else { return }
+        let elapsed = crashRecoveryStartedAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? 0
+        isRecoveringFromCrash = false
+        crashRecoveryStartedAt = nil
+        PageHealthMonitor.shared.recordRecovery(tabID: id, success: success,
+                                                milliseconds: elapsed,
+                                                url: crashRecoveryURL ?? displayURL)
+        crashRecoveryURL = nil
+        crashWasSimulated = false
     }
 
     /// 后台休眠：先抓取滚动位置与小缩略图，再释放 WebContent 对应的整个 WKWebView
@@ -597,6 +729,7 @@ final class BrowserTab: NSObject {
         <p>请检查网络连接，或稍后重试。</p>
         </div></body></html>
         """
+        loadingLocalHTML = true
         webView.loadHTMLString(html, baseURL: nil)
     }
 
@@ -625,7 +758,15 @@ extension BrowserTab: WKNavigationDelegate {
         notifyChange()
     }
 
+    /// M5：WebContent 进程被系统终止（OOM、SIGSEGV、看门狗）。恢复由 PageHealthMonitor 决策。
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard self.webView === webView else { return }
+        auroraDebugLog("WEB_CONTENT_TERMINATED \(displayURL)")
+        handleWebContentProcessTermination(simulated: false)
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        loadingLocalHTML = false
         isLoading = kind == .kernel ? (kernelNavigationState?.loading ?? false) : false
         progress = isLoading ? 0.5 : 1
         if translationNavigation === navigation {
@@ -636,10 +777,12 @@ extension BrowserTab: WKNavigationDelegate {
         }
         if showingErrorPage {
             // 错误页也是本地加载完成，保持地址栏与标签状态即可
+            finishCrashRecovery(success: false)
             notifyChange()
             windowController?.tabDidFinish(self)
             return
         }
+        finishCrashRecovery(success: true)
         restoreScrollPosition(on: webView)
         syncTitle()
         notifyChange()
@@ -657,10 +800,12 @@ extension BrowserTab: WKNavigationDelegate {
     private func handleFailure(_ error: Error, navigation: WKNavigation?) {
         let nsError = error as NSError
         auroraDebugLog("FAIL \(nsError.code) \(nsError.localizedDescription)")
+        loadingLocalHTML = false
         // 用户主动取消/新导航打断不算失败
         if nsError.code == NSURLErrorCancelled { return }
         isLoading = false
         progress = 0
+        finishCrashRecovery(success: false)
         if let session = translation, translationNavigation === navigation {
             clearTranslation()
             // 导航尚未提交时原页面仍在；已提交译文导航则重新加载原地址
@@ -682,14 +827,25 @@ extension BrowserTab: WKNavigationDelegate {
             decisionHandler(.cancel)
             return
         }
-        // 自研内核宿主只允许自身 aurora:// 主文档；子框架仅允许 http(s)/about/data。
-        if navigationAction.targetFrame?.isMainFrame != false {
-            guard AuroraKernelBridge.trustedHostURL(url),
-                  url.host?.lowercased() == (kind == .kernel ? "kernel" : "start") else {
+        let targetFrame = navigationAction.targetFrame
+        // 子框架导航不受「主文档必须是 aurora://」限制：脚本沙箱就是靠隐藏 iframe 驱动的，
+        // iframe 的首次 about:blank 导航在某些 WebKit 版本里 targetFrame 为空，
+        // 若被当成主框架 cancel 掉，会让宿主页面的事件循环停住（整页零盒）。
+        if targetFrame?.isMainFrame == false {
+            if ["http", "https", "about", "data"].contains(url.scheme?.lowercased() ?? "") {
+                decisionHandler(.allow)
+            } else {
                 decisionHandler(.cancel)
-                return
             }
-        } else if !["http", "https", "about", "data"].contains(url.scheme?.lowercased() ?? "") {
+            return
+        }
+        // 错误页与崩溃页由 loadHTMLString 产生 about:blank，必须放行
+        if loadingLocalHTML && url.absoluteString == "about:blank" {
+            decisionHandler(.allow)
+            return
+        }
+        guard AuroraKernelBridge.trustedHostURL(url),
+              url.host?.lowercased() == (kind == .kernel ? "kernel" : "start") else {
             decisionHandler(.cancel)
             return
         }
@@ -741,12 +897,6 @@ extension BrowserTab: WKNavigationDelegate {
                  completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
         // 暂不做证书锁定，交给 WebKit 默认处理
         completionHandler(.performDefaultHandling, nil)
-    }
-
-    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        // Kernel recovery uses the safe persisted wrapper, including POST restoration protection.
-        if kind == .kernel, let url = URL(string: sessionURL) { load(url) }
-        else { webView.reload() }
     }
 }
 

@@ -349,7 +349,7 @@
       return ctx.measureText(String(text));
     }
     expectedWidth(text) {
-      const key = this.state.font + '\u0000' + text;
+      const key = (this.engine.fontVersion || 0) + '\u0000' + this.state.font + '\u0000' + text;
       let w = this.textWidths.get(key);
       if (w === undefined) {
         w = this.measureText(text).width;
@@ -367,8 +367,8 @@
     strokeText(text, x, y) { this.unsupported++; }
 
     imageId(img) {
-      const url = img && (img.currentSrc || img.src);
-      if (!url || !img.naturalWidth) return null;
+      const url = img && (img._auroraURL || img.currentSrc || img.src);
+      if (!url || !img.naturalWidth || /^blob:/i.test(url)) return null;
       let id = this.images.get(url);
       if (id == null) {
         id = this.images.size + 1;

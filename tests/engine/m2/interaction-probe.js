@@ -25,8 +25,18 @@
   }
   try {
     check('custom renderer',!!e.doc && !e._fallbackUsed);
-    await click('top'); check('z-index top activation',id('top')._checked && !id('bottom')._checked);
-    await click('checkLabel'); check('label activation',id('check')._checked);
+    await click('top'); check('z-index top activation',id('top')._checked && !id('bottom')._checked,
+      {top:id('top')._checked,bottom:id('bottom')._checked,focus:e.focusElement&&e.focusElement.id,pressed:e._pressedElement&&e._pressedElement.id});
+    await click('checkLabel');
+    check('label activation',id('check')._checked,{
+      labelFor:(id('checkLabel').attributes||{}).for||'',
+      pressed:e._pressedElement&&(e._pressedElement.id||e._pressedElement.tagName),
+      focus:e.focusElement&&e.focusElement.id,
+      paintPending:!!e._paintRAF,
+      hit:(function(){const r=targetRect(id('checkLabel'));if(!r)return null;
+        const h=e.hitAt(r.x+Math.min(r.w/2,12),r.y+r.h/2);
+        return h?{tag:h.element.tagName,id:h.element.id||''}:null;})()
+    });
     await click('radio2'); check('exclusive radio',id('radio2')._checked && !id('radio1')._checked);
     await click('choice');
     check('host select popup',!!e._selectPopup); e.closeSelect();

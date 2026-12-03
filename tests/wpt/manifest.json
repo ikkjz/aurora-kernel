@@ -1,0 +1,144 @@
+{
+  "version": 1,
+  "viewport": {
+    "width": 1280,
+    "height": 800
+  },
+  "cases": [
+    {
+      "id": "flex-row-basic",
+      "module": "flex",
+      "source": "local",
+      "test": "fixtures/flex-row-basic.html",
+      "ref": "fixtures/flex-row-basic-ref.html",
+      "threshold": 0.005,
+      "note": ""
+    },
+    {
+      "id": "flex-justify-between",
+      "module": "flex",
+      "source": "local",
+      "test": "fixtures/flex-justify-between.html",
+      "ref": "fixtures/flex-justify-between-ref.html",
+      "threshold": 0.005,
+      "note": ""
+    },
+    {
+      "id": "flex-align-center",
+      "module": "flex",
+      "source": "local",
+      "test": "fixtures/flex-align-center.html",
+      "ref": "fixtures/flex-align-center-ref.html",
+      "threshold": 0.005,
+      "note": ""
+    },
+    {
+      "id": "flex-wrap",
+      "module": "flex",
+      "source": "local",
+      "test": "fixtures/flex-wrap.html",
+      "ref": "fixtures/flex-wrap-ref.html",
+      "threshold": 0.005,
+      "note": ""
+    },
+    {
+      "id": "grid-2x2",
+      "module": "grid",
+      "source": "local",
+      "test": "fixtures/grid-2x2.html",
+      "ref": "fixtures/grid-2x2-ref.html",
+      "threshold": 0.005,
+      "note": ""
+    },
+    {
+      "id": "grid-gap",
+      "module": "grid",
+      "source": "local",
+      "test": "fixtures/grid-gap.html",
+      "ref": "fixtures/grid-gap-ref.html",
+      "threshold": 0.005,
+      "note": ""
+    },
+    {
+      "id": "table-fixed",
+      "module": "table",
+      "source": "local",
+      "test": "fixtures/table-fixed.html",
+      "ref": "fixtures/table-fixed-ref.html",
+      "threshold": 0.005,
+      "note": ""
+    },
+    {
+      "id": "float-left",
+      "module": "float",
+      "source": "local",
+      "test": "fixtures/float-left.html",
+      "ref": "fixtures/float-left-ref.html",
+      "threshold": 0.005,
+      "note": ""
+    },
+    {
+      "id": "float-clear",
+      "module": "float",
+      "source": "local",
+      "test": "fixtures/float-clear.html",
+      "ref": "fixtures/float-clear-ref.html",
+      "threshold": 0.005,
+      "note": ""
+    },
+    {
+      "id": "absolute-percent",
+      "module": "position",
+      "source": "local",
+      "test": "fixtures/absolute-percent.html",
+      "ref": "fixtures/absolute-percent-ref.html",
+      "threshold": 0.01,
+      "note": "百分比定位，核对包含块解析"
+    },
+    {
+      "id": "overflow-hidden",
+      "module": "overflow",
+      "source": "local",
+      "test": "fixtures/overflow-hidden.html",
+      "ref": "fixtures/overflow-hidden-ref.html",
+      "threshold": 0.005,
+      "note": ""
+    },
+    {
+      "id": "box-sizing-border-box",
+      "module": "box",
+      "source": "local",
+      "test": "fixtures/box-sizing-border-box.html",
+      "ref": "fixtures/box-sizing-border-box-ref.html",
+      "threshold": 0.01,
+      "note": ""
+    },
+    {
+      "id": "z-index-stacking",
+      "module": "position",
+      "source": "local",
+      "test": "fixtures/z-index-stacking.html",
+      "ref": "fixtures/z-index-stacking-ref.html",
+      "threshold": 0.01,
+      "note": ""
+    },
+    {
+      "id": "negative-margin",
+      "module": "box",
+      "source": "local",
+      "test": "fixtures/negative-margin.html",
+      "ref": "fixtures/negative-margin-ref.html",
+      "threshold": 0.01,
+      "note": ""
+    },
+    {
+      "id": "transform-translate",
+      "module": "transform",
+      "source": "local",
+      "test": "fixtures/transform-translate.html",
+      "ref": "fixtures/transform-translate-ref.html",
+      "threshold": 0.01,
+      "note": "若内核未实现 transform 则应为红"
+    }
+  ]
+}

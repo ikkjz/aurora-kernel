@@ -844,6 +844,14 @@
   function load() {
     if (loading) return loading;
     loading = new Promise(function (resolve) {
+      // 自检可显式关闭 WASM，确保性能报告测到完整 JS 回退，而不是仅布局后端的局部回退。
+      if (global.__AURORA_DISABLE_WASM__ === true) {
+        state.status = 'js-fallback';
+        state.error = 'disabled by host self-test';
+        notify();
+        resolve(state);
+        return;
+      }
       if (typeof WebAssembly !== 'object' || typeof XMLHttpRequest !== 'function') {
         state.status = 'unsupported';
         notify();

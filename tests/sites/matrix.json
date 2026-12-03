@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "note": "P0 为国内网络可达的核心站点；full 复用 macapp/sites.txt 的 100 个站点。expect 为盒数下限，缺省时不判定。",
+  "p0": [
+    { "id": "baidu", "url": "https://www.baidu.com/", "module": "portal" },
+    { "id": "qq", "url": "https://www.qq.com/", "module": "portal" },
+    { "id": "taobao", "url": "https://www.taobao.com/", "module": "ecommerce" },
+    { "id": "jd", "url": "https://www.jd.com/", "module": "ecommerce" },
+    { "id": "zhihu", "url": "https://www.zhihu.com/", "module": "content" },
+    { "id": "bilibili", "url": "https://www.bilibili.com/", "module": "media" },
+    { "id": "douban", "url": "https://www.douban.com/", "module": "content" },
+    { "id": "163", "url": "https://www.163.com/", "module": "news" },
+    { "id": "sina", "url": "https://www.sina.com.cn/", "module": "news" },
+    { "id": "sohu", "url": "https://www.sohu.com/", "module": "news" },
+    { "id": "csdn", "url": "https://www.csdn.net/", "module": "developer" },
+    { "id": "juejin", "url": "https://juejin.cn/", "module": "developer" },
+    { "id": "gitee", "url": "https://gitee.com/", "module": "developer" },
+    { "id": "aliyun", "url": "https://www.aliyun.com/", "module": "developer" },
+    { "id": "xiaomi", "url": "https://www.mi.com/", "module": "product" },
+    { "id": "huawei", "url": "https://www.huawei.com/cn/", "module": "product" },
+    { "id": "cnblogs", "url": "https://www.cnblogs.com/", "module": "developer" },
+    { "id": "example", "url": "https://example.com/", "module": "baseline", "expect": 5 },
+    { "id": "python", "url": "https://www.python.org/", "module": "developer", "expect": 200 },
+    { "id": "wikipedia", "url": "https://zh.wikipedia.org/wiki/Wikipedia:%E9%A6%96%E9%A1%B5", "module": "content", "expect": 200 }
+  ],
+  "fullSource": "macapp/sites.txt"
+}

@@ -1,0 +1,439 @@
+{
+  "version": 1,
+  "source": "wpt.live",
+  "generatedAt": "2026-12-01T14:22:29.808Z",
+  "cases": [
+    {
+      "id": "css--css-flexbox--aspect-ratio-intrinsic-size-007",
+      "module": "flexbox",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-flexbox/aspect-ratio-intrinsic-size-007.html",
+      "ref": "https://wpt.live/css/css-flexbox/aspect-ratio-intrinsic-size-007-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-flexbox"
+    },
+    {
+      "id": "css--css-flexbox--aspect-ratio-intrinsic-size-012",
+      "module": "flexbox",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-flexbox/aspect-ratio-intrinsic-size-012.html",
+      "ref": "https://wpt.live/css/css-flexbox/aspect-ratio-intrinsic-size-012-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-flexbox"
+    },
+    {
+      "id": "css--css-flexbox--aspect-ratio-intrinsic-size-013",
+      "module": "flexbox",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-flexbox/aspect-ratio-intrinsic-size-013.html",
+      "ref": "https://wpt.live/css/css-flexbox/aspect-ratio-intrinsic-size-013-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-flexbox"
+    },
+    {
+      "id": "css--css-flexbox--aspect-ratio-nonreplaced-max-content-contribution-001",
+      "module": "flexbox",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-flexbox/aspect-ratio-nonreplaced-max-content-contribution-001.html",
+      "ref": "https://wpt.live/css/css-flexbox/aspect-ratio-nonreplaced-max-content-contribution-001-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-flexbox"
+    },
+    {
+      "id": "css--css-flexbox--auto-margins-001",
+      "module": "flexbox",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-flexbox/auto-margins-001.html",
+      "ref": "https://wpt.live/css/css-flexbox/auto-margins-001-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-flexbox"
+    },
+    {
+      "id": "css--css-flexbox--checkbox-aspect-ratio-calc-height-in-flex",
+      "module": "flexbox",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-flexbox/checkbox-aspect-ratio-calc-height-in-flex.html",
+      "ref": "https://wpt.live/css/css-flexbox/checkbox-aspect-ratio-calc-height-in-flex-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-flexbox"
+    },
+    {
+      "id": "css--css-flexbox--css-flexbox-height-animation-stretch",
+      "module": "flexbox",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-flexbox/css-flexbox-height-animation-stretch.html",
+      "ref": "https://wpt.live/css/css-flexbox/css-flexbox-height-animation-stretch-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-flexbox"
+    },
+    {
+      "id": "css--css-flexbox--css-flexbox-row",
+      "module": "flexbox",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-flexbox/css-flexbox-row.html",
+      "ref": "https://wpt.live/css/css-flexbox/css-flexbox-row-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-flexbox"
+    },
+    {
+      "id": "css--css-flexbox--css-flexbox-test1",
+      "module": "flexbox",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-flexbox/css-flexbox-test1.html",
+      "ref": "https://wpt.live/css/css-flexbox/css-flexbox-test1-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-flexbox"
+    },
+    {
+      "id": "css--css-flexbox--dynamic-baseline-change",
+      "module": "flexbox",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-flexbox/dynamic-baseline-change.html",
+      "ref": "https://wpt.live/css/css-flexbox/dynamic-baseline-change-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-flexbox"
+    },
+    {
+      "id": "css--css-flexbox--dynamic-bsize-change",
+      "module": "flexbox",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-flexbox/dynamic-bsize-change.html",
+      "ref": "https://wpt.live/css/css-flexbox/dynamic-bsize-change-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-flexbox"
+    },
+    {
+      "id": "css--css-flexbox--dynamic-isize-change-001",
+      "module": "flexbox",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-flexbox/dynamic-isize-change-001.html",
+      "ref": "https://wpt.live/css/css-flexbox/dynamic-isize-change-001-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-flexbox"
+    },
+    {
+      "id": "css--css-grid--anonymous-grid-items-002",
+      "module": "grid",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-grid/anonymous-grid-items-002.html",
+      "ref": "https://wpt.live/css/css-grid/anonymous-grid-items-002-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-grid"
+    },
+    {
+      "id": "css--css-grid--child-border-box-and-max-content-001",
+      "module": "grid",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-grid/child-border-box-and-max-content-001.html",
+      "ref": "https://wpt.live/css/css-grid/child-border-box-and-max-content-001-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-grid"
+    },
+    {
+      "id": "css--css-grid--child-border-box-and-max-content-002",
+      "module": "grid",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-grid/child-border-box-and-max-content-002.html",
+      "ref": "https://wpt.live/css/css-grid/child-border-box-and-max-content-002-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-grid"
+    },
+    {
+      "id": "css--css-grid--firefox-bug-1881495",
+      "module": "grid",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-grid/firefox-bug-1881495.html",
+      "ref": "https://wpt.live/css/css-grid/firefox-bug-1881495-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-grid"
+    },
+    {
+      "id": "css--css-grid--grid-calc-margin",
+      "module": "grid",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-grid/grid-calc-margin.html",
+      "ref": "https://wpt.live/css/css-grid/grid-calc-margin-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-grid"
+    },
+    {
+      "id": "css--css-grid--grid-child-percent-basis-resize-1",
+      "module": "grid",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-grid/grid-child-percent-basis-resize-1.html",
+      "ref": "https://wpt.live/css/css-grid/grid-child-percent-basis-resize-1-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-grid"
+    },
+    {
+      "id": "css--css-grid--grid-container-auto-fill-max-width-percentage-orthogonal-001",
+      "module": "grid",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-grid/grid-container-auto-fill-max-width-percentage-orthogonal-001.html",
+      "ref": "https://wpt.live/css/css-grid/grid-container-auto-fill-max-width-percentage-orthogonal-001-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-grid"
+    },
+    {
+      "id": "css--css-grid--grid-container-auto-fill-max-width-stretch-orthogonal-002",
+      "module": "grid",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-grid/grid-container-auto-fill-max-width-stretch-orthogonal-002.html",
+      "ref": "https://wpt.live/css/css-grid/grid-container-auto-fill-max-width-stretch-orthogonal-002-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-grid"
+    },
+    {
+      "id": "css--css-grid--grid-container-auto-fill-max-width-stretch-orthogonal-003",
+      "module": "grid",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-grid/grid-container-auto-fill-max-width-stretch-orthogonal-003.html",
+      "ref": "https://wpt.live/css/css-grid/grid-container-auto-fill-max-width-stretch-orthogonal-003-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-grid"
+    },
+    {
+      "id": "css--css-grid--grid-container-auto-fill-min-width-stretch-orthogonal-002",
+      "module": "grid",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-grid/grid-container-auto-fill-min-width-stretch-orthogonal-002.html",
+      "ref": "https://wpt.live/css/css-grid/grid-container-auto-fill-min-width-stretch-orthogonal-002-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-grid"
+    },
+    {
+      "id": "css--css-grid--grid-flex-spanning-items-001",
+      "module": "grid",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-grid/grid-flex-spanning-items-001.html",
+      "ref": "https://wpt.live/css/css-grid/grid-flex-spanning-items-001-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-grid"
+    },
+    {
+      "id": "css--css-grid--grid-flexible-track-fractional-flex-factor",
+      "module": "grid",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-grid/grid-flexible-track-fractional-flex-factor.html",
+      "ref": "https://wpt.live/css/css-grid/grid-flexible-track-fractional-flex-factor-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-grid"
+    },
+    {
+      "id": "css--css-tables--abspos-container-change-dynamic-001",
+      "module": "tables",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-tables/abspos-container-change-dynamic-001.html",
+      "ref": "https://wpt.live/css/css-tables/abspos-container-change-dynamic-001-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-tables"
+    },
+    {
+      "id": "css--css-tables--anonymous-table-ws-001",
+      "module": "tables",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-tables/anonymous-table-ws-001.html",
+      "ref": "https://wpt.live/css/css-tables/anonymous-table-ws-001-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-tables"
+    },
+    {
+      "id": "css--css-tables--baseline-vertical",
+      "module": "tables",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-tables/baseline-vertical.html",
+      "ref": "https://wpt.live/css/css-tables/baseline-vertical-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-tables"
+    },
+    {
+      "id": "css--css-tables--border-collapse-dynamic-col-001",
+      "module": "tables",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-tables/border-collapse-dynamic-col-001.html",
+      "ref": "https://wpt.live/css/css-tables/border-collapse-dynamic-col-001-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-tables"
+    },
+    {
+      "id": "css--css-tables--border-collapse-empty-cell",
+      "module": "tables",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-tables/border-collapse-empty-cell.html",
+      "ref": "https://wpt.live/css/css-tables/border-collapse-empty-cell-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-tables"
+    },
+    {
+      "id": "css--css-tables--border-collapse-rowspan-cell",
+      "module": "tables",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-tables/border-collapse-rowspan-cell.html",
+      "ref": "https://wpt.live/css/css-tables/border-collapse-rowspan-cell-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-tables"
+    },
+    {
+      "id": "css--css-tables--border-conflict-resolution",
+      "module": "tables",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-tables/border-conflict-resolution.html",
+      "ref": "https://wpt.live/css/css-tables/border-conflict-resolution-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-tables"
+    },
+    {
+      "id": "css--css-tables--calc-percent-plus-0px-fixed",
+      "module": "tables",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-tables/calc-percent-plus-0px-fixed.html",
+      "ref": "https://wpt.live/css/css-tables/calc-percent-plus-0px-fixed-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-tables"
+    },
+    {
+      "id": "css--css-tables--col-definite-max-size-001",
+      "module": "tables",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-tables/col-definite-max-size-001.html",
+      "ref": "https://wpt.live/css/css-tables/col-definite-max-size-001-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-tables"
+    },
+    {
+      "id": "css--css-tables--col-definite-size-001",
+      "module": "tables",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-tables/col-definite-size-001.html",
+      "ref": "https://wpt.live/css/css-tables/col-definite-size-001-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-tables"
+    },
+    {
+      "id": "css--css-tables--collapsed-border-background-inset-spanning-and-missing-cells",
+      "module": "tables",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-tables/collapsed-border-background-inset-spanning-and-missing-cells.html",
+      "ref": "https://wpt.live/css/css-tables/collapsed-border-background-inset-spanning-and-missing-cells-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-tables"
+    },
+    {
+      "id": "css--css-tables--collapsed-border-color-change-with-compositing",
+      "module": "tables",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-tables/collapsed-border-color-change-with-compositing.html",
+      "ref": "https://wpt.live/css/css-tables/collapsed-border-color-change-with-compositing-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-tables"
+    },
+    {
+      "id": "css--css-position--absolute-pos-box-inside-fixed-pos-box-with-changing-height",
+      "module": "position",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-position/absolute-pos-box-inside-fixed-pos-box-with-changing-height.html",
+      "ref": "https://wpt.live/css/css-position/absolute-pos-box-inside-fixed-pos-box-with-changing-height-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-position"
+    },
+    {
+      "id": "css--css-position--backdrop-inherit-rendered",
+      "module": "position",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-position/backdrop-inherit-rendered.html",
+      "ref": "https://wpt.live/css/css-position/backdrop-inherit-rendered-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-position"
+    },
+    {
+      "id": "css--css-position--block-axis-constraint-changes-for-out-of-flow-box",
+      "module": "position",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-position/block-axis-constraint-changes-for-out-of-flow-box.html",
+      "ref": "https://wpt.live/css/css-position/block-axis-constraint-changes-for-out-of-flow-box-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-position"
+    },
+    {
+      "id": "css--css-position--containing-block-change-button",
+      "module": "position",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-position/containing-block-change-button.html",
+      "ref": "https://wpt.live/css/css-position/containing-block-change-button-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-position"
+    },
+    {
+      "id": "css--css-position--containing-block-change-scrollframe",
+      "module": "position",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-position/containing-block-change-scrollframe.html",
+      "ref": "https://wpt.live/css/css-position/containing-block-change-scrollframe-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-position"
+    },
+    {
+      "id": "css--css-position--fixed-z-index-blend",
+      "module": "position",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-position/fixed-z-index-blend.html",
+      "ref": "https://wpt.live/css/css-position/fixed-z-index-blend-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-position"
+    },
+    {
+      "id": "css--css-position--hypothetical-box-scroll-parent",
+      "module": "position",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-position/hypothetical-box-scroll-parent.html",
+      "ref": "https://wpt.live/css/css-position/hypothetical-box-scroll-parent-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-position"
+    },
+    {
+      "id": "css--css-position--hypothetical-box-scroll-viewport",
+      "module": "position",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-position/hypothetical-box-scroll-viewport.html",
+      "ref": "https://wpt.live/css/css-position/hypothetical-box-scroll-viewport-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-position"
+    },
+    {
+      "id": "css--css-position--hypothetical-dynamic-change-001",
+      "module": "position",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-position/hypothetical-dynamic-change-001.html",
+      "ref": "https://wpt.live/css/css-position/hypothetical-dynamic-change-001-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-position"
+    },
+    {
+      "id": "css--css-position--invalidate-opacity-negative-z-index",
+      "module": "position",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-position/invalidate-opacity-negative-z-index.html",
+      "ref": "https://wpt.live/css/css-position/invalidate-opacity-negative-z-index-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-position"
+    },
+    {
+      "id": "css--css-position--position-absolute-in-inline-005",
+      "module": "position",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-position/position-absolute-in-inline-005.html",
+      "ref": "https://wpt.live/css/css-position/position-absolute-in-inline-005-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-position"
+    },
+    {
+      "id": "css--css-position--position-absolute-in-inline-006",
+      "module": "position",
+      "source": "wpt",
+      "test": "https://wpt.live/css/css-position/position-absolute-in-inline-006.html",
+      "ref": "https://wpt.live/css/css-position/position-absolute-in-inline-006-ref.html",
+      "threshold": 0.005,
+      "note": "wpt.live css/css-position"
+    }
+  ]
+}

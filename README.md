@@ -126,11 +126,12 @@ iOS 当前主要用于外壳与内核链路验证；本轮多标签休眠和内�
 ```bash
 AURORA_SELFTEST=1 \
 AURORA_SELFTEST_URL=https://example.com \
+AURORA_SELFTEST_SELF_ENGINE=1 \
 AURORA_SELFTEST_WAIT=30 \
 ./dist/Aurora.app/Contents/MacOS/Aurora
 ```
 
-可通过 `AURORA_PROBE=/tmp/probe.js` 注入统计脚本，通过 `AURORA_SNAPSHOT=/tmp/shot.png` 保存截图。
+可通过 `AURORA_PROBE=/tmp/probe.js` 注入统计脚本，通过 `AURORA_SNAPSHOT=/tmp/shot.png` 保存截图。内核页就绪轮询默认间隔 1000ms；需要调整时可设置 `AURORA_SELFTEST_POLL_MS`，过低的高频轮询可能干扰沙箱 iframe 导航。
 
 ```js
 (function () {
@@ -150,6 +151,39 @@ AURORA_SELFTEST_WAIT=8 \
 ```
 
 自检会逐页创建标签、报告存活/休眠数量、记录内存，并在结束时唤醒最早标签。可通过 `AURORA_MEMORY_URL` 更换压力页面。
+
+### M5 兼容与质量自检
+
+M5 的四项指标各有独立入口，产物写入 `test-results/`，汇总见 [M5-REPORT.md](M5-REPORT.md)。
+
+```bash
+# WPT 静态 reftest 子集（本地夹具 + wpt.live 上游用例）
+python3 tools/wpt-run.py --app dist/Aurora.app \
+  --manifest tests/wpt/manifest.json \
+  --manifest tests/wpt/manifest.wpt.json \
+  --out test-results/wpt --keep
+
+# 站点矩阵：P0 20 个 + 全量 100 个
+python3 tools/site-matrix.py --app dist/Aurora.app --tier both --out test-results/sites
+
+# 崩溃恢复、熔断与标签级隔离（shared / per-tab 两种进程模式）
+python3 tools/m5-mac-test.py --app dist/Aurora.app \
+  --isolation shared,per-tab --out test-results/m5
+
+# 50 标签内存基线
+python3 tools/m5-memory.py --app dist/Aurora.app --tabs 50 --out test-results/memory
+
+# 聚合为 M5-REPORT.md
+node tools/m5-report.mjs
+```
+
+进程隔离默认沿用 1.3.0 的共享进程池。需要验证单标签故障不影响其他标签时：
+
+```bash
+AURORA_PROCESS_ISOLATION=per-tab ./dist/Aurora.app/Contents/MacOS/Aurora
+```
+
+`per-tab` 模式为每个标签分配独立 `WKProcessPool` 与非持久化数据存储，代价是内存上升，因此不设为默认。页面渲染进程被终止时，外壳会保存地址与滚动位置并重建宿主；同一标签在 60 秒内连续崩溃 3 次即停止自动恢复，改为静态崩溃页。
 
 ### 内存策略调试开关
 

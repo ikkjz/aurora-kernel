@@ -11,9 +11,9 @@
     if (!passed) throw new Error(name + ': ' + JSON.stringify(details));
   }
   async function idle() {
-    try { await e.whenIdle(30000); } catch (err) { /* 超时由后续断言兜底 */ }
+    // 统一走 harness 的有界等待；超时必须进入失败结果，不能吞掉后伪装成页面稳定。
+    await window.__auroraM2WaitForIdle();
     await pause(120);
-    try { await e.whenIdle(30000); } catch (err) { /* 同上 */ }
   }
 
   const isEl = n => n && n.nodeType === 1;
@@ -81,30 +81,40 @@
     const cfg = CONFIG.link;
     if (!cfg) return;
     const wanted = (cfg.text || '').toLowerCase();
-    const anchor = findEl(n => n.tagName === 'a' && /^https?:/i.test(resolveHref(n))
+    const locate = () => findEl(n => n.tagName === 'a' && /^https?:/i.test(resolveHref(n))
       && (!cfg.hrefIncludes || resolveHref(n).includes(cfg.hrefIncludes))
       && (!wanted || textOf(n).toLowerCase().includes(wanted)));
-    check('visible link exists', !!anchor, { text: cfg.text, hrefIncludes: cfg.hrefIncludes });
-    e.scrollIntoView(anchor);
+    check('visible link exists', !!locate(), { text: cfg.text, hrefIncludes: cfg.hrefIncludes });
+    e.scrollIntoView(locate());
     await idle();
+    // 等待期间文档可能被脚本沙箱或迟到样式提交替换，按当前文档重新定位，避免旧引用无布局盒。
+    const anchor = locate();
+    check('link still present after idle', !!anchor, { hrefIncludes: cfg.hrefIncludes });
     const r = rectOf(anchor);
     check('link visible', r && r.w > 0 && r.h > 0 && r.y >= 0 && r.y < e.viewport.height, r);
     const before = e.url;
     await clickRect(r);
     check('link navigated', e.url !== before && e.url.includes(cfg.destinationUrlIncludes), { before: before, after: e.url });
     await AuroraM2Native.shell('back');
+    const backDeadline = performance.now() + 5000;
+    while (performance.now() < backDeadline && e.url !== before) { await pause(80); await idle(); }
+    check('back restores link source', e.url === before, { expected: before, actual: e.url });
     await idle();
   }
 
   async function runSearch() {
     const cfg = CONFIG.form;
-    const input = findEl(n => n.tagName === 'input'
+    const locate = () => findEl(n => n.tagName === 'input'
       && attrs(n).name === cfg.inputName
       && !/^hidden$/i.test(attrs(n).type || ''));
+    const input = locate();
     check('search input exists', !!input, cfg.inputName);
     e.scrollIntoView(input);
     await idle();
-    const r = rectOf(input);
+    // 回退恢复等异步提交可能替换文档，必须用当前文档中的元素做命中与取值。
+    const current = locate();
+    check('search input still present after idle', !!current, cfg.inputName);
+    const r = rectOf(current);
     check('search input visible', r && r.w > 0 && r.h > 0, r);
     await clickRect(r);
     for (let i = 0; i < cfg.value.length; i++) {
@@ -112,12 +122,14 @@
       if (i % 3 === 2) await pause(20);
     }
     await idle();
-    const value = input._value != null ? input._value : (attrs(input).value || '');
+    const typed = locate() || current;
+    const value = typed._value != null ? typed._value : (attrs(typed).value || '');
     check('native text entry', value === cfg.value, { expected: cfg.value, actual: value });
 
-    const navigated = await e.submitForm(input);
+    const beforeSubmit = e.url;
+    await AuroraM2Native.key({ keyCode: 36, characters: '\r' });
     await idle();
-    check('form submitted', navigated !== false, { submitted: navigated });
+    check('form submitted', e.url !== beforeSubmit && e._requestMethod === 'GET', { before: beforeSubmit, after: e.url });
     const url = e.url;
     const urlOk = (CONFIG.destination.urlIncludes || []).every(t => url.includes(t));
     check('search destination url', urlOk, { url: url, expected: CONFIG.destination.urlIncludes });

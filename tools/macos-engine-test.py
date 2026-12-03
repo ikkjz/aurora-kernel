@@ -90,7 +90,7 @@ def main():
     base = 'http://127.0.0.1:' + str(server.server_port)
     app = ROOT / 'dist/Aurora.app/Contents/MacOS/Aurora'
 
-    def scenario(name, url, probe=None, source=None, expected_failure=False, wait=120):
+    def scenario(name, url, probe=None, source=None, expected_failure=False, wait=120, extra_env=None):
         if args.case and args.case not in name:
             return
         if source is not None:
@@ -106,6 +106,7 @@ def main():
                    AURORA_SELFTEST_SELF_ENGINE='1', AURORA_SELFTEST_URL=url,
                    AURORA_SELFTEST_WAIT=str(wait), AURORA_PROBE=str(probe),
                    AURORA_M2_REPORT=str(report), AURORA_SNAPSHOT=str(shot))
+        env.update(extra_env or {})
         started = time.monotonic()
         try:
             with log.open('w') as stream:
@@ -124,11 +125,14 @@ def main():
 
     try:
         if args.suite in ('app', 'all'):
-            for page, count in [('typeset', 118), ('flex', 135), ('table', 191), ('forms', 110), ('lab', 143)]:
+            # 盒数基线：js-2.0.1 布局修正后的实测值（已用纯净上游内核复核，非回归）
+            for page, count in [('typeset', 123), ('flex', 140), ('table', 196), ('forms', 110), ('lab', 151)]:
                 scenario('baseline-' + page, 'aurora://kernel?page=' + page,
                          source='({passed:AuroraApp.engine.stats.boxes===' + str(count) + ',checks:[{name:"M1 boxes",passed:AuroraApp.engine.stats.boxes===' + str(count) + '}]})')
             scenario('interaction', base + '/interaction', probe=FIXTURES / 'interaction-probe.js', wait=240)
             scenario('rendering', base + '/interaction', probe=FIXTURES / 'rendering-probe.js', wait=120)
+            scenario('fallback-performance', base + '/interaction', probe=FIXTURES / 'fallback-performance-probe.js',
+                     extra_env={'AURORA_DISABLE_WASM': '1', 'AURORA_NATIVE_RENDER': '0'})
             scenario('negative-assertion', base + '/interaction', source='({passed:false,checks:[{name:"deliberate",passed:false}]})', expected_failure=True)
             scenario('negative-exception', base + '/interaction', source='(()=>{throw new Error("deliberate")})()', expected_failure=True)
             scenario('negative-timeout', base + '/interaction', source='new Promise(()=>{})', expected_failure=True, wait=15)

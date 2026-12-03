@@ -191,12 +191,15 @@
       this._paintIdleResolvers = [];
       this._active = true;
       this._wheelRAF = null;
+      this._wheelTimer = null;
       this._lastTransitionTick = 0;
       this._paintCount = 0;
 
       this.doc = null;
       this.sheets = [];
       this.layoutResult = null;
+      // 最近一次完整绘制提交的布局：分带绘制期间命中测试以屏幕上已显示的内容为准
+      this._committedLayout = null;
       this.styleResult = null;
       this.source = '';
       this.url = 'about:start';
@@ -258,6 +261,25 @@
       // 标签关闭后置为 true：rAF / 定时器 / 消息回调据此直接返回，避免操作已销毁的画布
       this._destroyed = false;
       this._dormant = false;
+      // M3：原生 QuickJS 页面脚本运行时（默认关闭，不影响 M2 渲染路径）
+      this._pageScriptEnabled = !!(typeof window !== 'undefined' && window.__auroraNativePageScript);
+      this._pageScriptDocId = null;
+      this._pageScriptUrl = '';
+      this._pageScriptSources = [];
+      this._pageScriptSeq = 0;
+      this._pageScriptCallbacks = Object.create(null);
+      // M3-03：内核侧 DOM 桥。页面脚本（QuickJS）经原生同步通道调用 window.__auroraDomBridge.call，
+      // 在 engine.doc 上以不透明整数句柄操作节点；currentDocId 守卫跨文档/失效句柄。
+      this._domBridge = { currentDocId: null, maps: new Map() };
+      if (typeof window !== 'undefined') {
+        const self = this;
+        window.__auroraDomBridge = {
+          call: function (docId, op, args) {
+            const eng = (window.AuroraApp && window.AuroraApp.engine) || self;
+            return eng._domCall(docId, op, args);
+          }
+        };
+      }
       if (typeof window !== 'undefined' && window.addEventListener) {
         const self = this;
         this._messageListener = function (ev) {
@@ -268,6 +290,11 @@
           self.saveOriginValue(self._sandboxOrigin, d.kind, d.key, d.value);
         };
         window.addEventListener('message', this._messageListener);
+        // M3：原生侧通过该全局回调回传 eval / diagnostics 结果
+        window.__auroraPageScriptReply = function (id, payload) {
+          const cb = self._pageScriptCallbacks[id];
+          if (cb) { delete self._pageScriptCallbacks[id]; cb.resolve(payload); }
+        };
       }
 
       // 沙箱内的 fetch 代理回父页面（父页面的 fetch 已被原生桥接管）
@@ -308,6 +335,375 @@
     setJavaScriptEnabled(on) {
       this.jsEnabled = !!on;
       this.log('info', '站点脚本执行：' + (this.jsEnabled ? '已启用' : '已关闭'));
+    }
+
+    /* ---------------- M3 页面脚本运行时 ---------------- */
+
+    _pageScriptPost(action, payload) {
+      if (!this._pageScriptEnabled || this._destroyed) return null;
+      const handler = typeof window !== 'undefined' && window.webkit &&
+        window.webkit.messageHandlers && window.webkit.messageHandlers.auroraPageScript;
+      if (!handler) return null;
+      try { handler.postMessage(Object.assign({ action: action }, payload || {})); }
+      catch (e) { return null; }
+      return true;
+    }
+
+    _pageScriptCall(action, payload, timeoutMs) {
+      return new Promise((resolve) => {
+        if (!this._pageScriptEnabled || this._destroyed) { resolve(null); return; }
+        const id = 'ps' + (++this._pageScriptSeq);
+        const timer = setTimeout(() => {
+          delete this._pageScriptCallbacks[id];
+          resolve(null);
+        }, timeoutMs || 2000);
+        this._pageScriptCallbacks[id] = { resolve: (p) => { clearTimeout(timer); resolve(p); } };
+        if (!this._pageScriptPost(action, Object.assign({ id: id }, payload || {}))) {
+          clearTimeout(timer);
+          delete this._pageScriptCallbacks[id];
+          resolve(null);
+        }
+      });
+    }
+
+    /// 暴露给探针/诊断：查询原生侧 runtime 统计（live/created/released/leaked 与各 runtime 错误分类）
+    pageScriptDiagnostics() {
+      return this._pageScriptCall('diagnostics', {}, 2000);
+    }
+
+    /// 提取原始 HTML 中的内联 <script> 源码；带 src 的外链脚本暂不执行（M3-02 如实披露）。
+    _extractInlineScripts(html) {
+      const out = [];
+      if (!html) return out;
+      const re = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+      let m;
+      while ((m = re.exec(html))) {
+        const attrs = m[1] || '';
+        if (/\bsrc\s*=/.test(attrs)) continue;
+        const src = m[2];
+        if (src && src.trim()) out.push(src);
+      }
+      return out;
+    }
+
+    /// 为当前文档创建 runtime（先释放上一个文档的），并执行本文档的内联脚本。
+    _pageScriptOnDocument(url) {
+      if (!this._pageScriptEnabled) return;
+      if (this._pageScriptDocId) this._pageScriptPost('release', { docId: this._pageScriptDocId });
+      const oldId = this._pageScriptDocId;
+      const newId = 'doc-' + (this._docGen || 0) + '-' + Date.now();
+      this._pageScriptDocId = newId;
+      this._pageScriptUrl = url || '';
+      // DOM 桥切换到新文档：旧文档句柄图在此丢弃，旧句柄随后访问会因 docId 不匹配被拒绝。
+      this._domBridge.currentDocId = newId;
+      if (oldId) this._domBridge.maps.delete(oldId);
+      this._domBridge.maps.delete(newId);
+      this._pageScriptPost('create', { docId: newId, url: this._pageScriptUrl, heapMB: 32 });
+      const sources = this._pageScriptSources;
+      for (let i = 0; i < sources.length; i++) {
+        this._pageScriptPost('eval', { docId: newId, source: sources[i], budgetMs: 100 });
+      }
+    }
+
+    _pageScriptReleaseCurrent() {
+      if (!this._pageScriptEnabled) return;
+      if (this._pageScriptDocId) {
+        this._pageScriptPost('release', { docId: this._pageScriptDocId });
+        this._domBridge.maps.delete(this._pageScriptDocId);
+        this._pageScriptDocId = null;
+      }
+      this._domBridge.currentDocId = null;
+    }
+
+    /* ---------------- M3-03 内核 DOM 桥 ---------------- */
+    // 页面脚本经原生同步通道调用 window.__auroraDomBridge.call(docId, op, args)。
+    // 这里操作 engine.doc，以不透明整数句柄映射节点；变更映射到失效合并，下帧 refresh 重算。
+
+    _domCall(docId, op, args) {
+      const db = this._domBridge;
+      if (db.currentDocId !== docId) {
+        return JSON.stringify({ ok: false, error: 'document not active: ' + docId +
+          ' (current=' + db.currentDocId + ')' });
+      }
+      if (!this.doc) return JSON.stringify({ ok: false, error: 'no document loaded' });
+      const map = this._domMapFor(docId);
+      try {
+        const value = this._domDispatch(map, op, args || {});
+        return JSON.stringify({ ok: true, value: value });
+      } catch (e) {
+        return JSON.stringify({ ok: false, error: String((e && e.message) || e) });
+      }
+    }
+
+    _domMapFor(docId) {
+      let m = this._domBridge.maps.get(docId);
+      if (!m) {
+        m = { handles: new Map(), nodeToHandle: new Map(), next: 0 };
+        this._domBridge.maps.set(docId, m);
+      }
+      return m;
+    }
+
+    _domHandleFor(map, node) {
+      if (node == null) return null;
+      let h = map.nodeToHandle.get(node);
+      if (h == null) {
+        h = ++map.next;
+        map.nodeToHandle.set(node, h);
+        map.handles.set(h, node);
+      }
+      return h;
+    }
+
+    _domNodeFor(map, h) {
+      if (h == null) throw new Error('null handle');
+      const n = map.handles.get(h);
+      if (!n) throw new Error('invalid handle ' + h);
+      return n;
+    }
+
+    /// 前序收集：includeScope 时含 scope 自身；predicate 命中的节点按文档序返回。
+    _domCollect(scope, predicate, includeScope) {
+      const out = [];
+      const stack = [];
+      const kids = (scope && scope.children) || [];
+      for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+      if (includeScope && predicate(scope)) out.push(scope);
+      while (stack.length) {
+        const n = stack.pop();
+        if (predicate(n)) out.push(n);
+        const c = n.children;
+        if (c) for (let i = c.length - 1; i >= 0; i--) stack.push(c[i]);
+      }
+      return out;
+    }
+
+    _domMatches(el, selectorText) {
+      const S = Aurora.Selector;
+      if (!S || !el || el.nodeType !== 1) return false;
+      let list;
+      try { list = S.parseList(selectorText); } catch (e) { return false; }
+      if (!Array.isArray(list)) list = [list];
+      const state = this.state || {};
+      for (let i = 0; i < list.length; i++) {
+        if (list[i] && S.matches(el, list[i], state)) return true;
+      }
+      return false;
+    }
+
+    _domTextContent(node) {
+      if (!node) return '';
+      if (node.nodeType === 3) return node.data || '';
+      if (node.nodeType !== 1 && node.nodeType !== 9 && node.nodeType !== 11) return '';
+      let out = '';
+      const kids = node.children || [];
+      for (let i = 0; i < kids.length; i++) out += this._domTextContent(kids[i]);
+      return out;
+    }
+
+    _domDetach(node) {
+      const p = node && node.parent;
+      if (!p || !p.children) return;
+      const idx = p.children.indexOf(node);
+      if (idx >= 0) p.children.splice(idx, 1);
+      node.parent = null;
+    }
+
+    /// 变更 → 失效合并：M3-03 统一请求 style 级（refresh 重算样式+布局+绘制）以保证正确，
+    /// M3-05 会按结构/属性/文本降级并批量合并。
+    _domMutated(node, kind) {
+      if (this._destroyed) return;
+      const inv = this.invalidation;
+      if (kind === 'structure') inv.bump('structure');
+      inv.bump('style');
+      const el = (node && node.nodeType === 1) ? node : (this.doc && this.doc.body);
+      inv.request('style', el, 'dom-' + kind);
+    }
+
+    _domDispatch(map, op, a) {
+      const H = global.Aurora.HTML;
+      switch (op) {
+        case 'getDocument':
+          return this._domHandleFor(map, this.doc);
+        case 'getDocumentElement':
+          return this._domHandleFor(map, this.doc.documentElement);
+        case 'getBody':
+          return this._domHandleFor(map, this.doc.body);
+        case 'getHead':
+          return this._domHandleFor(map, this.doc.head);
+
+        case 'getElementById': {
+          const id = String(a.id || '');
+          const hit = this._domCollect(this.doc, function (n) {
+            return n.nodeType === 1 && (n.id === id || n.attributes && n.attributes.id === id);
+          }, false)[0];
+          return this._domHandleFor(map, hit || null);
+        }
+
+        case 'querySelector': {
+          const scope = this._domNodeFor(map, a.handle);
+          const hit = this._domCollect(scope, (n) => n.nodeType === 1 && this._domMatches(n, a.selector), false)[0];
+          return this._domHandleFor(map, hit || null);
+        }
+        case 'querySelectorAll': {
+          const scope = this._domNodeFor(map, a.handle);
+          const hits = this._domCollect(scope, (n) => n.nodeType === 1 && this._domMatches(n, a.selector), false);
+          return hits.map((n) => this._domHandleFor(map, n));
+        }
+        case 'getElementsByTagName': {
+          const scope = this._domNodeFor(map, a.handle);
+          const tag = String(a.tag || '').toLowerCase();
+          const hits = this._domCollect(scope, (n) => n.nodeType === 1 && (n.tagName || '').toLowerCase() === tag, false);
+          return hits.map((n) => this._domHandleFor(map, n));
+        }
+
+        case 'getChildNodes': {
+          const n = this._domNodeFor(map, a.handle);
+          return (n.children || []).map((c) => this._domHandleFor(map, c));
+        }
+        case 'getChildElements': {
+          const n = this._domNodeFor(map, a.handle);
+          return (n.children || []).filter((c) => c.nodeType === 1).map((c) => this._domHandleFor(map, c));
+        }
+        case 'getParent': {
+          const n = this._domNodeFor(map, a.handle);
+          return this._domHandleFor(map, n.parent || null);
+        }
+        case 'getFirstChild': {
+          const n = this._domNodeFor(map, a.handle);
+          return this._domHandleFor(map, (n.children && n.children[0]) || null);
+        }
+        case 'getLastChild': {
+          const n = this._domNodeFor(map, a.handle);
+          const c = n.children || [];
+          return this._domHandleFor(map, c.length ? c[c.length - 1] : null);
+        }
+        case 'getNextSibling': {
+          const n = this._domNodeFor(map, a.handle);
+          const p = n.parent;
+          if (!p || !p.children) return null;
+          const idx = p.children.indexOf(n);
+          return this._domHandleFor(map, (idx >= 0 && p.children[idx + 1]) || null);
+        }
+        case 'getPreviousSibling': {
+          const n = this._domNodeFor(map, a.handle);
+          const p = n.parent;
+          if (!p || !p.children) return null;
+          const idx = p.children.indexOf(n);
+          return this._domHandleFor(map, (idx > 0 && p.children[idx - 1]) || null);
+        }
+
+        case 'getProperty': {
+          const n = this._domNodeFor(map, a.handle);
+          switch (a.name) {
+            case 'nodeType': return n.nodeType;
+            case 'nodeName': return n.nodeName || '';
+            case 'tagName': return (n.tagName || '').toUpperCase();
+            case 'data': return n.data || '';
+            default: return null;
+          }
+        }
+        case 'getAttribute': {
+          const n = this._domNodeFor(map, a.handle);
+          if (n.nodeType !== 1) return null;
+          const v = (n.attributes || {})[a.name];
+          return (v == null) ? null : String(v);
+        }
+        case 'setAttribute': {
+          const n = this._domNodeFor(map, a.handle);
+          if (n.nodeType !== 1) throw new Error('setAttribute on non-element');
+          n.attributes = n.attributes || {};
+          n.attributes[a.name] = String(a.value);
+          if (a.name === 'id') n.id = String(a.value);
+          if (a.name === 'class') n.classes = String(a.value).split(/\s+/).filter(Boolean);
+          this._domMutated(n, 'attribute');
+          return true;
+        }
+        case 'removeAttribute': {
+          const n = this._domNodeFor(map, a.handle);
+          if (n.nodeType !== 1) throw new Error('removeAttribute on non-element');
+          if (n.attributes) delete n.attributes[a.name];
+          if (a.name === 'id') n.id = '';
+          if (a.name === 'class') n.classes = [];
+          this._domMutated(n, 'attribute');
+          return true;
+        }
+
+        case 'getTextContent': {
+          const n = this._domNodeFor(map, a.handle);
+          return this._domTextContent(n);
+        }
+        case 'setTextContent': {
+          const n = this._domNodeFor(map, a.handle);
+          if (n.nodeType === 3) {
+            n.data = String(a.data);
+          } else {
+            n.children = [];
+            if (a.data != null && a.data !== '') {
+              const t = H.createText(String(a.data));
+              t.parent = n;
+              n.children.push(t);
+            }
+          }
+          this._domMutated(n, n.nodeType === 3 ? 'text' : 'structure');
+          return true;
+        }
+        case 'setTextData': {
+          const n = this._domNodeFor(map, a.handle);
+          if (n.nodeType !== 3) throw new Error('setTextData on non-text');
+          n.data = String(a.data);
+          this._domMutated(n, 'text');
+          return true;
+        }
+
+        case 'appendChild': {
+          const parent = this._domNodeFor(map, a.parent);
+          const child = this._domNodeFor(map, a.child);
+          this._domDetach(child);
+          child.parent = parent;
+          parent.children = parent.children || [];
+          parent.children.push(child);
+          this._domMutated(parent, 'structure');
+          return true;
+        }
+        case 'insertBefore': {
+          const parent = this._domNodeFor(map, a.parent);
+          const child = this._domNodeFor(map, a.child);
+          const ref = a.ref == null ? null : this._domNodeFor(map, a.ref);
+          this._domDetach(child);
+          child.parent = parent;
+          parent.children = parent.children || [];
+          if (ref == null) {
+            parent.children.push(child);
+          } else {
+            const idx = parent.children.indexOf(ref);
+            if (idx < 0) parent.children.push(child);
+            else parent.children.splice(idx, 0, child);
+          }
+          this._domMutated(parent, 'structure');
+          return true;
+        }
+        case 'removeChild': {
+          const parent = this._domNodeFor(map, a.parent);
+          const child = this._domNodeFor(map, a.child);
+          if (child.parent !== parent) throw new Error('removeChild: child not in parent');
+          this._domDetach(child);
+          this._domMutated(parent, 'structure');
+          return true;
+        }
+
+        case 'createElement': {
+          const el = H.createElement(String(a.tag || 'div').toLowerCase(), {});
+          return this._domHandleFor(map, el);
+        }
+        case 'createTextNode': {
+          const t = H.createText(String(a.data == null ? '' : a.data));
+          return this._domHandleFor(map, t);
+        }
+
+        default:
+          throw new Error('unknown dom op: ' + op);
+      }
     }
 
     /* ---------------- 画布 ---------------- */
@@ -352,9 +748,11 @@
       this._dormant = dormant;
       if (dormant) {
         this.setActive(false);
+        this._pageScriptReleaseCurrent();
         this._suppressRefresh = false;
         this._dlCache = null;
         this.layoutResult = null;
+        this._committedLayout = null;
         this.styleResult = null;
         this.stopCaretBlink();
         if (this._relayoutTimer) clearTimeout(this._relayoutTimer);
@@ -371,6 +769,8 @@
         this.setupCanvas();
         this.setActive(true);
         if (this.doc) {
+          // M3：恢复时重建页面脚本 runtime，从当前文档继续
+          if (this._pageScriptEnabled && !this._pageScriptDocId) this._pageScriptOnDocument(this.url);
           this.refresh();
           this.preloadImages();
         }
@@ -448,6 +848,8 @@
       this._requestHeaders = opts.headers || {};
       const t0 = performance.now();
       const base = /^https?:/i.test(url) ? url : location.href;
+      // M3：从原始 HTML 提取内联脚本，待文档应用后交由原生 QuickJS 执行
+      if (this._pageScriptEnabled) this._pageScriptSources = this._extractInlineScripts(html);
       // 轻量时间线：排查首屏/沙箱耗时的顺序问题（探针可读）
       this._progTrace = [];
       const self0 = this;
@@ -512,6 +914,8 @@
       this.invalidation.cancel(true);
       this.invalidation.bump('structure');
       this.timeline.reset();
+      // 新文档不得沿用旧文档的已提交命中几何
+      this._committedLayout = null;
 
       this.images.forEach(function (image) { image.onload = null; image.onerror = null; });
       this.images = new Map();
@@ -521,6 +925,8 @@
       // 文档代次：渐进渲染时旧文档迟到的样式回调不应写入新文档
       this._docGen = (this._docGen || 0) + 1;
       this.docGen = this._docGen;
+      // M3：非渐进首屏的文档才创建页面脚本 runtime，避免静态首屏与终态各建一个
+      if (this._pageScriptEnabled && !opts.light) this._pageScriptOnDocument(this.url);
       this.cancelProgressivePaint();
       const htmlT0 = performance.now();
       this.doc = global.Aurora.HTML.parse(html);
@@ -534,6 +940,7 @@
       this.sheets = [];
       this._forcedReveal = false;
       this._pendingSheets = 0;
+      this._stalledSheets = 0;
       this.scrollX = 0;
       this.scrollY = 0;
       this.state = { hover: new Set(), focus: null, active: null };
@@ -1262,9 +1669,14 @@
           });
       });
       const pending = jobs.length;
+      const waiting = jobs.map(function () { return true; });
       this._pendingSheets = (this._pendingSheets || 0) + pending;
-      jobs.forEach(function (job) {
-        job.then(function () { if (generation === self.docGen) self._pendingSheets = Math.max(0, (self._pendingSheets || 1) - 1); });
+      jobs.forEach(function (job, index) {
+        job.then(function () {
+          if (generation !== self.docGen || !waiting[index]) return;
+          waiting[index] = false;
+          self._pendingSheets = Math.max(0, (self._pendingSheets || 1) - 1);
+        });
       });
 
       const applied = new Array(slot.length).fill(false);
@@ -1297,6 +1709,15 @@
       if (timer) clearTimeout(timer);
       applyReady();
       if (state === 'timeout') {
+        let stalled = 0;
+        for (let i = 0; i < waiting.length; i++) {
+          if (!waiting[i]) continue;
+          waiting[i] = false;
+          stalled++;
+        }
+        // 总体超时后这些请求不再阻塞 whenIdle；迟到结果仍补应用，且 stalled 数保留在证据中。
+        this._pendingSheets = Math.max(0, (this._pendingSheets || 0) - stalled);
+        this._stalledSheets = (this._stalledSheets || 0) + stalled;
         this.log('warn', '部分外部样式表加载超时，先渲染已有样式');
         Promise.all(jobs).then(function () {
           if (applyReady()) self.scheduleRefresh();
@@ -1336,6 +1757,8 @@
       const img = new Image();
       const self = this;
       const generation = this.docGen;
+      // 原生绘制按原始地址取图（blob URL 加载后即被释放，且不对原生侧开放）
+      img._auroraURL = abs;
       this.images.set(abs, img);
       img.onload = function () {
         if (img._blobUrl) { URL.revokeObjectURL(img._blobUrl); img._blobUrl = null; }
@@ -1830,6 +2253,8 @@
         } else {
           self._paintRAF = null;
           self.stats.paintTotalMs = performance.now() - start;
+          // 全部带绘制完成，这一帧才是屏幕上可见的内容，可用于命中测试
+          self._committedLayout = self.layoutResult;
           self.commitFrame();
           self._finishPaint();
         }
@@ -1865,6 +2290,7 @@
         this.stopCaretBlink();
         if (this._transitionRAF) { cancelAnimationFrame(this._transitionRAF); this._transitionRAF = null; }
         if (this._wheelRAF) { cancelAnimationFrame(this._wheelRAF); this._wheelRAF = null; }
+        if (this._wheelTimer != null) { clearTimeout(this._wheelTimer); this._wheelTimer = null; }
       } else {
         this._suppressRefresh = false;
         if (this.focusElement) this.startCaretBlink();
@@ -2173,18 +2599,27 @@
     }
 
     hitAt(x, y) {
-      // 分带尚未完成时新盒几何与显示像素不一致，暂缓激活而不是命中旧帧。
-      if (!this.layoutResult || this._paintRAF || this._destroyed) return null;
-      return global.Aurora.Layout.hitTest(this.layoutResult.rootBox, x, y, this);
+      if (this._destroyed) return null;
+      // 分带绘制期间新盒几何与显示像素不一致：按最近提交帧命中，避免整次点击被丢弃。
+      // 首次绘制完成前尚无可见帧，仍返回 null。
+      const layout = this._paintRAF ? this._committedLayout : this.layoutResult;
+      if (!layout) return null;
+      return global.Aurora.Layout.hitTest(layout.rootBox, x, y, this);
     }
 
-    handleMouseMove(e) {
-      const pt = this.eventPoint(e), hit = this.hitAt(pt.x, pt.y), el = hit ? hit.element : null;
+    updateHover(el) {
       this._hoverElement = el;
       const hover = new Set();
       for (let node = el; node; node = node.parent) if (node.nodeType === 1) hover.add(node);
       if (!setEquals(hover, this.state.hover)) { this.state.hover = hover; this.scheduleRefresh('hover'); }
       this.updateCursor(el);
+    }
+
+    handleMouseMove(e) {
+      // 分带绘制期间 hitAt 暂无可用结果；这不是移出元素，不能清空 hover 并触发整页重算。
+      if (!this.layoutResult || this._paintRAF || this._destroyed) return;
+      const pt = this.eventPoint(e), hit = this.hitAt(pt.x, pt.y);
+      this.updateHover(hit ? hit.element : null);
     }
 
     updateCursor(el) {
@@ -2215,6 +2650,8 @@
       if (e.button > 1 || !this._active) return;
       this.markInput();
       const pt = this.eventPoint(e), hit = this.hitAt(pt.x, pt.y);
+      // 窗口激活/合成点击可能没有独立 mousemove；按下时同步 hover，避免迟到移动在编辑测量中再触发整页重算。
+      this.updateHover(hit ? hit.element : null);
       this._pressedElement = hit ? this.activationTarget(hit.element) : null;
       if (!hit) return;
       this.state.active = hit.element;
@@ -2528,13 +2965,17 @@
       this._wheelDX = (this._wheelDX || 0) + (e.deltaX || 0) * unitX;
       this._wheelDY = (this._wheelDY || 0) + (e.deltaY || 0) * unitY;
       this._wheelEvent = e;
-      if (this._wheelRAF) return;
-      this._wheelRAF = requestAnimationFrame(() => {
-        this._wheelRAF = null;
+      if (this._wheelRAF != null || this._wheelTimer != null) return;
+      const flushWheel = () => {
+        if (this._wheelRAF != null) { cancelAnimationFrame(this._wheelRAF); this._wheelRAF = null; }
+        if (this._wheelTimer != null) { clearTimeout(this._wheelTimer); this._wheelTimer = null; }
         if (!this._active || this._destroyed) return;
         this.applyWheel(this._wheelEvent, this._wheelDX, this._wheelDY);
         this._wheelDX = this._wheelDY = 0; this._wheelEvent = null;
-      });
+      };
+      this._wheelRAF = requestAnimationFrame(flushWheel);
+      // rAF 在窗口遮挡/后台时可能暂停，滚轮合并用短定时器兜底，避免滚动被吞
+      this._wheelTimer = setTimeout(flushWheel, 16);
     }
 
     applyWheel(e, dx, dy) {
@@ -2606,7 +3047,8 @@
         documentGeneration: this.docGen, frameGeneration: this._frameGeneration,
         versions: Object.assign({}, this.invalidation.versions),
         metrics: Object.assign({}, this.invalidation.counters),
-        inputSamples: this._inputSamples.slice(), loading: this._loading, loadError: this._loadError || null
+        inputSamples: this._inputSamples.slice(), loading: this._loading, loadError: this._loadError || null,
+        stalledSheets: this._stalledSheets || 0
       };
     }
 
@@ -2644,6 +3086,7 @@
         this._sandboxCleanup();
         this._sandboxCleanup = null;
       }
+      this._pageScriptReleaseCurrent();
       if (this._sandboxIframe && this._sandboxIframe.parentNode) {
         this._sandboxIframe.parentNode.removeChild(this._sandboxIframe);
       }
@@ -2654,6 +3097,7 @@
       }
       this.doc = null;
       this.layoutResult = null;
+      this._committedLayout = null;
       this.styleResult = null;
       this.images = new Map();
     }

@@ -12,11 +12,14 @@ struct NativeReplayStats {
     var ops = 0, textRuns = 0, textMismatches = 0, images = 0, missingImages = 0
     var maxTextDelta: CGFloat = 0
     var nextAnimationDelay: Double?
+    /// 宽度不一致的前若干个文字片段（诊断用）
+    var mismatchSamples: [[String: Any]] = []
 
     mutating func merge(_ other: NativeReplayStats) {
         ops += other.ops; textRuns += other.textRuns; textMismatches += other.textMismatches
         images += other.images; missingImages += other.missingImages
         maxTextDelta = max(maxTextDelta, other.maxTextDelta)
+        mismatchSamples += other.mismatchSamples.prefix(max(0, 12 - mismatchSamples.count))
         if let d = other.nextAnimationDelay { nextAnimationDelay = min(nextAnimationDelay ?? d, d) }
     }
 }
@@ -39,6 +42,15 @@ final class NativeCanvasReplayer {
 
     let fonts: NativeFontRegistry
     weak var images: NativeImageProvider?
+
+    /// 整形缓存：同一字体+文本的 CTLine 及度量；滚动重绘时绝大多数命中
+    private struct LineKey: Hashable { let font: NativeFontSpec; let text: String }
+    private struct ShapedLine { let line: CTLine; let width: CGFloat; let ascent: CGFloat; let descent: CGFloat }
+    private var lines: [LineKey: ShapedLine] = [:]
+    private var linesGeneration = -1
+    private(set) var lineCacheHits = 0
+    private(set) var lineCacheMisses = 0
+    static let lineCacheLimit = 8192
     /// JS 与原生测得的文字宽度差超过该阈值记为不一致（仅诊断，不拉伸字形）
     static let textTolerance: CGFloat = 0.75
 
@@ -274,18 +286,41 @@ final class NativeCanvasReplayer {
         return CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attributes))
     }
 
+    private func shape(_ text: String, _ spec: NativeFontSpec) -> ShapedLine {
+        if linesGeneration != fonts.generation {
+            lines.removeAll()
+            linesGeneration = fonts.generation
+        }
+        let key = LineKey(font: spec, text: text)
+        if let hit = lines[key] { lineCacheHits += 1; return hit }
+        lineCacheMisses += 1
+        let line = Self.line(text, font: fonts.font(spec))
+        var ascent: CGFloat = 0, descent: CGFloat = 0, leading: CGFloat = 0
+        let width = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+        let shaped = ShapedLine(line: line, width: width, ascent: ascent, descent: descent)
+        if lines.count >= Self.lineCacheLimit { lines.removeAll(keepingCapacity: true) }
+        lines[key] = shaped
+        return shaped
+    }
+
     private func drawText(_ text: String, at point: CGPoint, expected: CGFloat, state: State, ctx: CGContext,
                           stats: inout NativeReplayStats) {
         guard !text.isEmpty else { return }
-        let font = fonts.font(state.font)
-        let line = Self.line(text, font: font)
-        var ascent: CGFloat = 0, descent: CGFloat = 0, leading: CGFloat = 0
-        let width = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+        let shaped = shape(text, state.font)
+        let line = shaped.line, width = shaped.width, ascent = shaped.ascent, descent = shaped.descent
         stats.textRuns += 1
         if expected > 0 {
             let delta = abs(width - expected)
             stats.maxTextDelta = max(stats.maxTextDelta, delta)
-            if delta > max(Self.textTolerance, expected * 0.01) { stats.textMismatches += 1 }
+            if delta > max(Self.textTolerance, expected * 0.01) {
+                stats.textMismatches += 1
+                if stats.mismatchSamples.count < 12 {
+                    stats.mismatchSamples.append(["text": String(text.prefix(40)), "expected": Double(expected),
+                                                  "native": Double(width), "families": state.font.families,
+                                                  "size": Double(state.font.size), "weight": state.font.weight,
+                                                  "resolved": CTFontCopyFamilyName(fonts.font(state.font)) as String])
+                }
+            }
         }
         let dx: CGFloat
         switch state.align {

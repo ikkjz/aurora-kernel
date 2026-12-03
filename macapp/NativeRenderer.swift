@@ -124,6 +124,7 @@ final class NativePageRenderer: NativeImageProvider {
         var textRuns = 0, textMismatches = 0, maxTextDelta: CGFloat = 0, missingImages = 0, images = 0, lastMissingImages = 0
         var raster: [Double] = [], upload: [Double] = [], presentTimes: [Double] = [], latency: [Double] = [], inputToPresent: [Double] = []
         var lastError = ""
+        var mismatchSamples: [[String: Any]] = []
         mutating func push(_ value: Double, _ keyPath: WritableKeyPath<Metrics, [Double]>) {
             self[keyPath: keyPath].append(value)
             if self[keyPath: keyPath].count > 2000 { self[keyPath: keyPath].removeFirst(self[keyPath: keyPath].count - 2000) }
@@ -248,7 +249,8 @@ final class NativePageRenderer: NativeImageProvider {
             retained = [packet]
         }
         latestFrameLock.lock(); let latest = latestFrameStart; latestFrameLock.unlock()
-        if packet.sequence < latest && !(packet.band?.last ?? true) {
+        // 队列里已有更新的整帧/首带：本包内容会被完全覆盖，跳过光栅以免滚动时积压
+        if packet.sequence < latest {
             metrics.skipped += 1
             return
         }
@@ -281,6 +283,9 @@ final class NativePageRenderer: NativeImageProvider {
         metrics.textRuns += stats.textRuns
         metrics.textMismatches += stats.textMismatches
         metrics.maxTextDelta = max(metrics.maxTextDelta, stats.maxTextDelta)
+        if metrics.mismatchSamples.count < 12 {
+            metrics.mismatchSamples += stats.mismatchSamples.prefix(12 - metrics.mismatchSamples.count)
+        }
         metrics.missingImages += stats.missingImages
         metrics.lastMissingImages = stats.missingImages
         metrics.images += stats.images
@@ -383,6 +388,8 @@ final class NativePageRenderer: NativeImageProvider {
                 "presented": metrics.presented, "dropped": metrics.dropped, "rerenders": metrics.rerenders,
                 "animationTicks": metrics.animationTicks, "textRuns": metrics.textRuns,
                 "textMismatches": metrics.textMismatches, "maxTextDelta": Double(metrics.maxTextDelta),
+                "mismatchSamples": metrics.mismatchSamples,
+                "lineCacheHits": replayer.lineCacheHits, "lineCacheMisses": replayer.lineCacheMisses,
                 "images": metrics.images, "missingImages": metrics.missingImages, "lastMissingImages": metrics.lastMissingImages, "lastError": metrics.lastError,
                 "rasterP50": percentile(metrics.raster, 0.5), "rasterP95": percentile(metrics.raster, 0.95),
                 "uploadP95": percentile(metrics.upload, 0.95),

@@ -76,4 +76,13 @@ test('nested scroll persists and clamps across layout',()=>{
  A.Layout.layout(doc,engine);assert.equal(el._box.scrollY,150);assert.equal(el._box.scrollX,70);
  el.children[0]._style.height='60px';A.Layout.layout(doc,engine);assert.ok(el._box.scrollY<=10);
 });
+test('flex min-content floors freeze and redistribute without CJK overflow',()=>{
+ const {doc}=make('<div id="fit"><div id="a">苹果</div><div id="b">香蕉牛奶</div><div id="c">橙</div></div><div id="row"><div id="fixed">很长的内容很长的内容</div><div id="rest">其余</div></div>',
+  '#fit{display:flex;float:left}#fit>div{width:100%}#row{display:flex;width:400px;clear:both}#fixed{width:100px;flex-shrink:1;white-space:nowrap}#rest{flex:1}');
+ const fit=id(doc,'fit')._box;
+ const total=['a','b','c'].reduce((sum,key)=>sum+id(doc,key)._box.w,0);
+ assert.ok(total<=fit.contentW+0.01,{total,contentW:fit.contentW});
+ assert.equal(Math.round(id(doc,'fixed')._box.contentW),100);
+ assert.equal(Math.round(id(doc,'rest')._box.contentW),300);
+});
 console.log(JSON.stringify({suite:'M2 layout-unit',passed,failed:0,measurement:'deterministic mock; no visual pixel claim'}));

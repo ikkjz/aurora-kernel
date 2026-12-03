@@ -9,6 +9,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 自检输出走管道时关闭缓冲，保证 SELFTEST/PROBE 行及时可见
         setbuf(stdout, nil)
 
+        // M3-01 冒烟自检：只验证原生 QuickJS 宿主，不启动窗口与渲染路径
+        QuickJSSmoke.runIfRequested()
+        // M3-02 页面脚本运行时生命周期自检：不启动窗口，验证 create/release 计数与错误分类
+        PageScriptSelfTest.runIfRequested()
+
         buildMainMenu()
 
         let controller = BrowserWindowController()
@@ -25,6 +30,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if WebViewFactory.isSelfTest {
             controller.startSelfTestIfNeeded()
+        }
+        if WebViewFactory.isM5Test {
+            controller.startM5IfNeeded()
         }
     }
 

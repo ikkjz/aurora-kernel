@@ -295,7 +295,8 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
     @discardableResult
     private func attachWebView(for tab: BrowserTab) -> WKWebView {
         if let existing = tab.webView { return existing }
-        let made = WebViewFactory.make(kind: tab.kind, shellHandler: self, paintHandler: paintBridge)
+        let made = WebViewFactory.make(kind: tab.kind, shellHandler: self, paintHandler: paintBridge,
+                                       isolation: .configured, tabID: tab.id)
         let config = made.0
         let bridge = made.1
 
@@ -368,6 +369,7 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
         guard let index = tabs.firstIndex(where: { $0 === tab }) else { return }
         let wasActive = tab === activeTab
         tab.cleanup()
+        ProcessIsolation.release(tabID: tab.id)
         tab.webView?.removeFromSuperview()
         tabs.remove(at: index)
 
@@ -398,6 +400,56 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
         let runner = SelfTestRunner(controller: self)
         selfTestRunner = runner
         runner.start()
+    }
+
+    // MARK: - M5 崩溃恢复与自检
+
+    /// M5 自检入口，与 SelfTest.swift 解耦（后者由 M4 并行维护）
+    var m5Runner: M5Runner?
+
+    func startM5IfNeeded() {
+        guard WebViewFactory.isM5Test else { return }
+        let runner = M5Runner(controller: self)
+        m5Runner = runner
+        runner.start()
+    }
+
+    /// 退避后重建宿主并从快照恢复。崩溃后的 WKWebView 不能继续导航，
+    /// 否则恢复会卡在已失效的 WebContent 进程上。
+    func recoverTabAfterCrash(_ tab: BrowserTab, snapshot: BrowserTab.CrashSnapshot?, delay: TimeInterval, attempt: Int) {
+        tab.detachForCrashRecovery()?.removeFromSuperview()
+        showToast("页面崩溃，正在自动恢复（第 \(attempt) 次）")
+        let seconds = max(0, delay)
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self, weak tab] in
+            guard let self = self, let tab = tab, self.tabs.contains(where: { $0 === tab }) else { return }
+            _ = self.attachWebView(for: tab)
+            tab.restoreAfterCrash(snapshot)
+            if tab === self.activeTab {
+                tab.webView?.isHidden = false
+                tab.setDormant(false)
+            }
+            self.updateChrome()
+        }
+    }
+
+    /// 达到熔断阈值：不再自动重启，显示静态崩溃页，让用户手动重试。
+    func abandonTabAfterCrash(_ tab: BrowserTab, attempt: Int) {
+        tab.detachForCrashRecovery()?.removeFromSuperview()
+        _ = attachWebView(for: tab)
+        tab.showCrashPage(attempt: attempt)
+        if tab === activeTab {
+            tab.webView?.isHidden = false
+            tab.setDormant(false)
+        }
+        updateChrome()
+        showToast("页面多次崩溃，已停止自动恢复")
+    }
+
+    /// M5 确定性崩溃注入：与真实 webViewWebContentProcessDidTerminate 走同一入口，
+    /// 保证「检测 → 退避 → 恢复 / 熔断」两条路径行为一致。
+    func injectCrash(into tab: BrowserTab) {
+        auroraDebugLog("CRASH_INJECT tab=\(tab.id.uuidString.prefix(8))")
+        tab.handleWebContentProcessTermination(simulated: true)
     }
 
     // MARK: - 导航
