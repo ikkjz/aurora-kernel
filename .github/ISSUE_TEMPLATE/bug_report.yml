@@ -5,8 +5,12 @@ body:
   - type: markdown
     attributes:
       value: |
-        感谢反馈！请尽量填写完整信息，便于复现和定位问题。
-        提交前请先搜索现有 Issues，避免重复反馈。
+        感谢反馈！请按下面步骤填写，便于复现和定位问题：
+        1. 选择问题类型；
+        2. 确认已搜索现有 Issues；
+        3. 填写 Aurora 版本与操作系统；
+        4. 用 Markdown 描述现象、复现步骤和期望结果；
+        5. 附上日志或截图。
 
   - type: dropdown
     id: category
