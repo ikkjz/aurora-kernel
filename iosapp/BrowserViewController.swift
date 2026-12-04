@@ -149,6 +149,10 @@ final class BrowserViewController: UIViewController {
             // 起始页以 file:// 加载，允许页内读取同目录资源（wasm 等）
             config.preferences.setValue(true, forKey: "allowFileAccessFromFileURLs")
             config.userContentController.add(WeakScriptHandler(self), name: "auroraShell")
+            config.userContentController.add(WeakScriptHandler(self), name: "auroraPlatform")
+            config.userContentController.addUserScript(
+                WKUserScript(source: IOSScripts.platformBridge, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+            )
             config.userContentController.addUserScript(
                 WKUserScript(source: IOSScripts.shellBridge, injectionTime: .atDocumentStart, forMainFrameOnly: true)
             )
@@ -555,10 +559,33 @@ extension BrowserViewController: WKUIDelegate {
 extension BrowserViewController: WKScriptMessageHandler {
     func userContentController(_ userContentController: WKUserContentController,
                                didReceive message: WKScriptMessage) {
-        guard message.name == "auroraShell",
-              let body = message.body as? [String: Any],
-              let text = body["text"] as? String else { return }
-        navigate(to: text)
+        let body = message.body as? [String: Any]
+        if message.name == "auroraShell", isTrustedLocalStartFrame(message),
+           let text = body?["text"] as? String {
+            navigate(to: text)
+            return
+        }
+        guard message.name == "auroraPlatform", isTrustedLocalStartFrame(message),
+              let webView = message.webView,
+              let id = body?["id"] as? String,
+              let url = body?["url"] as? String else { return }
+        guard url == IOSScripts.updateDownloadURL, let target = URL(string: IOSScripts.updateDownloadURL) else {
+            resolveExternal(webView: webView, id: id, ok: false, error: "invalid URL")
+            return
+        }
+        UIApplication.shared.open(target, options: [:]) { [weak self] success in
+            self?.resolveExternal(webView: webView, id: id, ok: success)
+        }
+    }
+
+    private func resolveExternal(webView: WKWebView, id: String, ok: Bool, error: String? = nil) {
+        var payload: [String: Any] = ["ok": ok]
+        if let error = error { payload["error"] = error }
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let json = String(data: data, encoding: .utf8) else { return }
+        let escapedID = String(data: (try? JSONSerialization.data(withJSONObject: [id])) ?? Data(), encoding: .utf8) ?? "\"\""
+        let script = "window.__auroraOpenExternalResolve && __auroraOpenExternalResolve(\(escapedID), \(json));"
+        webView.evaluateJavaScript(script, completionHandler: nil)
     }
 }
 

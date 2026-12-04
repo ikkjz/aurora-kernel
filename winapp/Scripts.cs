@@ -1,7 +1,42 @@
+using System.Reflection;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
 namespace Aurora.Windows;
 
 public static class Scripts
 {
+    public const string UpdateDownloadUrl = "https://github.com/ikkjz/aurora-kernel/releases/latest";
+
+    private static string AppVersion
+    {
+        get
+        {
+            var assembly = typeof(Scripts).Assembly;
+            var informational = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+            var candidate = informational?.Split('+')[0] ?? "";
+            var match = Regex.Match(candidate, @"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$");
+            if (match.Success) return match.Value;
+            var version = assembly.GetName().Version;
+            return $"{version?.Major ?? 0}.{version?.Minor ?? 0}.{version?.Build ?? 0}";
+        }
+    }
+
+    /// <summary>仅注入 Aurora 自有页面：实际版本与固定下载页外部打开桥。</summary>
+    public static string PlatformBridge() =>
+        "(function () {if(window.top!==window||location.protocol!=='https:'||location.hostname!=='aurora.local')return;" +
+        "window.__AURORA_APP_VERSION__=" + JsonSerializer.Serialize(AppVersion) + ";" +
+        "window.AuroraPlatform=window.AuroraPlatform||{};" +
+        "var pending={},seq=0;" +
+        "window.__auroraOpenExternalResolve=function(id,payload){var resolve=pending[id];if(!resolve)return;delete pending[id];resolve(payload||{ok:false});};" +
+        "window.AuroraPlatform.openExternal=function(url){" +
+        "return new Promise(function(resolve){" +
+        "if(url!==" + JsonSerializer.Serialize(UpdateDownloadUrl) + "){resolve({ok:false,error:'invalid URL'});return;}" +
+        "var id='e'+(++seq);pending[id]=resolve;" +
+        "try{window.chrome.webview.postMessage({action:'openExternal',id:id,url:String(url)});}" +
+        "catch(e){delete pending[id];resolve({ok:false,error:'bridge unavailable'});}" +
+        "});};})();";
+
     public const string ShellBridge = """
         (function () {
           window.AuroraShell = {

@@ -25,7 +25,16 @@ xcrun swiftc $OPT -target "$TARGET" -sdk "$SDK" \
   -framework UIKit -framework WebKit \
   -o "$APP/Aurora" "$ROOT"/iosapp/*.swift
 
+VERSION="${AURORA_VERSION:-$(node "$ROOT/tools/changelog.mjs" version)}"
+BUILD_VERSION="${VERSION#v}"
+BUILD_VERSION="${BUILD_VERSION%%[-+]*}"
+if ! printf '%s\n' "$BUILD_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+  echo "Invalid Aurora version: $VERSION" >&2
+  exit 1
+fi
 cp "$ROOT/iosapp/Info.plist" "$APP/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_VERSION" "$APP/Info.plist"
 cp "$ROOT/index.html" "$APP/web/"
 cp -R "$ROOT/css" "$ROOT/js" "$APP/web/"
 # 先编译 C++/WASM 内核（无工具链时脚本自行跳过，运行时回退 JS）

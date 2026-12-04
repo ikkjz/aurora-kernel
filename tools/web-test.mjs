@@ -11,7 +11,7 @@ const check = (name, condition, detail = '') => {
 };
 const browser = await puppeteer.launch({
   executablePath: process.env.CHROMIUM || '/usr/bin/chromium',
-  headless: process.env.INSTABOX_HEADLESS !== '1',
+  headless: process.env.INSTABOX_HEADLESS === '1',
   args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu']
 });
 const page = await browser.newPage();
@@ -55,8 +55,8 @@ try {
   await page.goto('http://127.0.0.1:8099/index.html', { waitUntil: 'domcontentloaded' });
   await page.waitForSelector('.shortcut-add');
   await new Promise(r => setTimeout(r, 600));
-  check('default shortcuts', await page.$$eval('.shortcut-item', n => n.length) === 6);
-  check('real favicons rendered', await page.$$eval('.shortcut-link img.favicon', n => n.length) === 6, await page.$eval('#shortcut-grid', n => n.innerHTML));
+  check('default shortcuts', await page.$$eval('.shortcut-item', n => n.length) === 5);
+  check('real favicons rendered', await page.$$eval('.shortcut-link img.favicon', n => n.length) === 5, await page.$eval('#shortcut-grid', n => n.innerHTML));
   check('empty bookmark bar hidden', await page.$eval('#bookmarkbar', n => n.hidden));
 
   await page.evaluate(() => localStorage.setItem('aurora3.recent', JSON.stringify([
@@ -78,13 +78,13 @@ try {
   });
   await page.click('#popover .btn.primary');
   await new Promise(r => setTimeout(r, 150));
-  check('shortcut form saves', await page.evaluate(() => JSON.parse(localStorage.getItem('aurora3.shortcuts') || '[]').length === 7));
+  check('shortcut form saves', await page.evaluate(() => JSON.parse(localStorage.getItem('aurora3.shortcuts') || '[]').length === 6));
   await page.reload({ waitUntil: 'domcontentloaded' });
   await page.waitForSelector('.shortcut-item');
-  check('shortcut add persists', await page.$$eval('.shortcut-item', n => n.length) === 7);
+  check('shortcut add persists', await page.$$eval('.shortcut-item', n => n.length) === 6);
   await page.hover('.shortcut-item:last-of-type');
   await page.click('.shortcut-item:last-of-type .remove-item');
-  check('shortcut delete', await page.$$eval('.shortcut-item', n => n.length) === 6);
+  check('shortcut delete', await page.$$eval('.shortcut-item', n => n.length) === 5);
 
   await page.$eval('#quicknote', n => { n.value = 'persist this note'; n.dispatchEvent(new Event('input', { bubbles: true })); });
   await new Promise(r => setTimeout(r, 550));
@@ -95,15 +95,15 @@ try {
   await page.evaluate(() => { localStorage.removeItem('aurora3.iconFail'); localStorage.removeItem('aurora3.shortcuts'); });
   await page.reload({ waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => document.querySelectorAll('.shortcut-link img.favicon').length === 0);
-  check('favicon 404 letter fallback', await page.$$eval('.shortcut-link .avatar', n => n.length) === 6);
-  check('favicon failure cached', await page.evaluate(() => Object.keys(JSON.parse(localStorage.getItem('aurora3.iconFail') || '{}')).length === 6), await page.evaluate(() => localStorage.getItem('aurora3.iconFail')));
+  check('favicon 404 letter fallback', await page.$$eval('.shortcut-link .avatar', n => n.length) === 5);
+  check('favicon failure cached', await page.evaluate(() => Object.keys(JSON.parse(localStorage.getItem('aurora3.iconFail') || '{}')).length === 5), await page.evaluate(() => localStorage.getItem('aurora3.iconFail')));
 
   faviconMode = 'timeout';
   await page.evaluate(() => localStorage.removeItem('aurora3.iconFail'));
   await page.reload({ waitUntil: 'domcontentloaded' });
-  await page.waitForFunction(() => document.querySelectorAll('.shortcut-link .avatar').length === 6, { timeout: 8000 });
-  check('favicon timeout letter fallback', await page.$$eval('.shortcut-link .avatar', n => n.length) === 6);
-  check('favicon timeout cached', await page.evaluate(() => Object.keys(JSON.parse(localStorage.getItem('aurora3.iconFail') || '{}')).length === 6));
+  await page.waitForFunction(() => document.querySelectorAll('.shortcut-link .avatar').length === 5, { timeout: 8000 });
+  check('favicon timeout letter fallback', await page.$$eval('.shortcut-link .avatar', n => n.length) === 5);
+  check('favicon timeout cached', await page.evaluate(() => Object.keys(JSON.parse(localStorage.getItem('aurora3.iconFail') || '{}')).length === 5));
 
   await page.evaluate(() => AuroraApp.openBuiltIn('typeset'));
   try {

@@ -7,7 +7,16 @@ APP="$ROOT/dist/Aurora.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/web"
 
+VERSION="${AURORA_VERSION:-$(node "$ROOT/tools/changelog.mjs" version)}"
+BUILD_VERSION="${VERSION#v}"
+BUILD_VERSION="${BUILD_VERSION%%[-+]*}"
+if ! printf '%s\n' "$BUILD_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+  echo "Invalid Aurora version: $VERSION" >&2
+  exit 1
+fi
 cp "$ROOT/macapp/Info.plist" "$APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_VERSION" "$APP/Contents/Info.plist"
 if [ -f "$ROOT/macapp/Aurora.icns" ]; then
   cp "$ROOT/macapp/Aurora.icns" "$APP/Contents/Resources/Aurora.icns"
 fi

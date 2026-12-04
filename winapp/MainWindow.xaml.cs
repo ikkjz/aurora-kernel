@@ -447,6 +447,14 @@ public partial class MainWindow : Window
         ScheduleSessionSave();
     }
 
+    /// Web 起始页选择主题后同步外壳，避免原生标签栏与页面配色不一致。
+    public void ApplyWebTheme(string? theme)
+    {
+        ThemeManager.Apply(ThemeManager.IsDarkForTheme(theme));
+        UpdateThemeMenuItem();
+        ScheduleSessionSave();
+    }
+
     /// 主题切换后同步所有标签页：网站走 prefers-color-scheme 模拟，Aurora 自有页面联动换肤。
     private async Task SyncTabsThemeAsync(bool dark)
     {

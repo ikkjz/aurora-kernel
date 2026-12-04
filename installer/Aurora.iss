@@ -1,5 +1,5 @@
 #ifndef MyVersion
-#define MyVersion "1.1.0"
+#define MyVersion "1.4.0-pre"
 #endif
 #define AppName "Aurora"
 #define AppPublisher "Aurora Kernel"
@@ -23,6 +23,9 @@ UninstallDisplayIcon={app}\Aurora.ico
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+WizardSmallImageFile=..\assets\aurora-logo.png
+WizardImageFile=..\assets\aurora-wizard.png
+WizardImageBackColor=#10142F
 
 [Languages]
 Name: "chinesesimplified"; MessagesFile: "languages\ChineseSimplified.isl"
@@ -33,6 +36,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [Files]
 Source: "..\dist\windows-x64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\dist\windows-x64\MicrosoftEdgeWebview2Setup.exe"; DestDir: "{tmp}"; Flags: onlyifdoesntexist
+Source: "..\installer\languages\LICENSE-ChineseSimplified.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"

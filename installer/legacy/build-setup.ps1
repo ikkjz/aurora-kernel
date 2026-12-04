@@ -1,8 +1,10 @@
+# DEPRECATED / 已废弃：仅作为历史实现归档，不再用于构建或发布。
+# 当前 Windows 正式安装器仅使用 Inno Setup（installer/Aurora.iss）。
 # Build Aurora-Setup.exe:
 # 1) convert logo png to .ico, inject logo + embedded app zip into template
 # 2) compile with ps2exe (no console, require admin, custom icon)
 $ErrorActionPreference = 'Stop'
-$root = Split-Path $PSScriptRoot -Parent
+$root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 
 # --- logo.png -> aurora.ico (256x256 PNG-in-ICO, Vista+ compatible) ---
 Add-Type -AssemblyName System.Drawing

@@ -17,6 +17,4 @@ obj/
 TestResults/
 test-results/
 __pycache__/
-
-installer/Aurora-Setup.ps1
-installer/aurora.ico
+.mimosa/

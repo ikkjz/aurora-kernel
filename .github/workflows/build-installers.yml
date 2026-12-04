@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -27,15 +28,15 @@ jobs:
         with:
           dotnet-version: 8.0.x
 
-      - name: Read version from CHANGELOG
+      - name: Read version from changelog
         id: version
         shell: pwsh
         run: |
           $version = (node tools/changelog.mjs version).Trim()
           if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($version)) {
-            throw "Unable to read a version from CHANGELOG.md"
+            throw "Unable to read a version from changelog/changelog.md"
           }
-          $numericVersion = ($version -split '-', 2)[0]
+          $numericVersion = ($version -split '[-+]', 2)[0]
           if ($numericVersion -notmatch '^\d+\.\d+\.\d+$') {
             throw "Unsupported assembly version: $version"
           }
@@ -52,6 +53,12 @@ jobs:
               exit $LASTEXITCODE
             }
           }
+
+      - name: Check version sources
+        run: node tools/version.mjs --check
+
+      - name: Test update and version logic
+        run: node --test tools/update.test.mjs tools/version.test.mjs
 
       - name: Test Windows application
         run: dotnet test winapp.tests/Aurora.Windows.Tests.csproj -c Release
@@ -106,11 +113,21 @@ jobs:
             "dist/windows-x64/Aurora.exe",
             "dist/windows-x64/web/index.html",
             "dist/windows-x64/web/js/engine.js",
+            "dist/windows-x64/web/js/update.js",
+            "dist/windows-x64/web/js/version.js",
             "dist/windows-x64/web/assets/aurora-logo.png"
           )
           foreach ($file in $required) {
             if (-not (Test-Path $file)) {
               throw "Missing build output: $file"
+            }
+          }
+          $jsRoot = (Resolve-Path "js").Path
+          Get-ChildItem -Path js -Recurse -Filter *.js -File | ForEach-Object {
+            $relative = $_.FullName.Substring($jsRoot.Length + 1)
+            $published = Join-Path "dist/windows-x64/web/js" $relative
+            if (-not (Test-Path $published)) {
+              throw "Missing published JavaScript: $published"
             }
           }
 
@@ -160,8 +177,25 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Read version from changelog
+        id: version
+        run: |
+          version="$(node tools/changelog.mjs version)"
+          if [ -z "$version" ]; then
+            echo "Unable to read a version from changelog/changelog.md" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
       - name: Build macOS application
-        run: bash macapp/build.sh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: AURORA_VERSION="$VERSION" bash macapp/build.sh
 
       - name: Build macOS disk image
         run: hdiutil create -volname "Aurora" -srcfolder "dist/Aurora.app" -ov -format UDZO "dist/Aurora-macos.dmg"

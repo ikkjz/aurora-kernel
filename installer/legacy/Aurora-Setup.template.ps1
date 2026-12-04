@@ -1,3 +1,5 @@
+# DEPRECATED / 已废弃：仅作为历史实现归档，不再用于构建或发布。
+# 当前 Windows 正式安装器仅使用 Inno Setup（installer/Aurora.iss）。
 # Aurora 安装向导
 # 无需预装 .NET：自动测速选择最快线路下载 .NET 8 桌面运行时，
 # 并部署内置的 Aurora 应用包，创建快捷方式后自动启动。

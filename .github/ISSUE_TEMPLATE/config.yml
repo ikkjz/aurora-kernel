@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 项目说明与构建文档
+    url: https://github.com/ikkjz/aurora-kernel#readme
+    about: 安装、构建、内核说明与常见问题

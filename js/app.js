@@ -2,16 +2,6 @@
 (function (global) {
   'use strict';
 
-  /* ---------- 外壳主题联动 ----------
-     WPF 宿主在文档创建前注入 __AURORA_SHELL_THEME__（初始值），
-     切换主题时调用 AuroraSetTheme 即时生效。 */
-  global.AuroraSetTheme = function (t) {
-    document.documentElement.dataset.theme = (t === 'dark') ? 'dark' : 'light';
-  };
-  if (global.__AURORA_SHELL_THEME__) {
-    global.AuroraSetTheme(global.__AURORA_SHELL_THEME__);
-  }
-
   const $ = function (id) { return document.getElementById(id); };
 
   const STORAGE = {
@@ -25,6 +15,88 @@
       try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { /* ignore */ }
     }
   };
+
+  /* ---------- 主题系统 ----------
+     用户偏好：system / light / dark / glass-light / glass-dark / aurora。
+     外壳（WPF、macOS）在文档创建前注入 __AURORA_SHELL_THEME__，切换外观时
+     调用 AuroraSetTheme；这两者只作为「跟随系统」的解析来源，用户显式选择的
+     主题不会被外壳覆盖。 */
+  const THEME_KEY = 'aurora3.theme';
+  const THEMES = {
+    system: '跟随系统',
+    light: '浅色',
+    dark: '深色',
+    'glass-light': '液态玻璃 · 亮',
+    'glass-dark': '液态玻璃 · 暗',
+    aurora: '极光'
+  };
+  let themePref = 'system';
+  let shellPalette = null;
+
+  function systemPrefersDark() {
+    try {
+      return !!(global.matchMedia && global.matchMedia('(prefers-color-scheme: dark)').matches);
+    } catch (e) { return false; }
+  }
+
+  function resolveTheme(pref) {
+    if (pref === 'system') return shellPalette || (systemPrefersDark() ? 'dark' : 'light');
+    return THEMES[pref] ? pref : 'light';
+  }
+
+  function applyTheme(persist) {
+    const root = document.documentElement;
+    root.dataset.theme = resolveTheme(themePref);
+    root.dataset.themePref = themePref;
+    if (persist) STORAGE.set(THEME_KEY, themePref);
+  }
+
+  function setThemePref(pref, persist) {
+    themePref = THEMES[pref] ? pref : 'system';
+    applyTheme(persist !== false);
+    notifyShellTheme(themePref);
+    return themePref;
+  }
+
+  /* Windows 外壳：显式主题同步原生标签栏深浅色；系统主题交给外壳自身设置。 */
+  function notifyShellTheme(pref) {
+    try {
+      if (pref && global.chrome && global.chrome.webview && global.chrome.webview.postMessage) {
+        global.chrome.webview.postMessage({ action: 'theme', theme: pref });
+      }
+    } catch (e) { /* 非 Windows 外壳时忽略 */ }
+  }
+
+  global.AuroraSetTheme = function (t) {
+    shellPalette = t === 'dark' ? 'dark' : (t === 'light' ? 'light' : null);
+    if (themePref === 'system') applyTheme(false);
+  };
+  global.AuroraTheme = {
+    get: function () { return themePref; },
+    set: function (pref) { return setThemePref(pref, true); },
+    options: function () {
+      return Object.keys(THEMES).map(function (key) { return { key: key, label: THEMES[key] }; });
+    }
+  };
+
+  (function initTheme() {
+    const stored = STORAGE.get(THEME_KEY, 'system');
+    themePref = THEMES[stored] ? stored : 'system';
+    const shell = global.__AURORA_SHELL_THEME__;
+    if (shell === 'dark' || shell === 'light') shellPalette = shell;
+    applyTheme(false);
+    if (themePref !== 'system') notifyShellTheme(themePref);
+    try {
+      const mq = global.matchMedia && global.matchMedia('(prefers-color-scheme: dark)');
+      if (mq) {
+        const onChange = function () {
+          if (themePref === 'system') applyTheme(false);
+        };
+        if (mq.addEventListener) mq.addEventListener('change', onChange);
+        else if (mq.addListener) mq.addListener(onChange);
+      }
+    } catch (e) { /* 无 matchMedia 时保持当前主题 */ }
+  })();
 
   const DEFAULT_SETTINGS = { searchEngine: 'baidu', hiddenIcons: [], adblock: false, geoMode: 'auto', geoCity: null };
 
@@ -105,6 +177,10 @@
     logsLen: 0,
     progressTimer: null,
     pop: null,
+    modal: null,
+    updateService: null,
+    updateAvailable: false,
+    updateChecking: false,
     chat: [],
     downloads: []
   };
@@ -216,6 +292,10 @@
         state.quicknote = STORAGE.get('aurora3.quicknote', '');
         const note = $('quicknote');
         if (note && note.value !== state.quicknote) note.value = state.quicknote;
+      } else if (e.key === 'aurora3.theme') {
+        const next = STORAGE.get('aurora3.theme', 'system');
+        themePref = THEMES[next] ? next : 'system';
+        applyTheme(false);
       }
     });
   }
@@ -352,6 +432,7 @@
     bindToolbar();
     bindTools();
     bindHome();
+    bindChromeGlass();
     bindDevTools();
     bindPopoverDismiss();
     applyViewport();
@@ -364,6 +445,7 @@
     renderBell();
     loadRemoteBits();
     initWeather();
+    initUpdates();
 
     const postRestore = global.__auroraPostRestoreURL || (new URLSearchParams(location.search).get('auroraRestoreMethod') === 'POST' && readInitialExternalURL());
     const externalURL = readInitialExternalURL();
@@ -943,6 +1025,20 @@
     if (homeBtn) homeBtn.addEventListener('click', function () { openSettings(homeBtn); });
   }
 
+  /* 液态玻璃：起始页滚动时加深外壳模糊与阴影，形成动态折射层次 */
+  function bindChromeGlass() {
+    const home = $('home');
+    if (!home) return;
+    let raf = 0;
+    home.addEventListener('scroll', function () {
+      if (raf) return;
+      raf = requestAnimationFrame(function () {
+        raf = 0;
+        document.body.classList.toggle('is-scrolled', home.scrollTop > 6);
+      });
+    }, { passive: true });
+  }
+
   function searchWith(query) {
     const engine = SEARCH_ENGINES[state.settings.searchEngine] || SEARCH_ENGINES.baidu;
     navigate(engine.url + encodeURIComponent(query));
@@ -1175,6 +1271,270 @@
     } catch (e) { /* ignore */ }
   }
 
+  /* ---------------- 关于与更新 ---------------- */
+
+  function appVersionText() {
+    const raw = global.__AURORA_APP_VERSION__;
+    const parsed = global.AuroraUpdate && global.AuroraUpdate.parseVersion(raw);
+    return parsed ? parsed.version : String(raw || '0.0.0');
+  }
+
+  function initUpdates() {
+    const api = global.AuroraUpdate;
+    if (!api || !api.createUpdateService) return;
+    try {
+      state.updateService = api.createUpdateService({ localVersion: appVersionText() });
+    } catch (e) { return; }
+    // 启动检查异步执行，不阻塞首页首帧。
+    setTimeout(function () {
+      state.updateService.check({ manual: false }).then(function (result) {
+        state.updateAvailable = !!result.available;
+        if (state.modal && state.modal.kind === 'about') refreshAboutStatus(result);
+        if (result.available && !state.updateService.wasNotified(result.version)) showUpdateDialog(result);
+      }, function () { /* 自动检查失败完全静默，并保留上次成功缓存 */ });
+    }, 0);
+  }
+
+  function cachedUpdateResult() {
+    if (!state.updateService) return { available: state.updateAvailable, localVersion: appVersionText() };
+    const cached = state.updateService.getCached();
+    if (!cached) return { available: state.updateAvailable, localVersion: appVersionText() };
+    return {
+      available: global.AuroraUpdate.compareVersions(cached.version, appVersionText()) > 0,
+      version: cached.version,
+      localVersion: appVersionText(),
+      checkedAt: cached.checkedAt,
+      cached: true
+    };
+  }
+
+  function updateErrorText(error) {
+    const code = error && error.code;
+    if (code === 'timeout') return '检查超时，请稍后重试';
+    if (code === 'network') return '网络连接失败，请稍后重试';
+    if (code === 'http_404') return '未找到最新 Release';
+    if (code === 'http_403' || code === 'http_429') return 'GitHub 请求受限，请稍后重试';
+    if (code === 'invalid_json' || code === 'invalid_response' || code === 'invalid_version') return '更新信息格式异常';
+    return '检查失败，请稍后重试';
+  }
+
+  function refreshAboutStatus(result, error, throttled) {
+    const status = $('about-update-status');
+    if (!status) return;
+    status.classList.remove('error', 'success');
+    if (error) {
+      status.textContent = updateErrorText(error);
+      status.classList.add('error');
+      return;
+    }
+    if (throttled) {
+      status.textContent = '检查过于频繁，请稍后再试';
+      status.classList.add('error');
+      return;
+    }
+    const current = result || cachedUpdateResult();
+    if (current.available) {
+      status.textContent = '有新版本可用：' + current.version;
+      status.classList.add('success');
+    } else if (current.ignored) {
+      status.textContent = '最新 Release 不是稳定版本';
+    } else if (current.cached) {
+      status.textContent = '已是最新版本（最近检查：' + new Date(current.checkedAt).toLocaleString() + '）';
+    } else {
+      status.textContent = '已是最新版本';
+    }
+    const action = $('about-update-action');
+    if (action) action.hidden = !current.available;
+    const button = $('about-update-now');
+    if (button && current.available) button.textContent = '立即更新';
+  }
+
+  function checkForUpdates(manual) {
+    if (!state.updateService) {
+      refreshAboutStatus(null, { code: 'unavailable' });
+      return;
+    }
+    if (state.updateChecking) return;
+    state.updateChecking = true;
+    const button = $('about-check-update');
+    if (button) { button.disabled = true; button.textContent = '检查中…'; }
+    const status = $('about-update-status');
+    if (status) { status.textContent = '正在检查更新…'; status.classList.remove('error', 'success'); }
+    state.updateService.check({ manual: !!manual }).then(function (result) {
+      state.updateAvailable = !!result.available;
+      refreshAboutStatus(result, null, result.throttled);
+    }, function (error) {
+      // 只有关于页手动检查展示错误；自动检查不会进入这里。
+      refreshAboutStatus(null, error);
+    }).finally(function () {
+      state.updateChecking = false;
+      const current = $('about-check-update');
+      if (current) { current.disabled = false; current.textContent = '检查更新'; }
+    });
+  }
+
+  function openDownloadPage() {
+    const api = global.AuroraUpdate;
+    const url = api ? api.DOWNLOAD_URL : 'https://github.com/ikkjz/aurora-kernel/releases/latest';
+    if (!api || !api.isAllowedDownloadUrl(url)) return Promise.resolve({ ok: false, error: 'invalid download URL' });
+    if (global.AuroraPlatform && typeof global.AuroraPlatform.openExternal === 'function') {
+      return Promise.resolve().then(function () {
+        return global.AuroraPlatform.openExternal(url);
+      }).then(function (result) {
+        return result || { ok: true };
+      });
+    }
+    try {
+      const link = document.createElement('a');
+      link.href = url;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      return Promise.resolve({ ok: true });
+    } catch (e) {
+      return Promise.resolve({ ok: false, error: String(e.message || e) });
+    }
+  }
+
+  function requestUpdate() {
+    openDownloadPage().then(function (result) {
+      if (!result || result.ok === false) toast('无法打开下载页面，请稍后重试');
+    }, function () { toast('无法打开下载页面，请稍后重试'); });
+  }
+
+  function openModal(kind, dialog, initialFocus, onClose) {
+    if (state.modal) closeModal(false);
+    const previousFocus = document.activeElement;
+    const backdrop = el('div', 'modal-backdrop');
+    backdrop.hidden = false;
+    backdrop.appendChild(dialog);
+    document.body.appendChild(backdrop);
+    state.modal = { kind: kind, node: backdrop, dialog: dialog, previousFocus: previousFocus, onClose: onClose };
+    backdrop.addEventListener('mousedown', function (e) {
+      if (e.target === backdrop) closeModal();
+    });
+    (initialFocus || dialog).focus();
+  }
+
+  function closeModal(restoreFocus) {
+    const modal = state.modal;
+    if (!modal) return;
+    state.modal = null;
+    modal.node.remove();
+    if (restoreFocus !== false && modal.previousFocus && modal.previousFocus.isConnected) modal.previousFocus.focus();
+    if (modal.onClose) modal.onClose();
+  }
+
+  function modalCloseButton(label) {
+    const button = el('button', 'modal-close', '×');
+    button.type = 'button';
+    button.title = label || '关闭';
+    button.setAttribute('aria-label', label || '关闭');
+    button.addEventListener('click', function () { closeModal(); });
+    return button;
+  }
+
+  function openAbout() {
+    if (state.modal && state.modal.kind === 'about') return;
+    const dialog = el('section', 'aurora-modal about-modal');
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('aria-modal', 'true');
+    dialog.setAttribute('aria-labelledby', 'about-title');
+    dialog.tabIndex = -1;
+    const header = el('div', 'modal-head');
+    const titleWrap = el('div');
+    titleWrap.appendChild(el('h2', 'modal-title', 'Aurora'));
+    titleWrap.id = 'about-title';
+    titleWrap.appendChild(el('div', 'modal-subtitle', '关于 Aurora'));
+    header.appendChild(titleWrap);
+    const close = modalCloseButton();
+    header.appendChild(close);
+    dialog.appendChild(header);
+
+    const body = el('div', 'modal-body');
+    const brand = el('div', 'about-brand');
+    const logo = el('img');
+    logo.src = 'assets/aurora-logo.png';
+    logo.alt = 'Aurora';
+    brand.appendChild(logo);
+    const brandText = el('div');
+    brandText.appendChild(el('div', 'about-name', 'Aurora 内核'));
+    brandText.appendChild(el('div', 'about-tagline', '自研浏览器引擎'));
+    brand.appendChild(brandText);
+    body.appendChild(brand);
+
+    const versionRow = el('div', 'about-row');
+    versionRow.appendChild(el('span', 'about-label', '当前版本'));
+    versionRow.appendChild(el('strong', 'about-value', appVersionText()));
+    body.appendChild(versionRow);
+    const statusRow = el('div', 'about-row update-status-row');
+    statusRow.appendChild(el('span', 'about-label', '更新状态'));
+    const status = el('span', 'about-update-status');
+    status.id = 'about-update-status';
+    status.setAttribute('role', 'status');
+    status.setAttribute('aria-live', 'polite');
+    statusRow.appendChild(status);
+    body.appendChild(statusRow);
+
+    const action = el('div', 'about-update-action');
+    action.id = 'about-update-action';
+    action.hidden = true;
+    const updateNow = el('button', 'btn primary', '立即更新');
+    updateNow.type = 'button';
+    updateNow.id = 'about-update-now';
+    updateNow.addEventListener('click', requestUpdate);
+    action.appendChild(updateNow);
+    body.appendChild(action);
+
+    const controls = el('div', 'modal-actions');
+    const check = el('button', 'btn', '检查更新');
+    check.type = 'button';
+    check.id = 'about-check-update';
+    check.addEventListener('click', function () { checkForUpdates(true); });
+    controls.appendChild(check);
+    const done = el('button', 'btn primary', '完成');
+    done.type = 'button';
+    done.addEventListener('click', function () { closeModal(); });
+    controls.appendChild(done);
+    body.appendChild(controls);
+    body.appendChild(el('p', 'about-note', '更新信息来自 GitHub 最新稳定 Release。Aurora 不会自动下载或执行安装程序。'));
+    dialog.appendChild(body);
+    openModal('about', dialog, close);
+    refreshAboutStatus();
+  }
+
+  function showUpdateDialog(result) {
+    if (!result || !result.available) return;
+    if (state.updateService) state.updateService.markNotified(result.version);
+    const dialog = el('section', 'aurora-modal update-modal');
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('aria-modal', 'true');
+    dialog.setAttribute('aria-labelledby', 'update-title');
+    dialog.tabIndex = -1;
+    const close = modalCloseButton();
+    dialog.appendChild(close);
+    const badge = el('span', 'update-badge', '更新可用');
+    dialog.appendChild(badge);
+    const title = el('h2', 'modal-title', 'Aurora 有新版本');
+    title.id = 'update-title';
+    dialog.appendChild(title);
+    dialog.appendChild(el('p', 'update-copy', '当前版本 ' + appVersionText() + '，最新版本 ' + result.version + '。'));
+    const primary = el('button', 'btn primary', '立即更新');
+    primary.type = 'button';
+    primary.addEventListener('click', requestUpdate);
+    const later = el('button', 'btn', '稍后再说');
+    later.type = 'button';
+    later.addEventListener('click', function () { closeModal(); });
+    const actions = el('div', 'modal-actions');
+    actions.appendChild(primary);
+    actions.appendChild(later);
+    dialog.appendChild(actions);
+    dialog.appendChild(el('p', 'about-note', '点击“立即更新”将在系统默认浏览器中打开下载页面。'));
+    openModal('update', dialog, primary);
+  }
+
   /* ---------------- 浮层 ---------------- */
 
   function closePopover() {
@@ -1245,6 +1605,27 @@
   function openSettings(anchor) {
     togglePopover(anchor, 'settings', function (pop) {
       pop.appendChild(el('div', 'pop-title', '设置'));
+
+      const themeRow = el('div', 'pop-row');
+      const themeInfo = el('div');
+      themeInfo.appendChild(el('div', 'k', '外观主题'));
+      themeInfo.appendChild(el('div', 'sub', '液态玻璃、极光与系统跟随'));
+      const themeSel = el('select', 'sel');
+      Object.keys(THEMES).forEach(function (key) {
+        const opt = el('option', null, THEMES[key]);
+        opt.value = key;
+        if (themePref === key) opt.selected = true;
+        themeSel.appendChild(opt);
+      });
+      themeSel.addEventListener('change', function () {
+        setThemePref(this.value, true);
+        toast('主题已切换为 ' + THEMES[this.value]);
+      });
+      themeRow.appendChild(themeInfo);
+      themeRow.appendChild(themeSel);
+      pop.appendChild(themeRow);
+
+      pop.appendChild(el('div', 'pop-sep'));
 
       const engineRow = el('div', 'pop-row');
       const engineInfo = el('div');
@@ -1430,7 +1811,7 @@
         ['历史记录', function () { toast('已访问 ' + state.recents.length + ' 个页面'); closePopover(); }],
         ['书签', function () { openBookmarks(anchor); }],
         ['设置', function () { openSettings(anchor); }],
-        ['关于 Aurora', function () { toast('Aurora 内核 · 自研渲染引擎'); closePopover(); }]
+        ['关于 Aurora', function () { closePopover(); openAbout(); }]
       ];
       items.forEach(function (item) {
         const btn = el('button', 'pop-item', item[0]);
@@ -1713,6 +2094,20 @@
   /* ---------------- 热键 ---------------- */
 
   function handleGlobalHotkeys(e) {
+    if (state.modal) {
+      if (e.key === 'Escape') { e.preventDefault(); closeModal(); return; }
+      if (e.key === 'Tab') {
+        const focusable = state.modal.dialog.querySelectorAll('button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])');
+        if (!focusable.length) { e.preventDefault(); state.modal.dialog.focus(); return; }
+        const first = focusable[0], last = focusable[focusable.length - 1];
+        if (e.shiftKey && (document.activeElement === first || document.activeElement === state.modal.dialog)) {
+          e.preventDefault(); last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault(); first.focus();
+        }
+      }
+      return;
+    }
     if (e.key === 'Escape') {
       if (state.pop) { closePopover(); return; }
       if (document.activeElement === $('url')) $('url').blur();

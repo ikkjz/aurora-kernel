@@ -44,6 +44,14 @@ public static class ThemeManager
         Changed?.Invoke(dark);
     }
 
+    /// 把 Web 起始页的主题偏好映射到外壳深浅色；system 或未知值跟随系统。
+    public static bool IsDarkForTheme(string? theme) => theme switch
+    {
+        "light" or "glass-light" => false,
+        "dark" or "glass-dark" or "aurora" => true,
+        _ => SystemPrefersDark()
+    };
+
     /// 读取系统设置里的"深色应用模式"，作为首次启动的默认值。
     public static bool SystemPrefersDark()
     {

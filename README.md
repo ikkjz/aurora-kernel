@@ -63,7 +63,7 @@ kernel/build-wasm.sh           Zig/emsdk → 纯 WebAssembly 构建
 macapp/                        Cocoa + WKWebView 原生浏览器、多标签休眠
 iosapp/                        UIKit + WKWebView 外壳与包内资源加载
 winapp/                        WPF + WebView2 外壳、多标签与下载
-.github/workflows/             Windows CI 构建与安装包产物上传
+.github/workflows/             Windows EXE 与 macOS DMG 安装包构建
 ```
 
 ### 页面加载流程
@@ -97,7 +97,9 @@ open dist/Aurora.app
 
 在 [Releases](https://github.com/ikkjz/aurora-kernel/releases) 下载 `Aurora-Setup-x.y.z-x64.exe`，运行后按向导安装到 `%LOCALAPPDATA%\Programs\Aurora`（无需管理员权限）。安装器创建开始菜单项，可选桌面快捷方式；可在“设置 → 应用 → 已安装的应用”中卸载 Aurora。
 
-需要 **Microsoft Edge WebView2 Runtime**。安装器检测缺失时会运行随包的 `MicrosoftEdgeWebview2Setup.exe`；若自动安装失败，请从 [微软官方页面](https://developer.microsoft.com/edge/webview2/) 安装。也提供便携 ZIP 和 `SHA256SUMS` 校验文件。
+需要 **Microsoft Edge WebView2 Runtime**。安装器检测缺失时会运行随包的 `MicrosoftEdgeWebview2Setup.exe`；若自动安装失败，请从 [微软官方页面](https://developer.microsoft.com/edge/webview2/) 安装。Windows 正式分发格式为 Inno Setup EXE，不提供便携 ZIP 或 `SHA256SUMS`。
+
+macOS 安装包为 DMG：CI 构建 `Aurora.app` 后生成 `Aurora-macos.dmg`。安装包与更新说明均以 [Releases](https://github.com/ikkjz/aurora-kernel/releases) 页面为准。
 
 ### Windows 从源码运行
 

@@ -1,0 +1,92 @@
+name: 问题反馈 / 功能建议
+description: 按统一结构提交 Aurora 的问题、系统兼容性反馈或建议
+title: "[反馈] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！请尽量填写完整信息，便于复现和定位问题。
+        提交前请先搜索现有 Issues，避免重复反馈。
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: 问题类型
+      description: 选择最接近的一项
+      options:
+        - 常见问题
+        - 系统 / 兼容性问题
+        - 界面问题
+        - 功能建议
+        - 其他
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: searched
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已搜索现有 Issues，没有找到相同问题
+          required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Aurora 版本
+      description: 在「设置 → 关于」中查看，或填写安装包文件名中的版本号
+      placeholder: 例如 1.4.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: 操作系统
+      options:
+        - Windows 11
+        - Windows 10
+        - macOS
+        - iOS
+        - 其他
+    validations:
+      required: true
+
+  - type: input
+    id: os-version
+    attributes:
+      label: 系统版本 / 设备型号
+      description: 例如 Windows 11 23H2、macOS 15.1、iPhone 15
+      placeholder: 系统版本或设备型号
+    validations:
+      required: false
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 具体问题
+      description: 请使用 Markdown 描述现象、复现步骤和期望结果
+      placeholder: |
+        ### 现象
+        发生了什么？
+
+        ### 复现步骤
+        1. 打开……
+        2. 点击……
+        3. 出现……
+
+        ### 期望结果
+        你期望看到什么？
+      render: markdown
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志 / 截图
+      description: 粘贴日志，或把截图直接拖拽到输入框；大文件请提供外部链接
+      placeholder: 粘贴日志内容，或拖入截图……
+      render: text
+    validations:
+      required: false

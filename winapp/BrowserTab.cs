@@ -135,6 +135,7 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
 
         if (Kind != AuroraPageKind.Web)
         {
+            await core.AddScriptToExecuteOnDocumentCreatedAsync(Scripts.PlatformBridge());
             await core.AddScriptToExecuteOnDocumentCreatedAsync(Scripts.ShellTheme(ThemeManager.IsDark));
             await core.AddScriptToExecuteOnDocumentCreatedAsync(Scripts.HideChrome());
             await core.AddScriptToExecuteOnDocumentCreatedAsync(Scripts.FetchBridge);
@@ -458,8 +459,20 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
         };
     }
 
+    private bool IsTrustedAuroraMessage(CoreWebView2 core, CoreWebView2WebMessageReceivedEventArgs e)
+    {
+        return Kind != AuroraPageKind.Web
+            && Uri.TryCreate(e.Source, UriKind.Absolute, out var source)
+            && Uri.TryCreate(core.Source, UriKind.Absolute, out var topLevel)
+            && source == topLevel
+            && source.Scheme == Uri.UriSchemeHttps
+            && source.Host.Equals("aurora.local", StringComparison.OrdinalIgnoreCase);
+    }
+
     private void Core_WebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
     {
+        var core = (CoreWebView2)sender!;
+        if (!IsTrustedAuroraMessage(core, e)) return;
         var message = e.WebMessageAsJson;
         try
         {
@@ -468,6 +481,8 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
             if (!root.TryGetProperty("action", out var actionElement))
                 return;
             var action = actionElement.GetString();
+            if (action is not ("navigate" or "fetch" or "font" or "history" or "openExternal" or "theme"))
+                return;
             var id = root.TryGetProperty("id", out var idElement) ? idElement.GetString() : null;
             var url = root.TryGetProperty("url", out var urlElement) ? urlElement.GetString() : null;
             if (action == "navigate" && root.TryGetProperty("text", out var textElement))
@@ -490,10 +505,50 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
             else if (action == "font" && id is not null && Uri.TryCreate(url, UriKind.Absolute, out var fontUri))
                 _ = FetchAsync(id, fontUri, null, null, null, true);
             else if (action == "history")
-                _ = ReplyHistoryAsync((CoreWebView2)sender!);
+                _ = ReplyHistoryAsync(core);
+            else if (action == "openExternal" && id is not null)
+                _ = OpenUpdateExternalAsync(core, id, url);
+            else if (action == "theme")
+            {
+                var theme = root.TryGetProperty("theme", out var themeElement) ? themeElement.GetString() : null;
+                owner.ApplyWebTheme(theme);
+            }
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException or KeyNotFoundException)
         {
+        }
+    }
+
+    private async Task OpenUpdateExternalAsync(CoreWebView2 core, string id, string? url)
+    {
+        object payload;
+        if (Kind == AuroraPageKind.Web || url != Scripts.UpdateDownloadUrl)
+        {
+            payload = new { ok = false, error = "invalid URL" };
+        }
+        else
+        {
+            try
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Scripts.UpdateDownloadUrl)
+                {
+                    UseShellExecute = true
+                });
+                payload = new { ok = true, error = (string?)null };
+            }
+            catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
+            {
+                payload = new { ok = false, error = "unable to open browser" };
+            }
+        }
+        try
+        {
+            var json = JsonSerializer.Serialize(payload);
+            await core.ExecuteScriptAsync($"window.__auroraOpenExternalResolve && __auroraOpenExternalResolve({JsonSerializer.Serialize(id)}, {json});");
+        }
+        catch (InvalidOperationException)
+        {
+            // 页面可能已在原生调用期间关闭。
         }
     }
 

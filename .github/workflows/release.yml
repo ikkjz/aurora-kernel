@@ -1,0 +1,96 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+      - '[0-9]*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: aurora-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Windows and macOS installers
+    uses: ./.github/workflows/build-installers.yml
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Read release version and notes
+        id: changelog
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#v}"
+          changelog_version="$(node tools/changelog.mjs version)"
+          if [ "$version" != "$changelog_version" ]; then
+            echo "Tag $tag does not match changelog version $changelog_version" >&2
+            exit 1
+          fi
+          node tools/changelog.mjs notes > release-notes.md
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check existing release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${{ steps.changelog.outputs.tag }}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Release ${{ steps.changelog.outputs.tag }} already exists; publication will be skipped."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+
+      - name: Publish release
+        if: steps.check.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.changelog.outputs.version }}
+          TAG: ${{ steps.changelog.outputs.tag }}
+        run: |
+          set -euo pipefail
+          exe="release-assets/Aurora-Windows-Setup/Aurora-Setup-${VERSION}-x64.exe"
+          dmg="release-assets/Aurora-macOS-DMG/Aurora-macos.dmg"
+          [ -f "$exe" ] || { echo "Missing Windows installer: $exe" >&2; exit 1; }
+          [ -f "$dmg" ] || { echo "Missing macOS disk image: $dmg" >&2; exit 1; }
+          args=(
+            --repo "$GITHUB_REPOSITORY"
+            --title "Aurora $VERSION"
+            --notes-file release-notes.md
+            --verify-tag
+          )
+          case "$VERSION" in
+            *-*) args+=(--prerelease) ;;
+          esac
+          gh release create "$TAG" \
+            "$exe#Windows x64 安装包" \
+            "$dmg#macOS DMG" \
+            "${args[@]}"

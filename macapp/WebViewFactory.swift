@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import WebKit
 
@@ -36,6 +37,12 @@ final class AuroraKernelBridge: NSObject, WKScriptMessageHandler {
         didSet { pageScript.webView = webView }
     }
 
+    static let updateDownloadURL = "https://github.com/ikkjz/aurora-kernel/releases/latest"
+
+    static var appVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
+    }
+
     // 自定义 UA：保留真实 WebKit 内核标识，产品标识为 Aurora（不再对外报 Safari）。
     // WKWebView 的 customUserAgent 与原生 fetch 请求头都用这一份，保证两端一致。
     static let userAgent =
@@ -50,6 +57,8 @@ final class AuroraKernelBridge: NSObject, WKScriptMessageHandler {
             handleBinary(message)
         case "auroraPageScript":
             handlePageScript(message)
+        case "auroraPlatform":
+            handleExternal(message)
         default:
             break
         }
@@ -148,6 +157,27 @@ final class AuroraKernelBridge: NSObject, WKScriptMessageHandler {
                 headers: body["headers"] as? [String: String] ?? [:], body: body["body"] as? String)
             loader.load(token: token, request: request, completion: complete)
         } catch { complete(.failure(error)) }
+    }
+
+    /// 固定下载页交给系统默认浏览器；其他 URL 直接拒绝。
+    private func handleExternal(_ message: WKScriptMessage) {
+        guard Self.trusted(message, in: webView),
+              let body = message.body as? [String: Any],
+              let id = body["id"] as? String,
+              let url = body["url"] as? String else { return }
+        guard url == Self.updateDownloadURL, let target = URL(string: Self.updateDownloadURL) else {
+            resolveExternal(id: id, payload: ["ok": false, "error": "invalid URL"])
+            return
+        }
+        let opened = NSWorkspace.shared.open(target)
+        resolveExternal(id: id, payload: ["ok": opened])
+    }
+
+    private func resolveExternal(id: String, payload: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let json = String(data: data, encoding: .utf8) else { return }
+        webView?.evaluateJavaScript("window.__auroraOpenExternalResolve && __auroraOpenExternalResolve(\(Self.jsString(id)), \(json));",
+                                    completionHandler: nil)
     }
 
     static func jsString(_ value: String) -> String {
@@ -270,6 +300,11 @@ enum WebViewFactory {
             let bridge = AuroraKernelBridge()
             config.userContentController.add(bridge, name: "auroraFetch")
             config.userContentController.add(bridge, name: "auroraFont")
+            config.userContentController.add(bridge, name: "auroraPlatform")
+            config.userContentController.addUserScript(
+                WKUserScript(source: Scripts.platformBridge(version: AuroraKernelBridge.appVersion),
+                             injectionTime: .atDocumentStart, forMainFrameOnly: true)
+            )
             config.userContentController.addUserScript(
                 WKUserScript(source: Scripts.fetchBridge, injectionTime: .atDocumentStart, forMainFrameOnly: true)
             )
@@ -320,6 +355,41 @@ enum WebViewFactory {
 
 /// 注入脚本集合
 enum Scripts {
+    /// 仅 Aurora 自有页面注入实际版本和固定下载页外部打开桥。
+    static func platformBridge(version: String) -> String {
+        """
+        (function () {
+          if (window.top !== window || location.protocol !== 'aurora:' ||
+              (location.hostname !== 'start' && location.hostname !== 'kernel')) return;
+          window.__AURORA_APP_VERSION__ = "\(AuroraKernelBridge.jsString(version))";
+          var pending = {}, seq = 0;
+          window.__auroraOpenExternalResolve = function (id, payload) {
+            var resolve = pending[id];
+            if (!resolve) return;
+            delete pending[id];
+            resolve(payload || { ok: false });
+          };
+          window.AuroraPlatform = window.AuroraPlatform || {};
+          window.AuroraPlatform.openExternal = function (url) {
+            return new Promise(function (resolve) {
+              if (url !== "\(AuroraKernelBridge.updateDownloadURL)") {
+                resolve({ ok: false, error: 'invalid URL' });
+                return;
+              }
+              var id = 'e' + (++seq);
+              pending[id] = resolve;
+              try {
+                window.webkit.messageHandlers.auroraPlatform.postMessage({ id: id, url: String(url) });
+              } catch (e) {
+                delete pending[id];
+                resolve({ ok: false, error: 'bridge unavailable' });
+              }
+            });
+          };
+        })();
+        """
+    }
+
     /// 覆盖页面的 fetch：http(s) 请求交给原生 URLSession，绕开 WebView 的 CORS 限制
     static let fetchBridge = #"""
     (function () {

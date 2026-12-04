@@ -62,7 +62,7 @@ kernel/build-wasm.sh           Zig/emsdk → standalone WebAssembly build
 macapp/                        Cocoa + WKWebView shell and tab hibernation
 iosapp/                        UIKit + WKWebView shell and bundled-resource loading
 winapp/                        WPF + WebView2 shell, tabs, and downloads
-.github/workflows/             Windows CI and packaged build artifacts
+.github/workflows/             Windows EXE and macOS DMG package builds
 ```
 
 ### Load pipeline
@@ -96,7 +96,9 @@ The build script tries Zig first and emsdk second to produce `assets/kernel.wasm
 
 Download `Aurora-Setup-x.y.z-x64.exe` from [Releases](https://github.com/ikkjz/aurora-kernel/releases). It installs to `%LOCALAPPDATA%\Programs\Aurora` without administrator rights, creates a Start Menu entry and optionally a desktop shortcut. Uninstall from Windows Settings → Apps.
 
-Microsoft Edge WebView2 Runtime is required. The installer runs its bundled bootstrapper when the runtime is missing; if that fails, install it from [Microsoft](https://developer.microsoft.com/edge/webview2/). A portable ZIP and `SHA256SUMS` are also attached.
+Microsoft Edge WebView2 Runtime is required. The installer runs its bundled bootstrapper when the runtime is missing; if that fails, install it from [Microsoft](https://developer.microsoft.com/edge/webview2/). The formal Windows distribution is an Inno Setup EXE; no portable ZIP or `SHA256SUMS` is provided.
+
+The macOS package is a DMG: CI builds `Aurora.app` and then creates `Aurora-macos.dmg`. Use the [Releases](https://github.com/ikkjz/aurora-kernel/releases) page for packages and update notes.
 
 ### Windows from source
 
