@@ -54,9 +54,9 @@ M5 不新增 CSS/布局/绘制能力。任何为提高通过率而改渲染语�
 | M5-01 | 崩溃恢复与页面健康监控 | `macapp/M5Health.swift`、`macapp/BrowserTab.swift`、`macapp/BrowserWindowController.swift` | Done（shared/per-tab 各 10/10，中位 1.7s/2.2s） |
 | M5-02 | 标签级进程隔离沙箱 | `macapp/WebViewFactory.swift`、`macapp/M5Health.swift` | Done（per-tab 下 B 标签不受影响） |
 | M5-03 | M5 自检运行器 | `macapp/M5Runner.swift`、`tools/m5-mac-test.py` | Done |
-| M5-04 | WPT 子集与通过率 | `tests/wpt/`、`tools/wpt-discover.mjs`、`tools/wpt-run.py` | In progress |
-| M5-05 | 站点矩阵与覆盖率 | `tests/sites/matrix.json`、`tools/site-matrix.py` | Pending |
-| M5-06 | 基线与验收报告 | `tools/m5-report.mjs`、`M5-REPORT.md` | Pending |
+| M5-04 | WPT 子集与通过率 | `tests/wpt/`、`tools/wpt-discover.mjs`、`tools/wpt-run.py` | Done（43/63，整体达标；P0 模块 37/57 未达 70%） |
+| M5-05 | 站点矩阵与覆盖率 | `tests/sites/matrix.json`、`tools/site-matrix.py` | Done（P0 18/20，全量 74/100） |
+| M5-06 | 基线与验收报告 | `tools/m5-report.mjs`、`M5-REPORT.md` | Done（50 标签 536.7 MB，报告已生成） |
 
 ## 3. 详细任务
 
@@ -194,7 +194,7 @@ M5 不新增 CSS/布局/绘制能力。任何为提高通过率而改渲染语�
 
 ## 6. 已知限制
 
-- WPT 子集只覆盖静态 reftest，不覆盖 JS 行为、事件、动画时序。
+- WPT 子集只做 test/ref 像素比对，不覆盖 JS 行为、事件、动画时序；上游清单包含少量动态脚本 reftest，但结果不等同于脚本运行时兼容性。
 - 像素比对受字体渲染与抗锯齿影响，阈值无法等同上游 WPT 的严格判定。
 - 崩溃注入是确定性模拟，不等同于 WebKit 真实 OOM/SIGSEGV；真实崩溃路径只保证代码存在并被调用。
 - 站点可达性受本地网络与代理影响，全量 100 个的成功率不等于内核兼容率。
@@ -222,4 +222,22 @@ M5 不新增 CSS/布局/绘制能力。任何为提高通过率而改渲染语�
 | `https://example.com/` | 25 | 22 | false / false | 通过，日志出现“脚本沙箱渲染完成” |
 
 **对 M5 的影响**：阻塞已解除，WPT 与站点矩阵可按真实结果重新验收。
+
+## 8. 2026-12-04 最终实测
+
+产物路径：`test-results/wpt/report.json`、`test-results/sites/report.json`、`test-results/m5/batch.json`、`test-results/memory/report.json`、`M5-REPORT.md`。
+
+| 维度 | 实测 | 门槛 | 结论 |
+|---|---:|---:|---|
+| WPT 整体 | 43/63（68.25%） | ≥60% | PASS |
+| WPT 规模 | 63（上游 48 / 本地 15） | ≥60，上游 ≥40 | PASS |
+| WPT P0 模块 | 37/57（64.91%） | ≥70% | FAIL |
+| P0 站点 | 18/20 | ≥16/20 | PASS |
+| 全量站点 | 74/100（不可达 0） | ≥70/100 | PASS |
+| 崩溃恢复 | shared / per-tab 各 10/10 | ≥9/10 | PASS |
+| 恢复中位耗时 | shared 2609ms / per-tab 2420ms | ≤5000ms | PASS |
+| 连续崩溃熔断 | 两种模式 giveUps=1 | ≥1 | PASS |
+| 50 标签峰值内存 | 536.7 MB（libproc 口径，helperCount=10） | ≤653 MB | PASS |
+
+WPT P0 模块未达标的原因是 `flexbox` 5/12 与 `grid` 8/14 的真实像素差异，属于 M1–M4 渲染能力，不在 M5 内修补。P0 站点 `gitee`、`wikipedia` 复测仍为零盒；未做站点特判。
 

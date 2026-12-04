@@ -623,31 +623,43 @@ final class SelfTestRunner: NSObject, WKScriptMessageHandler {
             }
         }
         let footprintMB = status == KERN_SUCCESS ? Double(info.phys_footprint) / 1_048_576.0 : 0
-        var webkitRSS = 0
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/ps")
-        process.arguments = ["-axo", "rss=,comm="]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        if (try? process.run()) != nil {
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            for line in String(data: data, encoding: .utf8)?.split(separator: "\n") ?? [] {
-                let fields = line.split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == "\t" })
-                guard fields.count == 2, let rss = Int(fields[0].trimmingCharacters(in: .whitespaces)) else { continue }
-                let command = fields[1]
-                if command.contains("com.apple.WebKit.WebContent")
-                    || command.contains("com.apple.WebKit.Networking")
-                    || command.contains("com.apple.WebKit.GPU") {
-                    webkitRSS += rss
-                }
-            }
-        }
-        print(String(format: "MEMORY stage=%@ appFootprintMB=%.1f webKitRSSMB=%.1f observedTotalMB=%.1f",
-                     stage, footprintMB, Double(webkitRSS) / 1024.0,
-                     footprintMB + Double(webkitRSS) / 1024.0))
+        // /bin/ps 在受限执行环境下可能被拒绝；改用 libproc 枚举进程路径与驻留内存，
+        // 避免把 WebKit helper 误记成 0 MB 后得出虚假的低内存结论。
+        let (webkitBytes, helperCount) = webKitHelperMemory()
+        let webkitMB = Double(webkitBytes) / 1_048_576.0
+        print(String(format: "MEMORY stage=%@ appFootprintMB=%.1f webKitRSSMB=%.1f observedTotalMB=%.1f helperCount=%d rssSource=libproc",
+                     stage, footprintMB, webkitMB, footprintMB + webkitMB, helperCount))
         fflush(stdout)
+    }
+
+    /// 返回 WebKit helper 的 resident_size 总和与命中进程数。
+    private func webKitHelperMemory() -> (UInt64, Int) {
+        let capacity = 8192
+        var pids = [Int32](repeating: 0, count: capacity)
+        let bytes = proc_listpids(UInt32(PROC_ALL_PIDS), 0, &pids,
+                                  Int32(MemoryLayout<Int32>.size * capacity))
+        guard bytes > 0 else { return (0, 0) }
+        let count = min(Int(bytes) / MemoryLayout<Int32>.size, capacity)
+        var total: UInt64 = 0
+        var helpers = 0
+        for index in 0..<count {
+            let pid = pids[index]
+            guard pid > 0 else { continue }
+            var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+            let length = proc_pidpath(pid, &path, UInt32(path.count))
+            guard length > 0 else { continue }
+            let command = String(cString: path)
+            guard command.contains("com.apple.WebKit.WebContent")
+                    || command.contains("com.apple.WebKit.Networking")
+                    || command.contains("com.apple.WebKit.GPU") else { continue }
+            var task = proc_taskinfo()
+            let used = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &task,
+                                    Int32(MemoryLayout<proc_taskinfo>.size))
+            guard used > 0 else { continue }
+            total += UInt64(task.pti_resident_size)
+            helpers += 1
+        }
+        return (total, helpers)
     }
 
     // MARK: - 内核页

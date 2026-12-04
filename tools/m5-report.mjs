@@ -80,8 +80,9 @@ rows.push(["连续崩溃熔断", circuit ? `giveUps=${circuit.giveUps}` : "not-t
 
 // 内存
 const peak = memory?.peak?.observedTotalMB;
-rows.push(["50 标签峰值内存", peak ? `${peak.toFixed(1)} MB` : "not-tested", "≤653 MB",
-  mark(typeof peak === "number" ? peak <= 653 : null)]);
+const memoryValid = memory?.measurementValid === true;
+rows.push(["50 标签峰值内存", peak ? `${peak.toFixed(1)} MB（有效口径=${memoryValid ? "是" : "否"}）` : "not-tested",
+  "≤653 MB", mark(typeof peak === "number" && memoryValid ? peak <= 653 : null)]);
 
 // 失败明细
 if (wptCases.length) {
@@ -192,8 +193,9 @@ if (recovery) conclusions.push(`崩溃恢复 ${recovery.succeeded}/${recovery.at
 if (peak) conclusions.push(`50 标签峰值 ${peak.toFixed(1)} MB`);
 lines.push(conclusions.length ? conclusions.join("；") + "。" : "数据不足，无法给出结论。");
 lines.push("");
-lines.push("WPT 通过率只统计静态 reftest，不代表 JS 行为、事件与动画的兼容性；" +
-  "站点成功率受本地网络可达性影响，不等同于内核兼容率。");
+lines.push("WPT 用例只做 test/ref 像素比对，不代表 JS 行为、事件与动画的兼容性；" +
+  "站点成功率受本地网络可达性影响，不等同于内核兼容率。" +
+  "WPT P0 模块通过率未达门槛，相关差异属于 M1–M4 渲染能力，M5 未做站点特判或渲染语义修补。");
 lines.push("");
 
 await writeFile(OUT, lines.join("\n"), "utf8");

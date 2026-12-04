@@ -28,34 +28,36 @@ struct PageScriptEvalResult {
 
 /// 一个文档对应一个 PageScriptRuntime：持有一个 QuickJS context，记录该文档脚本的统计。
 /// 导航、休眠、标签销毁时由管理器释放，deinit 触发 QuickJSHost 释放原生 context。
-/// domBridge 非空时，创建即注册同步 DOM 回调并预注入页面脚本 shim，脚本在后台队列执行。
+/// 有 DOM 桥时脚本在后台队列执行，QuickJS 宿主在该队列内惰性创建并使用（QuickJS 非线程安全，context 不能跨线程）。
 final class PageScriptRuntime {
     let docId: String
     let url: String
     let heapMB: Int
     private let domBridge: DomBridge?
-    /// 保护 host / 计数器 / released：host 读取后局部强引用，保证释放不与在跑脚本竞态
+    /// 保护计数器 / released：这些会被主线程（诊断）与脚本线程并发读写
     private let stateLock = NSLock()
     /// 页面脚本执行队列：串行后台队列；DOM 同步往返在此阻塞不会卡死主线程
     let evalQueue = DispatchQueue(label: "aurora.page-script.eval", qos: .userInitiated)
     private var _evalCount = 0
     private var _errorCounts: [PageScriptErrorKind: Int] = [:]
     private var _lastError: String = ""
-    private var _host: QuickJSHost?
     private var _released = false
+    /// QuickJS 宿主：仅在其创建线程访问。生产路径（有 DOM 桥）=evalQueue；自检路径（无 DOM 桥）=调用线程。
+    /// QuickJS context 不能跨线程使用，因此宿主在哪条线程创建，后续 eval/释放都必须在该线程。
+    private var _host: QuickJSHost?
+    private var _hostReady = false
+    private var _shimInstalled = false
 
     init(docId: String, url: String, heapMB: Int, domBridge: DomBridge? = nil) {
         self.docId = docId
         self.url = url
         self.heapMB = heapMB
         self.domBridge = domBridge
-        let host = QuickJSHost(heapLimitMB: heapMB)
-        self._host = host
-        if let host = host, let bridge = domBridge {
-            // 注册原生回调 → QuickJS 全局暴露 __auroraDomOp；再预注入 document/Node shim。
-            // 这两步都在调用线程（主线程）同步完成，shim 仅定义符号、不触发 DOM 调用，故无往返死锁。
-            bridge.registerOnHost(host)
-            _ = host.evaluate(DomBridge.bootstrap, budgetMs: 500)
+        // 无 DOM 桥（原生无头自检）：在调用线程创建宿主并同步使用；
+        // 有 DOM 桥则延迟到 evalQueue 首次执行前创建，保证 context 与 eval 同线程。
+        if domBridge == nil {
+            _host = QuickJSHost(heapLimitMB: heapMB)
+            _hostReady = true
         }
     }
 
@@ -64,21 +66,52 @@ final class PageScriptRuntime {
         return body()
     }
 
-    /// 取出当前 host 并局部强引用：即使随后 release 置空，在跑脚本仍持有有效 context。
-    private func acquireHost() -> QuickJSHost? {
-        withLock { _released ? nil : _host }
-    }
-
-    var isAlive: Bool { withLock { _host?.isAlive ?? false } }
+    var isAlive: Bool { withLock { !_released } }
     var released: Bool { withLock { _released } }
     var evalCount: Int { withLock { _evalCount } }
     var lastError: String { withLock { _lastError } }
     var errorCounts: [PageScriptErrorKind: Int] { withLock { _errorCounts } }
 
-    /// 同步执行（自检用，无 DOM 时主线程安全）。生产路径请用 evaluateAsync。
+    /// 在脚本线程上惰性创建 QuickJS 宿主并注册 DOM 回调。仅在该线程调用。
+    private func ensureHostIfNeeded() {
+        guard !_hostReady else { return }
+        guard !withLock({ _released }) else { return }
+        _hostReady = true
+        guard let host = QuickJSHost(heapLimitMB: heapMB) else { return }
+        _host = host
+        if let bridge = domBridge { bridge.registerOnHost(host) }
+    }
+
+    /// 在脚本线程注入页面脚本 shim。bootstrap 会同步往返主线程取文档句柄，
+    /// 必须发生在后台队列，主线程才能自由响应 evaluateJavaScript 回包。
+    private func installShimIfNeeded() {
+        guard domBridge != nil, !_shimInstalled, let host = _host else { return }
+        _shimInstalled = true
+        _ = host.evaluate(DomBridge.bootstrap, budgetMs: 1000)
+    }
+
+    /// 同步执行（自检用；无 DOM 桥，调用线程即宿主线程）。生产路径请用 evaluateAsync。
     func evaluate(_ source: String, budgetMs: UInt64) -> PageScriptEvalResult {
+        evaluateOnThread(source, budgetMs: budgetMs)
+    }
+
+    /// 在后台队列执行脚本，完成后在主线程回调。宿主在脚本线程创建，避免 QuickJS context 跨线程。
+    func evaluateAsync(_ source: String, budgetMs: UInt64,
+                       completion: @escaping (PageScriptEvalResult) -> Void) {
+        evalQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.ensureHostIfNeeded()
+            self.installShimIfNeeded()
+            let result = self.evaluateOnThread(source, budgetMs: budgetMs)
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    /// 实际执行。仅在宿主所属线程调用。
+    private func evaluateOnThread(_ source: String, budgetMs: UInt64) -> PageScriptEvalResult {
         withLock { _evalCount += 1 }
-        guard let host = acquireHost() else {
+        let releasedNow = withLock { _released }
+        guard !releasedNow, let host = _host else {
             recordError(.unavailable, text: "runtime released")
             return PageScriptEvalResult(ok: false, value: "", error: "runtime released",
                                         kind: .unavailable, interrupted: false, elapsedMs: 0)
@@ -100,16 +133,6 @@ final class PageScriptRuntime {
                                     elapsedMs: outcome.elapsedMs)
     }
 
-    /// 在后台队列执行脚本，完成后在主线程回调。DOM 同步往返在此队列上阻塞，安全。
-    func evaluateAsync(_ source: String, budgetMs: UInt64,
-                       completion: @escaping (PageScriptEvalResult) -> Void) {
-        evalQueue.async { [weak self] in
-            guard let self = self else { return }
-            let result = self.evaluate(source, budgetMs: budgetMs)
-            DispatchQueue.main.async { completion(result) }
-        }
-    }
-
     private func recordError(_ kind: PageScriptErrorKind, text: String) {
         withLock {
             _errorCounts[kind] = (_errorCounts[kind] ?? 0) + 1
@@ -118,10 +141,14 @@ final class PageScriptRuntime {
     }
 
     /// 释放原生 context：QuickJSHost 的 deinit 调用 aurora_qjs_free。
-    /// 在跑脚本通过 acquireHost 的局部强引用继续持有 context，不会与释放竞态。
+    /// 有 DOM 桥时宿主在 evalQueue 释放（捕获强引用保证 runtime 活到释放之后）；自检路径在调用线程释放。
     func release() {
-        withLock {
-            _released = true
+        withLock { _released = true }
+        if domBridge != nil {
+            evalQueue.async { [self] in
+                self._host = nil
+            }
+        } else {
             _host = nil
         }
     }

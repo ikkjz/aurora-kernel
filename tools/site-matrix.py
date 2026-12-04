@@ -190,6 +190,8 @@ def main() -> int:
     ap.add_argument("--out", default=str(ROOT / "test-results" / "sites"))
     ap.add_argument("--timeout", type=float, default=50)
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--start", type=int, default=0, help="从分层清单的第 N 项开始（0-based）")
+    ap.add_argument("--resume", action="store_true", help="跳过已有 report.json 中已完成的站点，并合并结果")
     args = ap.parse_args()
 
     app = Path(args.app)
@@ -208,20 +210,33 @@ def main() -> int:
         groups["p0"] = load_p0()
     if args.tier in ("full", "both"):
         groups["full"] = load_full()
+    if args.start:
+        for key in groups:
+            groups[key] = groups[key][args.start:]
     if args.limit:
         for key in groups:
             groups[key] = groups[key][:args.limit]
 
+    report_file = out / "report.json"
     report: dict = {"schema": "aurora.sites.v1", "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                     "app": str(app), "tiers": {}}
+    if args.resume and report_file.exists():
+        try:
+            prior = json.loads(report_file.read_text(encoding="utf-8"))
+            report["tiers"] = prior.get("tiers", {})
+        except (json.JSONDecodeError, OSError):
+            pass
 
     for tier, entries in groups.items():
-        results = []
-        print(f"== {tier}: {len(entries)} sites ==")
-        for index, site in enumerate(entries, 1):
+        prior_sites = report["tiers"].get(tier, {}).get("sites", [])
+        existing = {s["id"]: s for s in prior_sites if "id" in s}
+        work = [s for s in entries if s["id"] not in existing]
+        results = list(existing.values())
+        print(f"== {tier}: {len(entries)} selected, {len(existing)} prior, {len(work)} to run ==")
+        for index, site in enumerate(work, 1):
             slug = re.sub(r"[^a-z0-9]+", "-", site["id"].lower()).strip("-") or f"site-{index}"
             png = shots / f"{tier}-{slug}.png"
-            print(f"[{index}/{len(entries)}] {site['id']} ", end="", flush=True)
+            print(f"[{index}/{len(work)}] {site['id']} ", end="", flush=True)
             started = time.time()
             result = run_site(app, site["url"], png, args.timeout)
             result.update({"id": site["id"], "url": site["url"], "module": site.get("module", "")})
@@ -238,8 +253,10 @@ def main() -> int:
               f"{summary['unreachable']} unreachable, {summary['failed']} failed ==")
 
     out.mkdir(parents=True, exist_ok=True)
-    (out / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(f"report -> {out/'report.json'}")
+    report["generatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    report["app"] = str(app)
+    report_file.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"report -> {report_file}")
     return 0
 
 

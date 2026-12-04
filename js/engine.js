@@ -403,7 +403,9 @@
       this._pageScriptPost('create', { docId: newId, url: this._pageScriptUrl, heapMB: 32 });
       const sources = this._pageScriptSources;
       for (let i = 0; i < sources.length; i++) {
-        this._pageScriptPost('eval', { docId: newId, source: sources[i], budgetMs: 100 });
+        // 页面脚本每次 DOM 访问都是一次同步主线程往返，100ms 预算在冷启动/多操作脚本下不够，
+        // 会被中断导致只执行一半；页面脚本预算放宽到 1000ms（批量合并见 M3-05，资源上限见 M3-09）。
+        this._pageScriptPost('eval', { docId: newId, source: sources[i], budgetMs: 1000 });
       }
     }
 

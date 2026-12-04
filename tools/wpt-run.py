@@ -175,6 +175,7 @@ def main() -> int:
     ap.add_argument("--timeout", type=float, default=35)
     ap.add_argument("--port", type=int, default=0)
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--resume", action="store_true", help="跳过已有 report.json 中已完成的用例，并合并结果")
     args = ap.parse_args()
 
     app = Path(args.app)
@@ -204,6 +205,16 @@ def main() -> int:
     out = Path(args.out)
     shots = out / "shots"
     shots.mkdir(parents=True, exist_ok=True)
+    report_file = out / "report.json"
+    existing: dict[str, dict] = {}
+    if args.resume and report_file.exists():
+        try:
+            prior = json.loads(report_file.read_text(encoding="utf-8"))
+            existing = {c["id"]: c for c in prior.get("cases", []) if "id" in c}
+        except (json.JSONDecodeError, OSError):
+            existing = {}
+    work_cases = [c for c in cases if c["id"] not in existing]
+    print(f"selected {len(cases)} cases, {len(existing)} prior results, {len(work_cases)} to run")
 
     server = make_server(args.port)
     port = server.server_address[1]
@@ -212,10 +223,10 @@ def main() -> int:
     base = f"http://127.0.0.1:{port}"
     print(f"serving {CACHE} + /fixtures/ on {base}")
 
-    results = []
+    results = list(existing.values())
     work = Path(tempfile.mkdtemp(prefix="aurora-wpt-"))
     try:
-        for index, case in enumerate(cases, 1):
+        for index, case in enumerate(work_cases, 1):
             cid = case["id"]
             threshold = float(case.get("threshold", 0.005))
 
@@ -226,7 +237,7 @@ def main() -> int:
             ref_url = resolve(case["ref"])
             test_png = work / f"{cid}-test.png"
             ref_png = work / f"{cid}-ref.png"
-            print(f"[{index}/{len(cases)}] {cid} ", end="", flush=True)
+            print(f"[{index}/{len(work_cases)}] {cid} ", end="", flush=True)
 
             t = run_page(app, test_url, test_png, args.timeout)
             r = run_page(app, ref_url, ref_png, args.timeout)
