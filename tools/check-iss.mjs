@@ -67,6 +67,15 @@ function normalizedHash(path) {
 
 check(new RegExp('#define\\s+MyVersion\\s+"' + expectedVersion + '"').test(iss),
   'installer default AppVersion must match changelog/changelog.md');
+check(/RegQueryStringValue/.test(iss), 'WebView2 detection must read the string pv value');
+check(!/RegQueryDWordValue/.test(iss), 'WebView2 pv is REG_SZ; do not use RegQueryDWordValue');
+check(/Flags:\s*dontcopy/i.test(iss), 'WebView2 bootstrapper must use the dontcopy flag');
+check(/ExtractTemporaryFile\('MicrosoftEdgeWebview2Setup\.exe'\)/.test(iss),
+  'WebView2 bootstrapper must be extracted before InitializeSetup uses it');
+check(/dist\\webview2\\MicrosoftEdgeWebview2Setup\.exe/.test(iss),
+  'WebView2 bootstrapper must come from dist/webview2');
+check(/Excludes:\s*"MicrosoftEdgeWebview2Setup\.exe"/i.test(iss),
+  'WebView2 bootstrapper must not be installed into the application directory');
 check(/^\s*WizardStyle\s*=\s*modern\s*$/im.test(iss), 'installer must use WizardStyle=modern');
 check(existsSync(resolve(root, 'winapp/Assets/Aurora.ico')), 'missing installer icon');
 check(existsSync(resolve(root, 'index.html')), 'missing web entry');

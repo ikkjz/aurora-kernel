@@ -121,7 +121,14 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             restoringSession = false;
-            MessageBox.Show(this, "Aurora 初始化失败：\n" + ex.Message, "Aurora", MessageBoxButton.OK, MessageBoxImage.Error);
+            var detail = ex.Message;
+            if (detail.IndexOf("WebView2", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                detail = "Aurora 需要 Microsoft Edge WebView2 Runtime 才能运行。\n" +
+                         "请先安装运行时后重试：https://go.microsoft.com/fwlink/p/?LinkId=212470\n\n" +
+                         detail;
+            }
+            MessageBox.Show(this, "Aurora 初始化失败：\n" + detail, "Aurora", MessageBoxButton.OK, MessageBoxImage.Error);
             Close();
         }
     }

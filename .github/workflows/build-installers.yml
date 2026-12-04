@@ -134,9 +134,13 @@ jobs:
       - name: Download WebView2 bootstrapper
         shell: pwsh
         run: |
+          New-Item -ItemType Directory -Force -Path "dist/webview2" | Out-Null
           Invoke-WebRequest `
             -Uri "https://go.microsoft.com/fwlink/p/?LinkId=212470" `
-            -OutFile "dist/windows-x64/MicrosoftEdgeWebview2Setup.exe"
+            -OutFile "dist/webview2/MicrosoftEdgeWebview2Setup.exe"
+          if (-not (Test-Path "dist/webview2/MicrosoftEdgeWebview2Setup.exe")) {
+            throw "WebView2 bootstrapper download failed"
+          }
 
       - name: Check Inno Setup script
         run: node tools/check-iss.mjs
