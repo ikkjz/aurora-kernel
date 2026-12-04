@@ -1440,13 +1440,9 @@ input.txt:focus { border-color: rgba(47, 111, 237, .45); }
 
 /* ---------- 设置面板 ---------- */
 
-.settings-modal { width: min(720px, 100%); display: flex; flex-direction: column; overflow: hidden; }
+.settings-modal { width: min(720px, 100%); }
 .settings-body {
   margin-top: 18px;
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-  padding-right: 4px;
   display: flex;
   flex-direction: column;
   gap: 14px;

@@ -79,8 +79,10 @@ jobs:
           set -euo pipefail
           exe="release-assets/Aurora-Windows-Setup/Aurora-Setup-${VERSION}-x64.exe"
           dmg="release-assets/Aurora-macOS-DMG/Aurora-macos.dmg"
+          ipa="release-assets/Aurora-iOS-Unsigned/Aurora-iOS-unsigned.ipa"
           [ -f "$exe" ] || { echo "Missing Windows installer: $exe" >&2; exit 1; }
           [ -f "$dmg" ] || { echo "Missing macOS disk image: $dmg" >&2; exit 1; }
+          [ -f "$ipa" ] || { echo "Missing iOS IPA: $ipa" >&2; exit 1; }
           args=(
             --repo "$GITHUB_REPOSITORY"
             --title "Aurora $VERSION"
@@ -93,4 +95,5 @@ jobs:
           gh release create "$TAG" \
             "$exe#Windows x64 安装包" \
             "$dmg#macOS DMG" \
+            "$ipa#iOS 未签名 IPA" \
             "${args[@]}"

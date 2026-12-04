@@ -411,6 +411,10 @@
   function init() {
     state.settings = Object.assign({}, DEFAULT_SETTINGS, STORAGE.get('aurora3.settings', {}));
     if (!Array.isArray(state.settings.hiddenIcons)) state.settings.hiddenIcons = [];
+    // 常驻图标不允许被旧状态隐藏，避免设置入口消失。
+    state.settings.hiddenIcons = state.settings.hiddenIcons.filter(function (name) {
+      return name !== 'download' && name !== 'settings' && name !== 'profile';
+    });
     const savedFavorites = STORAGE.get('aurora3.favs', null);
     state.favorites = Array.isArray(savedFavorites) ? savedFavorites : DEFAULT_FAVS.slice();
     // 收藏是星号按钮的主数据；Windows 快捷方式是起始页投影，书签栏保持独立。
@@ -1190,9 +1194,11 @@
 
   function applyToolVisibility() {
     const hidden = state.settings.hiddenIcons || [];
+    const alwaysVisible = { download: 1, settings: 1, profile: 1 };
     const tools = $('tool-icons').querySelectorAll('.tool');
     for (let i = 0; i < tools.length; i++) {
-      tools[i].hidden = hidden.indexOf(tools[i].getAttribute('data-tool')) >= 0;
+      const name = tools[i].getAttribute('data-tool');
+      tools[i].hidden = !alwaysVisible[name] && hidden.indexOf(name) >= 0;
     }
     const adBtn = document.querySelector('.tool[data-tool="adblock"]');
     if (adBtn) adBtn.classList.toggle('on', !!state.settings.adblock);
