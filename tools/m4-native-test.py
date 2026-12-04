@@ -64,11 +64,20 @@ class Quiet(SimpleHTTPRequestHandler):
                 pass
 
 
-def swift(sources, output):
+def swift(sources, output, with_quickjs=False):
     cmd = ['xcrun', 'swiftc', '-O']
     for name in FRAMEWORKS:
         cmd += ['-framework', name]
-    subprocess.run(cmd + [str(s) for s in sources] + ['-o', str(output)], check=True, cwd=ROOT)
+    links = []
+    if with_quickjs:
+        # M3 起 macapp 源码依赖 QuickJS 桥接（PageScriptRuntime/QuickJSHost），
+        # 编译测试时可执行文件需导入桥接头并链接 QuickJS 静态库。
+        cmd += ['-import-objc-header', str(ROOT / 'macapp' / 'AuroraQuickJS.h')]
+        qjs = ROOT / '.build' / 'quickjs' / 'libquickjs.a'
+        if not qjs.exists():
+            raise SystemExit('缺少 %s，请先运行 macapp/build.sh 构建 QuickJS' % qjs)
+        links.append(str(qjs))
+    subprocess.run(cmd + [str(s) for s in sources] + ['-o', str(output)] + links, check=True, cwd=ROOT)
 
 
 def main():
@@ -87,7 +96,7 @@ def main():
     # 1. 原生单元测试（与应用同一份 macapp 源码）
     tests = out / 'native-tests'
     app_sources = [p for p in sorted((ROOT / 'macapp').glob('*.swift')) if p.name != 'main.swift']
-    swift(app_sources + [ROOT / 'tests/native/NativePaintTests.swift'], tests)
+    swift(app_sources + [ROOT / 'tests/native/NativePaintTests.swift'], tests, with_quickjs=True)
     run = subprocess.run([str(tests)], cwd=ROOT, text=True, capture_output=True)
     (out / 'native-tests.log').write_text(run.stdout + run.stderr)
     results.append({'case': 'native-unit', 'passed': run.returncode == 0, 'exitCode': run.returncode,

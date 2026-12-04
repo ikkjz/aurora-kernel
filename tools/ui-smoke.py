@@ -70,9 +70,14 @@ def main():
     command = ['xcrun', 'swiftc', '-O']
     for name in FRAMEWORKS:
         command += ['-framework', name]
+    # M3 起 macapp 源码依赖 QuickJS 桥接：导入桥接头并链接 QuickJS 静态库
+    command += ['-import-objc-header', str(source / 'macapp/AuroraQuickJS.h')]
+    qjs = source / '.build/quickjs/libquickjs.a'
+    if not qjs.exists():
+        raise SystemExit('缺少 %s，请先运行 macapp/build.sh 构建 QuickJS' % qjs)
     command += [str(p) for p in sorted((source / 'macapp').glob('*.swift')) if p.name != 'main.swift']
     binary = contents / 'MacOS/Aurora'
-    command += [str(ROOT / 'tests/ui/ChromeSmoke.swift'), '-o', str(binary)]
+    command += [str(ROOT / 'tests/ui/ChromeSmoke.swift'), '-o', str(binary), str(qjs)]
     with (out / 'build.log').open('w') as log:
         subprocess.run(command, cwd=source, stdout=log, stderr=subprocess.STDOUT, check=True)
     subprocess.run(['codesign', '--force', '--deep', '--sign', '-', str(app)], capture_output=True, check=True)
