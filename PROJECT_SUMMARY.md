@@ -471,3 +471,46 @@ These values describe the inspected source, not a claim that all platform bundle
 Its most substantial custom work is the JavaScript HTML/CSS/layout/Canvas pipeline, supported by an incremental C++/WASM implementation. The native shells make ordinary browsing possible through WebKit/WebView2, while macOS additionally provides tab hibernation and the newest opt-in real-website custom-rendering workflow.
 
 It is a meaningful experimental renderer, not merely a WebView wrapper, but it is **not yet an independent, production-compatible browser engine**.
+
+---
+
+## 9. 验收汇报（2026-12-04，M1–M5 实跑）
+
+> 本节为本轮在 macOS（Intel i5-8210Y / macOS 14.8.7 / DPR 1）上的**实跑**验收记录，非历史数据引用。对应提交 `42485d9`（HEAD 与远端一致）。
+> 结论：M1、M2、M3、M5 达到验收标准；**M4 原生渲染/性能与 UI 烟测未通过**，不能宣称全部完成。
+
+### 9.1 通过项
+
+| 套件 | 结果 | 说明 |
+| --- | --- | --- |
+| M2 units | 4/4 PASS | forms / layout / resource / timeline |
+| M1·M2 app 渲染 | 11/11 PASS | baseline typeset·flex·table·forms·lab + interaction + rendering + fallback-performance + 3 个 negative |
+| M3 DOM 桥 | 18/18 PASS | 连续 5 次稳定；内联脚本经 QuickJS 构建/修改 DOM，内核渲染与静态 HTML 等价 |
+| M3 QuickJS / 生命周期 | PASS | smoke 6/6；原生自检 7/7（20 次导航后 live=1，无泄漏） |
+| M5 稳定性 | 26 项全 PASS | 崩溃恢复 10/10，单次崩溃影响面 1 个标签，退避/熔断正常 |
+| M5 内存基线 | valid=True | 50 标签 peak 652.9 MB / limit 653 MB |
+| M1 站点矩阵 p0 | 18/20 rendered（90%） | 失败：gitee、wikipedia（`zero-boxes`） |
+| M5 WPT 子集 | 43/63 | 既有结果（12-04），未在本轮重跑 |
+
+### 9.2 未通过项（如实记录）
+
+**M4 原生渲染（与 12-01 历史报告一致，非近期改动引入）**
+- `primitives`：linear gradient direction null
+- `images`：SVG 光栅化为纯白；GIF 动画 ticks=0
+- `media`：随文档滚动未生效（scrollY=0）
+- `scroll`：12 帧、丢 11 帧、p95 333 ms —— 本机性能下 60 Hz 目标难达标
+- 通过：`native-unit`、`text`
+
+**UI 烟测**
+- 编译通过，但 15 项布局断言失败（titlebar 共享内容区、tab 行高 44、omnibox 胶囊、新建标签按钮、溢出滚动、new tab 皮肤/品牌/宽度等）。
+- 判断：最近 UI 重构（设置面板重做、液态玻璃主题）后断言大概率滞后；需对照截图确认是否同时存在真实回归。
+
+### 9.3 本轮修复的测试基建缺口
+
+M3 引入 QuickJS 后，`macapp` 源码编译需要 `-import-objc-header macapp/AuroraQuickJS.h` 并链接 `.build/quickjs/libquickjs.a`。`tools/m4-native-test.py` 与 `tools/ui-smoke.py` 未同步该参数，导致两套件无法编译。已在 `42485d9` 补齐。
+
+### 9.4 后续待办
+
+1. 对照截图更新 `ui-smoke.py` 断言，区分断言滞后与真实 UI 回归。
+2. 排查 M4 `images`（SVG/GIF）与 `media` 滚动。
+3. 处理站点矩阵 gitee/wikipedia 的 `zero-boxes`。
