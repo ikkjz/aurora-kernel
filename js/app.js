@@ -242,39 +242,135 @@
     return node;
   }
 
-  function iconFailures() {
-    const cache = STORAGE.get('aurora3.iconFail', {});
+  const KNOWN_ICON_URLS = {
+    'github.com': 'https://github.githubassets.com/favicons/favicon.svg',
+    'www.github.com': 'https://github.githubassets.com/favicons/favicon.svg',
+    'developer.mozilla.org': 'https://developer.mozilla.org/favicon.ico',
+    'www.baidu.com': 'https://www.baidu.com/favicon.ico',
+    'baidu.com': 'https://www.baidu.com/favicon.ico',
+    'www.google.com': 'https://www.google.com/favicon.ico',
+    'google.com': 'https://www.google.com/favicon.ico',
+    'weibo.com': 'https://weibo.com/favicon.ico',
+    'www.weibo.com': 'https://weibo.com/favicon.ico'
+  };
+  const iconFailureMemory = Object.create(null);
+
+  function siteFallback() {
+    const node = el('span', 'avatar site fb');
+    node.setAttribute('aria-hidden', 'true');
+    node.innerHTML = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M4 12h16M12 4c2.5 2.2 2.5 13.8 0 16M12 4c-2.5 2.2-2.5 13.8 0 16"/></svg>';
+    return node;
+  }
+
+  function iconUrlCache() {
+    const cache = STORAGE.get('aurora3.iconUrls', {});
     return cache && typeof cache === 'object' ? cache : {};
   }
 
+  function rememberIcon(host, url) {
+    const cache = iconUrlCache();
+    cache[host] = { url: url, at: Date.now() };
+    STORAGE.set('aurora3.iconUrls', cache);
+  }
+
+  function iconLinks(html, pageUrl) {
+    const links = [];
+    const seen = Object.create(null);
+    const pattern = /<link\b[^>]*>/gi;
+    let match;
+    while ((match = pattern.exec(html))) {
+      const tag = match[0];
+      const rel = (tag.match(/\brel\s*=\s*["']([^"']+)["']/i) || [])[1] || '';
+      if (!/icon/i.test(rel)) continue;
+      let href = (tag.match(/\bhref\s*=\s*["']([^"']+)["']/i) || [])[1];
+      if (!href) continue;
+      href = href.replace(/&amp;/g, '&');
+      try {
+        const absolute = new URL(href, pageUrl).href;
+        if (!seen[absolute]) { seen[absolute] = true; links.push(absolute); }
+      } catch (e) { /* ignore invalid href */ }
+    }
+    return links;
+  }
+
+  function discoverIcon(pageUrl, host) {
+    if (typeof fetch !== 'function') return Promise.resolve('');
+    const timeout = new Promise(function (resolve) { setTimeout(function () { resolve(''); }, 6000); });
+    const request = fetch(pageUrl, { cache: 'no-store', credentials: 'omit' })
+      .then(function (response) { return response && response.ok ? response.text() : ''; })
+      .then(function (html) { return iconLinks(String(html || '').slice(0, 240000), pageUrl); })
+      .catch(function () { return []; });
+    return Promise.race([request, timeout]).then(function (links) {
+      if (links && links.length) {
+        rememberIcon(host, links[0]);
+        return links[0];
+      }
+      return '';
+    });
+  }
+
   function faviconFor(url, name) {
-    let target;
-    try {
-      const parsed = new URL(url);
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return avatar(name);
-      target = new URL('/favicon.ico', parsed.origin).href;
-    } catch (e) { return avatar(name); }
-    const failures = iconFailures();
-    if (Date.now() - (failures[new URL(url).hostname] || 0) < 7 * 24 * 3600 * 1000) return avatar(name);
+    let parsed;
+    try { parsed = new URL(url); } catch (e) { return siteFallback(); }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return siteFallback();
+    const host = parsed.hostname;
+    if (iconFailureMemory[host] && Date.now() - iconFailureMemory[host] < 10 * 60 * 1000) return siteFallback();
+
+    const cached = iconUrlCache()[host];
+    const candidates = [];
+    if (cached && cached.url && Date.now() - (cached.at || 0) < 7 * 24 * 3600 * 1000) candidates.push(cached.url);
+    if (KNOWN_ICON_URLS[host]) candidates.push(KNOWN_ICON_URLS[host]);
+    candidates.push(new URL('/favicon.ico', parsed.origin).href);
+
     const img = el('img', 'favicon');
     img.alt = '';
     img.loading = 'lazy';
     img.decoding = 'async';
     img.referrerPolicy = 'no-referrer';
+
     let settled = false;
-    const fail = function () {
+    let discovering = false;
+    let index = 0;
+    let timer = null;
+
+    const fallback = function () {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      const latest = iconFailures();
-      latest[new URL(url).hostname] = Date.now();
-      STORAGE.set('aurora3.iconFail', latest);
-      if (img.parentNode) img.parentNode.replaceChild(avatar(name), img);
+      iconFailureMemory[host] = Date.now();
+      if (img.parentNode) img.parentNode.replaceChild(siteFallback(), img);
     };
-    const timer = setTimeout(fail, 4000);
-    img.addEventListener('load', function () { settled = true; clearTimeout(timer); }, { once: true });
-    img.addEventListener('error', fail, { once: true });
-    img.src = target;
+    const tryNext = function () {
+      if (settled) return;
+      if (index < candidates.length) {
+        const src = candidates[index++];
+        img.src = src;
+        return;
+      }
+      if (discovering) { fallback(); return; }
+      discovering = true;
+      clearTimeout(timer);
+      timer = setTimeout(fallback, 8000);
+      discoverIcon(parsed.href, host).then(function (icon) {
+        if (settled) return;
+        if (!icon) { fallback(); return; }
+        candidates.push(icon);
+        tryNext();
+      });
+    };
+
+    img.addEventListener('load', function () {
+      if (settled || !img.src) return;
+      settled = true;
+      clearTimeout(timer);
+      rememberIcon(host, img.src);
+    });
+    img.addEventListener('error', function () {
+      if (!settled) tryNext();
+    });
+
+    timer = setTimeout(fallback, 8000);
+    tryNext();
     return img;
   }
 

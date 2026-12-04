@@ -649,6 +649,7 @@ body.is-scrolled .chrome {
 .avatar.site { background: var(--glass-soft); overflow: hidden; }
 .avatar.site img { width: 68%; height: 68%; object-fit: contain; }
 .avatar.site.fb { background: transparent; }
+.avatar.site.fb svg { width: 18px; height: 18px; fill: none; stroke: var(--text-soft); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 
 /* 右下角首页设置悬浮按钮 */
 .home-settings {

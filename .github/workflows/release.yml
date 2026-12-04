@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build Windows and macOS installers
+    name: Build Windows, macOS and iOS installers
     uses: ./.github/workflows/build-installers.yml
 
   publish:
