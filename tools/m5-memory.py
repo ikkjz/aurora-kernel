@@ -19,6 +19,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 LINE_RE = re.compile(
     r"MEMORY stage=(\S+) appFootprintMB=([\d.]+) webKitRSSMB=([\d.]+) observedTotalMB=([\d.]+)"
+    r"(?: helperCount=(\d+))?"
 )
 
 
@@ -64,13 +65,16 @@ def main() -> int:
 
     stages = []
     for match in LINE_RE.finditer(stdout):
+        helper_count = int(match.group(5)) if match.group(5) is not None else None
         stages.append({
             "stage": match.group(1),
             "appFootprintMB": float(match.group(2)),
             "webKitRSSMB": float(match.group(3)),
             "observedTotalMB": float(match.group(4)),
+            "helperCount": helper_count,
         })
     peak = max(stages, key=lambda s: s["observedTotalMB"]) if stages else None
+    measurement_valid = bool(peak and peak.get("helperCount", 0) and peak.get("webKitRSSMB", 0) > 0)
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -85,16 +89,19 @@ def main() -> int:
         "elapsedSeconds": round(time.time() - started, 1),
         "stages": stages,
         "peak": peak,
+        "measurementValid": measurement_valid,
+        "rssSource": "libproc",
         "baseline": {"referenceMB": 594, "limitMB": 653, "source": "CHANGELOG 1.3.0 50 标签稳定值 +10%"},
     }
     (out / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     if peak:
         print(f"peak {peak['observedTotalMB']:.1f} MB at stage={peak['stage']} "
-              f"(limit {report['baseline']['limitMB']} MB) -> {out/'report.json'}")
+              f"(helpers={peak.get('helperCount')}, valid={measurement_valid}, "
+              f"limit {report['baseline']['limitMB']} MB) -> {out/'report.json'}")
     else:
         print(f"no MEMORY lines (timedOut={timed_out}); see {out/'raw.log'}")
         return 1
-    return 0
+    return 0 if measurement_valid else 1
 
 
 if __name__ == "__main__":

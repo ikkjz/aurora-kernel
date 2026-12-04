@@ -98,12 +98,21 @@ extension DomBridge {
         if (!res || !res.ok) throw new Error((res && res.error) || ('dom op failed: ' + op));
         return res.value;
       }
+      // 句柄→包装对象缓存：同一内核节点必须映射到同一 JS 包装，
+      // 否则 h.nextSibling === sibling、node.parentNode === parent 等身份比较恒为 false。
+      // 内核侧 handle 递增分配且不复用，缓存安全。
+      var nodeCache = {};
       function makeNode(h) {
         if (h == null) return null;
+        var cached = nodeCache[h];
+        if (cached) return cached;
         var t = dom('getProperty', { handle: h, name: 'nodeType' });
-        if (t === 3) return new TextNode(h);
-        if (t === 1) return new Element(h);
-        return new Node(h);
+        var n;
+        if (t === 3) n = new TextNode(h);
+        else if (t === 1) n = new Element(h);
+        else n = new Node(h);
+        nodeCache[h] = n;
+        return n;
       }
       function prop(h, name) { return dom('getProperty', { handle: h, name: name }); }
 

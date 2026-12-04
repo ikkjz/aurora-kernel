@@ -156,7 +156,7 @@ AURORA_SELFTEST_WAIT=8 \
 
 ### M5 兼容与质量自检
 
-M5 的四项指标各有独立入口，产物写入 `test-results/`，汇总见 [M5-REPORT.md](M5-REPORT.md)。
+M5 的四项指标各有独立入口，产物写入 `test-results/`，汇总见 [M5-REPORT.md](M5-REPORT.md)。2026-12-04 实测：WPT 43/63、P0 18/20、全量 74/100、崩溃恢复 10/10、50 标签峰值 536.7 MB；WPT P0 模块 37/57 未达 70%。WPT 与站点矩阵支持 `--resume` 分批续跑，站点矩阵另支持 `--start`。
 
 ```bash
 # WPT 静态 reftest 子集（本地夹具 + wpt.live 上游用例）
