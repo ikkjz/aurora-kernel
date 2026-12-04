@@ -254,6 +254,8 @@
 
       this.onUpdate = options && options.onUpdate || function () {};
       this.onLog = options && options.onLog || function () {};
+      this.onFormSubmit = options && options.onFormSubmit || null;
+      this.onDocumentReady = options && options.onDocumentReady || null;
 
       // 沙箱存储桥：页面脚本的 localStorage / sessionStorage / cookie 按 origin 落到宿主存储
       this._sandboxIframe = null;
@@ -900,6 +902,7 @@
       this.stats.sandbox = sandboxWait;
       this.stats.load = performance.now() - t0;
       this.emitUpdate();
+      this.notifyDocumentReady();
     }
 
     /** 应用一份 HTML：解析 → 样式 → 布局 → 绘制 → 通知外壳 */
@@ -2719,8 +2722,35 @@
         if (request.method === 'GET') { this.openExternally(request.url, 'newtab'); return true; }
         this.log('warn', 'POST 表单仅支持当前标签'); return false;
       }
+      this.notifyFormSubmit(form, request);
       await this.navigate(request.url, request);
       return !this._loadError;
+    }
+
+    /** 表单即将提交：交给外壳/密码库读取凭据并决定是否提示保存。 */
+    notifyFormSubmit(form, request) {
+      if (typeof this.onFormSubmit !== 'function') return;
+      try {
+        const F = global.Aurora.Forms;
+        this.onFormSubmit({
+          engine: this,
+          form: form,
+          controls: F.formControls(form, this.doc),
+          request: request
+        });
+      } catch (e) {
+        this.log('warn', '表单提交回调失败：' + (e && e.message || e));
+      }
+    }
+
+    /** 终态文档布局完成：交给密码库做登录表单识别与自动填充。 */
+    notifyDocumentReady() {
+      if (typeof this.onDocumentReady !== 'function') return;
+      try {
+        this.onDocumentReady(this);
+      } catch (e) {
+        this.log('warn', '文档就绪回调失败：' + (e && e.message || e));
+      }
     }
 
     controlEdited(el) {

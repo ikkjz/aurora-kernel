@@ -587,7 +587,13 @@
     // onLog 需要知道日志属于哪个引擎，用闭包把实例带回去
     const engine = new global.Aurora.Engine(canvas, overlay, {
       onUpdate: function (eng, opts) { handleUpdate(eng, opts); },
-      onLog: function (entry) { handleLog(entry, engine); }
+      onLog: function (entry) { handleLog(entry, engine); },
+      onFormSubmit: function (payload) {
+        if (global.AuroraPasswords) global.AuroraPasswords.handleFormSubmit(payload);
+      },
+      onDocumentReady: function (eng) {
+        if (global.AuroraPasswords) global.AuroraPasswords.handleDocumentReady(eng);
+      }
     });
     tab.engine = engine;
     tab.container = page;
@@ -1022,7 +1028,7 @@
       searchWith(value);
     });
     const homeBtn = $('btn-home-settings');
-    if (homeBtn) homeBtn.addEventListener('click', function () { openSettings(homeBtn); });
+    if (homeBtn) homeBtn.addEventListener('click', function () { openSettings(); });
   }
 
   /* 液态玻璃：起始页滚动时加深外壳模糊与阴影，形成动态折射层次 */
@@ -1173,8 +1179,8 @@
   function handleTool(name, btn) {
     switch (name) {
       case 'download': openDownloads(btn); break;
-      case 'settings': openSettings(btn); break;
-      case 'adblock': toggleAdblock(btn); break;
+      case 'settings': openSettings(); break;
+      case 'adblock': toggleAdblock(); break;
       case 'ai': openAI(btn); break;
       case 'star': toggleFavorite(); break;
       case 'toolbox': openToolbox(btn); break;
@@ -1247,7 +1253,7 @@
     updateStarState();
   }
 
-  function toggleAdblock(anchor) {
+  function toggleAdblock() {
     state.settings.adblock = !state.settings.adblock;
     STORAGE.set('aurora3.settings', state.settings);
     // 每个标签的引擎各自记录是否已注入拦截样式，切换开关时统一复位
@@ -1255,10 +1261,6 @@
     applyToolVisibility();
     if (state.mode === 'page') currentEngine().refresh();
     toast(state.settings.adblock ? '已开启网页广告拦截' : '已关闭网页广告拦截');
-    if (state.pop && state.pop.kind === 'settings') {
-      closePopover();
-      openSettings(anchor);
-    }
   }
 
   function applyAdblock(engine) {
@@ -1602,149 +1604,205 @@
     });
   }
 
-  function openSettings(anchor) {
-    togglePopover(anchor, 'settings', function (pop) {
-      pop.appendChild(el('div', 'pop-title', '设置'));
+  function openSettings() {
+    if (state.modal && state.modal.kind === 'settings') return;
+    closePopover();
+    const dialog = el('section', 'aurora-modal settings-modal');
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('aria-modal', 'true');
+    dialog.tabIndex = -1;
 
-      const themeRow = el('div', 'pop-row');
-      const themeInfo = el('div');
-      themeInfo.appendChild(el('div', 'k', '外观主题'));
-      themeInfo.appendChild(el('div', 'sub', '液态玻璃、极光与系统跟随'));
-      const themeSel = el('select', 'sel');
-      Object.keys(THEMES).forEach(function (key) {
-        const opt = el('option', null, THEMES[key]);
-        opt.value = key;
-        if (themePref === key) opt.selected = true;
-        themeSel.appendChild(opt);
-      });
-      themeSel.addEventListener('change', function () {
-        setThemePref(this.value, true);
-        toast('主题已切换为 ' + THEMES[this.value]);
-      });
-      themeRow.appendChild(themeInfo);
-      themeRow.appendChild(themeSel);
-      pop.appendChild(themeRow);
+    const header = el('div', 'modal-head');
+    const titleWrap = el('div');
+    titleWrap.appendChild(el('h2', 'modal-title', '设置'));
+    titleWrap.appendChild(el('div', 'modal-subtitle', '外观、搜索、天气与隐私'));
+    header.appendChild(titleWrap);
+    header.appendChild(modalCloseButton('关闭设置'));
+    dialog.appendChild(header);
 
-      pop.appendChild(el('div', 'pop-sep'));
+    const body = el('div', 'settings-body');
 
-      const engineRow = el('div', 'pop-row');
-      const engineInfo = el('div');
-      engineInfo.appendChild(el('div', 'k', '搜索引擎'));
-      engineInfo.appendChild(el('div', 'sub', '起始页搜索使用'));
-      const select = el('select', 'sel');
-      Object.keys(SEARCH_ENGINES).forEach(function (key) {
-        const opt = el('option', null, SEARCH_ENGINES[key].name);
-        opt.value = key;
-        if (state.settings.searchEngine === key) opt.selected = true;
-        select.appendChild(opt);
-      });
-      select.addEventListener('change', function () {
-        state.settings.searchEngine = this.value;
-        STORAGE.set('aurora3.settings', state.settings);
-        toast('搜索引擎已切换为 ' + SEARCH_ENGINES[this.value].name);
-      });
-      engineRow.appendChild(engineInfo);
-      engineRow.appendChild(select);
-      pop.appendChild(engineRow);
-
-      const adRow = el('div', 'pop-row');
-      const adInfo = el('div');
-      adInfo.appendChild(el('div', 'k', '网页广告拦截'));
-      adInfo.appendChild(el('div', 'sub', '隐藏常见广告位'));
-      const adSwitch = el('button', 'switch' + (state.settings.adblock ? ' on' : ''));
-      adSwitch.type = 'button';
-      adSwitch.addEventListener('click', function () { toggleAdblock(anchor); });
-      adRow.appendChild(adInfo);
-      adRow.appendChild(adSwitch);
-      pop.appendChild(adRow);
-
-      /* ---------- 天气定位 ---------- */
-      pop.appendChild(el('div', 'pop-sep'));
-      pop.appendChild(el('div', 'pop-title', '天气定位'));
-
-      const geoRow = el('div', 'pop-row');
-      const geoInfo = el('div');
-      geoInfo.appendChild(el('div', 'k', '定位方式'));
-      geoInfo.appendChild(el('div', 'sub', '起始页天气使用'));
-      const geoSel = el('select', 'sel');
-      [['auto', '自动（GPS 优先）'], ['ip', 'IP 定位'], ['city', '自定义城市']].forEach(function (pair) {
-        const opt = el('option', null, pair[1]);
-        opt.value = pair[0];
-        if ((state.settings.geoMode || 'auto') === pair[0]) opt.selected = true;
-        geoSel.appendChild(opt);
-      });
-      geoRow.appendChild(geoInfo);
-      geoRow.appendChild(geoSel);
-      pop.appendChild(geoRow);
-
-      const cityWrap = el('div');
-      function renderCityRow() {
-        cityWrap.innerHTML = '';
-        if (state.settings.geoMode !== 'city') return;
-        const row = el('div', 'pop-row');
-        const input = el('input', 'sel');
-        input.type = 'text';
-        input.placeholder = (state.settings.geoCity && state.settings.geoCity.name) || '城市名，如 杭州';
-        const save = el('button', 'btn');
-        save.type = 'button';
-        save.textContent = '应用';
-        save.addEventListener('click', function () {
-          const name = input.value.trim();
-          if (!name) { toast('请输入城市名'); return; }
-          fetchJSON('https://geocoding-api.open-meteo.com/v1/search?name=' +
-            encodeURIComponent(name) + '&language=zh&count=1', 5000).then(function (j) {
-            const first = j && j.results && j.results[0];
-            if (!first) { toast('未找到城市：' + name); return; }
-            state.settings.geoCity = { name: first.name, lat: first.latitude, lon: first.longitude };
-            STORAGE.set('aurora3.settings', state.settings);
-            STORAGE.set('aurora3.geo', null);
-            toast('天气城市已设为 ' + first.name);
-            refreshWeather();
-          }, function () { toast('城市查询失败，请检查网络'); });
-        });
-        row.appendChild(input);
-        row.appendChild(save);
-        cityWrap.appendChild(row);
-      }
-      renderCityRow();
-      geoSel.addEventListener('change', function () {
-        state.settings.geoMode = this.value;
-        STORAGE.set('aurora3.settings', state.settings);
-        STORAGE.set('aurora3.geo', null);
-        renderCityRow();
-        refreshWeather();
-      });
-
-      pop.appendChild(cityWrap);
-
-      pop.appendChild(el('div', 'pop-sep'));
-      pop.appendChild(el('div', 'pop-title', '地址栏图标'));
-
-      ICON_ROWS.forEach(function (row) {
-        const name = row[0], label = row[1], locked = row[2];
-        const item = el('div', 'pop-row' + (locked ? ' locked' : ''));
-        item.appendChild(el('span', 'k', label));
-        if (locked) {
-          item.appendChild(el('span', 'sub', '常驻'));
-        } else {
-          const visible = state.settings.hiddenIcons.indexOf(name) < 0;
-          const sw = el('button', 'switch' + (visible ? ' on' : ''));
-          sw.type = 'button';
-          sw.addEventListener('click', function () {
-            const hidden = state.settings.hiddenIcons;
-            const idx = hidden.indexOf(name);
-            if (idx >= 0) hidden.splice(idx, 1); else hidden.push(name);
-            STORAGE.set('aurora3.settings', state.settings);
-            applyToolVisibility();
-            sw.classList.toggle('on', hidden.indexOf(name) < 0);
-          });
-          item.appendChild(sw);
+    const appearance = settingsSection('外观', '液态玻璃、极光与系统跟随');
+    const themeGrid = el('div', 'theme-grid');
+    Object.keys(THEMES).forEach(function (key) {
+      const card = el('button', 'theme-card' + (themePref === key ? ' active' : ''));
+      card.type = 'button';
+      card.setAttribute('data-theme-key', key);
+      card.appendChild(el('span', 'theme-preview theme-preview-' + key));
+      card.appendChild(el('span', 'theme-card-label', THEMES[key]));
+      card.addEventListener('click', function () {
+        setThemePref(key, true);
+        const cards = themeGrid.querySelectorAll('.theme-card');
+        for (let i = 0; i < cards.length; i++) {
+          cards[i].classList.toggle('active', cards[i].getAttribute('data-theme-key') === key);
         }
-        pop.appendChild(item);
+        toast('主题已切换为 ' + THEMES[key]);
       });
-
-      pop.appendChild(el('div', 'sub', '下载、设置与我的不可隐藏；其余图标可在设置中自由隐藏。'));
+      themeGrid.appendChild(card);
     });
+    appearance.appendChild(themeGrid);
+    body.appendChild(appearance);
+
+    const search = settingsSection('搜索', '起始页搜索使用');
+    const searchRow = settingsRow('搜索引擎', '');
+    const searchSel = el('select', 'sel');
+    Object.keys(SEARCH_ENGINES).forEach(function (key) {
+      const opt = el('option', null, SEARCH_ENGINES[key].name);
+      opt.value = key;
+      if (state.settings.searchEngine === key) opt.selected = true;
+      searchSel.appendChild(opt);
+    });
+    searchSel.addEventListener('change', function () {
+      state.settings.searchEngine = this.value;
+      STORAGE.set('aurora3.settings', state.settings);
+      toast('搜索引擎已切换为 ' + SEARCH_ENGINES[this.value].name);
+    });
+    searchRow.appendChild(searchSel);
+    search.appendChild(searchRow);
+    body.appendChild(search);
+
+    const privacy = settingsSection('隐私', '广告拦截与密码都只在本机处理');
+    const adRow = settingsRow('网页广告拦截', '隐藏常见广告位');
+    const adSwitch = el('button', 'switch' + (state.settings.adblock ? ' on' : ''));
+    adSwitch.type = 'button';
+    adSwitch.addEventListener('click', function () {
+      toggleAdblock();
+      adSwitch.classList.toggle('on', !!state.settings.adblock);
+    });
+    adRow.appendChild(adSwitch);
+    privacy.appendChild(adRow);
+
+    const pwRow = settingsRow('密码库', '加密保存账号；内置内核页面支持自动填充');
+    const pwButton = el('button', 'btn');
+    pwButton.type = 'button';
+    const pwVault = global.AuroraPasswords && global.AuroraPasswords.vault;
+    pwButton.textContent = pwVault && pwVault.isUnlocked() ? '打开' : (pwVault && pwVault.hasVault() ? '解锁' : '创建');
+    pwButton.addEventListener('click', function () {
+      closeModal();
+      if (global.AuroraPasswords) {
+        global.AuroraPasswords.openManager(state.mode === 'page' ? currentEngine().url : '');
+      }
+    });
+    pwRow.appendChild(pwButton);
+    privacy.appendChild(pwRow);
+    body.appendChild(privacy);
+
+    const weather = settingsSection('天气', '起始页天气使用');
+    const geoRow = settingsRow('定位方式', '');
+    const geoSel = el('select', 'sel');
+    [['auto', '自动（GPS 优先）'], ['ip', 'IP 定位'], ['city', '自定义城市']].forEach(function (pair) {
+      const opt = el('option', null, pair[1]);
+      opt.value = pair[0];
+      if ((state.settings.geoMode || 'auto') === pair[0]) opt.selected = true;
+      geoSel.appendChild(opt);
+    });
+    geoRow.appendChild(geoSel);
+    weather.appendChild(geoRow);
+
+    const cityWrap = el('div', 'settings-city');
+    function renderCityRow() {
+      cityWrap.innerHTML = '';
+      if (state.settings.geoMode !== 'city') return;
+      const row = settingsRow('城市', '');
+      const input = el('input', 'txt');
+      input.type = 'text';
+      input.placeholder = (state.settings.geoCity && state.settings.geoCity.name) || '城市名，如 杭州';
+      const apply = el('button', 'btn', '应用');
+      apply.type = 'button';
+      apply.addEventListener('click', function () {
+        const name = input.value.trim();
+        if (!name) { toast('请输入城市名'); return; }
+        fetchJSON('https://geocoding-api.open-meteo.com/v1/search?name=' +
+          encodeURIComponent(name) + '&language=zh&count=1', 5000).then(function (j) {
+          const first = j && j.results && j.results[0];
+          if (!first) { toast('未找到城市：' + name); return; }
+          state.settings.geoCity = { name: first.name, lat: first.latitude, lon: first.longitude };
+          STORAGE.set('aurora3.settings', state.settings);
+          STORAGE.set('aurora3.geo', null);
+          toast('天气城市已设为 ' + first.name);
+          refreshWeather();
+        }, function () { toast('城市查询失败，请检查网络'); });
+      });
+      row.appendChild(input);
+      row.appendChild(apply);
+      cityWrap.appendChild(row);
+    }
+    renderCityRow();
+    geoSel.addEventListener('change', function () {
+      state.settings.geoMode = this.value;
+      STORAGE.set('aurora3.settings', state.settings);
+      STORAGE.set('aurora3.geo', null);
+      renderCityRow();
+      refreshWeather();
+    });
+    weather.appendChild(cityWrap);
+    body.appendChild(weather);
+
+    const icons = settingsSection('地址栏图标', '下载、设置与我的不可隐藏');
+    ICON_ROWS.forEach(function (row) {
+      const name = row[0], label = row[1], locked = row[2];
+      const item = settingsRow(label, locked ? '常驻' : '');
+      if (!locked) {
+        const visible = state.settings.hiddenIcons.indexOf(name) < 0;
+        const sw = el('button', 'switch' + (visible ? ' on' : ''));
+        sw.type = 'button';
+        sw.addEventListener('click', function () {
+          const hidden = state.settings.hiddenIcons;
+          const idx = hidden.indexOf(name);
+          if (idx >= 0) hidden.splice(idx, 1); else hidden.push(name);
+          STORAGE.set('aurora3.settings', state.settings);
+          applyToolVisibility();
+          sw.classList.toggle('on', hidden.indexOf(name) < 0);
+        });
+        item.appendChild(sw);
+      }
+      icons.appendChild(item);
+    });
+    body.appendChild(icons);
+
+    const about = settingsSection('关于', '版本与更新');
+    const versionRow = settingsRow('当前版本', '');
+    versionRow.appendChild(el('code', 'settings-version', appVersionText()));
+    about.appendChild(versionRow);
+    const aboutRow = settingsRow('Aurora', '查看版本详情与检查更新');
+    const aboutButton = el('button', 'btn', '打开');
+    aboutButton.type = 'button';
+    aboutButton.addEventListener('click', function () {
+      closeModal();
+      openAbout();
+    });
+    aboutRow.appendChild(aboutButton);
+    about.appendChild(aboutRow);
+    body.appendChild(about);
+
+    dialog.appendChild(body);
+
+    const footer = el('div', 'settings-footer');
+    const done = el('button', 'btn primary', '完成');
+    done.type = 'button';
+    done.addEventListener('click', function () { closeModal(); });
+    footer.appendChild(done);
+    dialog.appendChild(footer);
+
+    openModal('settings', dialog, dialog, null);
+  }
+
+  function settingsSection(title, desc) {
+    const section = el('section', 'settings-section');
+    const head = el('div', 'settings-section-head');
+    head.appendChild(el('h3', 'settings-section-title', title));
+    if (desc) head.appendChild(el('div', 'settings-section-desc', desc));
+    section.appendChild(head);
+    return section;
+  }
+
+  function settingsRow(label, desc) {
+    const row = el('div', 'settings-row');
+    const info = el('div', 'settings-row-info');
+    info.appendChild(el('div', 'settings-row-label', label));
+    if (desc) info.appendChild(el('div', 'settings-row-desc', desc));
+    row.appendChild(info);
+    return row;
   }
 
   function openAI(anchor) {
@@ -1810,7 +1868,13 @@
       const items = [
         ['历史记录', function () { toast('已访问 ' + state.recents.length + ' 个页面'); closePopover(); }],
         ['书签', function () { openBookmarks(anchor); }],
-        ['设置', function () { openSettings(anchor); }],
+        ['密码', function () {
+          closePopover();
+          if (global.AuroraPasswords) {
+            global.AuroraPasswords.openManager(state.mode === 'page' ? currentEngine().url : '');
+          }
+        }],
+        ['设置', function () { closePopover(); openSettings(); }],
         ['关于 Aurora', function () { closePopover(); openAbout(); }]
       ];
       items.forEach(function (item) {
@@ -2621,6 +2685,15 @@
     overlay.classList.add('show');
     setTimeout(function () { overlay.classList.remove('show'); }, 6000);
   }
+
+  /* ---------------- 对外 UI 适配（密码库等模块复用） ---------------- */
+
+  global.AuroraUI = {
+    openModal: openModal,
+    closeModal: closeModal,
+    el: el,
+    toast: toast
+  };
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', init);
