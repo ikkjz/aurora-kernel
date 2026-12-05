@@ -31,6 +31,12 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
     private string title = "新标签页";
     private ImageSource? favicon;
     private bool isSuspended;
+    private string? kernelTargetUrl;
+    private KernelNavigationState? kernelState;
+    private bool showingCrashPage;
+
+    /// <summary>标签身份，用于崩溃恢复计数。</summary>
+    public string Id { get; } = Guid.NewGuid().ToString("N");
 
     /// <summary>最近一次被激活的时间，用于后台标签休眠时按"最近使用"排序保留活动标签。</summary>
     public DateTime ActivatedAt { get; set; } = DateTime.UtcNow;
@@ -70,9 +76,19 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
         private set => SetProperty(ref progress, value);
     }
 
-    public bool CanGoBack => webView.CoreWebView2?.CanGoBack == true;
-    public bool CanGoForward => webView.CoreWebView2?.CanGoForward == true;
+    public bool CanGoBack => IsKernelPage
+        ? kernelState?.CanGoBack == true
+        : webView.CoreWebView2?.CanGoBack == true;
+    public bool CanGoForward => IsKernelPage
+        ? kernelState?.CanGoForward == true
+        : webView.CoreWebView2?.CanGoForward == true;
     public double ZoomFactor => zoomFactor;
+
+    /// <summary>内核页正在渲染的真实 http(s) 地址；内置示例页为 null。</summary>
+    public string? KernelTargetUrl => kernelTargetUrl;
+
+    /// <summary>内核页通过 historySync 上报的导航状态。</summary>
+    public KernelNavigationState? KernelState => kernelState;
 
     public string Title
     {
@@ -92,6 +108,9 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
         {
             if (IsStartPage)
                 return "";
+            // 内核页优先展示真实网址，掩盖底层的 aurora.local 包装地址。
+            if (IsKernelPage && !string.IsNullOrEmpty(kernelTargetUrl))
+                return kernelTargetUrl!;
             if (showingErrorPage)
                 return lastRequestedUrl ?? "";
             if (webView.CoreWebView2?.Source is { } source)
@@ -100,11 +119,21 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
         }
     }
 
-    public string SessionUrl => IsStartPage
-        ? "aurora://start/"
-        : IsKernelPage
-            ? "aurora://kernel?page=typeset"
-            : DisplayUrl;
+    public string SessionUrl
+    {
+        get
+        {
+            if (IsStartPage)
+                return "aurora://start/";
+            if (IsKernelPage)
+            {
+                if (!string.IsNullOrEmpty(kernelTargetUrl))
+                    return "aurora://kernel?url=" + Uri.EscapeDataString(kernelTargetUrl!);
+                return lastRequestedUrl ?? "aurora://kernel?page=" + UrlResolver.DefaultKernelPage;
+            }
+            return DisplayUrl;
+        }
+    }
 
     public event PropertyChangedEventHandler? PropertyChanged;
     public event EventHandler? Changed;
@@ -139,11 +168,11 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
             await core.AddScriptToExecuteOnDocumentCreatedAsync(Scripts.ShellTheme(ThemeManager.IsDark));
             await core.AddScriptToExecuteOnDocumentCreatedAsync(Scripts.HideChrome());
             await core.AddScriptToExecuteOnDocumentCreatedAsync(Scripts.FetchBridge);
-            if (Kind == AuroraPageKind.Start)
-            {
-                await core.AddScriptToExecuteOnDocumentCreatedAsync(Scripts.ShellBridge);
-            }
-            else
+            // 内核页也需要外壳桥：urlSync/historySync/openExternal 均由它上报。
+            await core.AddScriptToExecuteOnDocumentCreatedAsync(Scripts.ShellBridge);
+            // 密码库载荷由外壳 DPAPI 解密后注入，页面无需直接接触加密文件。
+            await core.AddScriptToExecuteOnDocumentCreatedAsync(PasswordVaultStore.BuildInjectionScript());
+            if (Kind != AuroraPageKind.Start)
             {
                 await core.AddScriptToExecuteOnDocumentCreatedAsync(Scripts.KernelMode);
                 await core.AddScriptToExecuteOnDocumentCreatedAsync(Scripts.SerializeDom);
@@ -201,9 +230,30 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
         }
 
         showingErrorPage = false;
-        lastRequestedUrl = uri.AbsoluteUri;
+        showingCrashPage = false;
         Favicon = null;
-        Title = Kind == AuroraPageKind.Start ? "新标签页" : Kind == AuroraPageKind.Kernel ? "内核演示" : "加载中…";
+        if (IsKernelPage)
+        {
+            // 与 macOS 一致：真实 http(s) 地址统一包装成 aurora://kernel?url=...，
+            // 由自研内核渲染，而不是让 WebView2 直接加载远程页面。
+            if (uri.Scheme is "http" or "https")
+            {
+                kernelTargetUrl = uri.AbsoluteUri;
+                uri = UrlResolver.KernelUrl(uri) ?? uri;
+            }
+            else
+            {
+                kernelTargetUrl = UrlResolver.KernelTarget(uri);
+            }
+            kernelState = null;
+            Title = string.IsNullOrEmpty(kernelTargetUrl) ? "内核演示" : "加载中…";
+        }
+        else
+        {
+            kernelTargetUrl = null;
+            Title = Kind == AuroraPageKind.Start ? "新标签页" : "加载中…";
+        }
+        lastRequestedUrl = uri.AbsoluteUri;
         NotifyChanged();
         webView.CoreWebView2.Navigate(UrlResolver.ToWebUri(uri).AbsoluteUri);
     }
@@ -211,17 +261,107 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
     public void Reload()
     {
         EnsureResumed();
-        if (showingErrorPage && Uri.TryCreate(lastRequestedUrl, UriKind.Absolute, out var failedUri))
+        if (showingCrashPage || showingErrorPage)
         {
-            Navigate(failedUri);
-            return;
+            var target = SessionUrl;
+            if (Uri.TryCreate(target, UriKind.Absolute, out var recoverUri))
+            {
+                Navigate(recoverUri);
+                return;
+            }
         }
         showingErrorPage = false;
+        if (IsKernelPage)
+        {
+            _ = RunKernelCommandAsync("reload");
+            return;
+        }
         webView.CoreWebView2.Reload();
     }
 
-    public void GoBack() { EnsureResumed(); webView.CoreWebView2?.GoBack(); }
-    public void GoForward() { EnsureResumed(); webView.CoreWebView2?.GoForward(); }
+    public void GoBack()
+    {
+        EnsureResumed();
+        if (IsKernelPage)
+        {
+            _ = RunKernelCommandAsync("goBack");
+            return;
+        }
+        webView.CoreWebView2?.GoBack();
+    }
+
+    public void GoForward()
+    {
+        EnsureResumed();
+        if (IsKernelPage)
+        {
+            _ = RunKernelCommandAsync("goForward");
+            return;
+        }
+        webView.CoreWebView2?.GoForward();
+    }
+
+    /// <summary>内核页的导航由页面内引擎维护，外壳只下达命令；引擎缺失时退回宿主页刷新。</summary>
+    private async Task RunKernelCommandAsync(string command)
+    {
+        if (webView.CoreWebView2 is not { } core)
+            return;
+        try
+        {
+            var script = "(function(){var e=window.AuroraApp&&AuroraApp.engine;" +
+                         "if(!e||typeof e." + command + "!=='function')return false;" +
+                         "try{e." + command + "();}catch(err){return false;}return true;})()";
+            var result = await core.ExecuteScriptAsync(script);
+            if (!string.Equals(result, "true", StringComparison.OrdinalIgnoreCase))
+                core.Reload();
+        }
+        catch (InvalidOperationException)
+        {
+            // WebView 已销毁或页面正在切换，忽略；下一次导航会重建状态。
+        }
+    }
+
+    /// <summary>崩溃恢复：渲染进程重建后重新加载当前内核目标；首次失败时退避重试。</summary>
+    public void RecoverAfterCrash()
+    {
+        if (isSuspended)
+            return;
+        showingCrashPage = false;
+        var target = SessionUrl;
+        if (Uri.TryCreate(target, UriKind.Absolute, out var uri))
+            Navigate(uri);
+        else
+            webView.CoreWebView2?.Reload();
+    }
+
+    /// <summary>连续崩溃达到熔断阈值后的静态崩溃页。重试按钮由外壳处理，避免无限自动重启。</summary>
+    public void ShowCrashPage()
+    {
+        if (webView.CoreWebView2 is not { } core)
+            return;
+        showingCrashPage = true;
+        showingErrorPage = false;
+        kernelState = null;
+        Title = "页面已停止响应";
+        NotifyChanged();
+        core.NavigateToString("""
+            <!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+            <style>
+              body{margin:0;height:100vh;display:flex;align-items:center;justify-content:center;
+                font-family:"Microsoft YaHei UI",sans-serif;background:#f5f7f9;color:#242a35}
+              .box{max-width:420px;padding:32px;text-align:center}
+              h1{font-size:18px;margin:0 0 12px}
+              p{font-size:13px;color:#5b6472;line-height:1.6;margin:0 0 20px}
+              button{font-size:13px;padding:8px 22px;border:0;border-radius:8px;background:#2f6fed;color:#fff;cursor:pointer}
+            </style></head><body><div class="box">
+              <h1>这个页面连续崩溃，已停止自动恢复</h1>
+              <p>Aurora 已保存当前地址。你可以重试，或关闭此标签页。</p>
+              <button onclick="window.chrome.webview.postMessage({action:'retry'})">重新加载</button>
+            </div></body></html>
+            """);
+    }
+
+    public bool IsShowingCrashPage => showingCrashPage;
     public void OpenDevTools() => webView.CoreWebView2?.OpenDevToolsWindow();
 
     public async Task FindAsync(string query)
@@ -357,7 +497,9 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
         if (IsStartPage)
             Title = "新标签页";
         else if (IsKernelPage)
-            Title = "内核演示";
+            Title = !string.IsNullOrWhiteSpace(kernelState?.Title)
+                ? kernelState!.Title!
+                : string.IsNullOrEmpty(kernelTargetUrl) ? "内核演示" : "加载中…";
         else if (showingErrorPage)
             Title = "无法打开这个页面";
         else if (!string.IsNullOrWhiteSpace(raw))
@@ -377,12 +519,19 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
             ShowErrorPage(e.WebErrorStatus.ToString());
         NotifyChanged();
         if (e.IsSuccess)
+        {
+            if (!showingCrashPage)
+                owner.NotifyTabNavigationSucceeded(this);
             Finished?.Invoke(this, EventArgs.Empty);
+        }
         if (e.IsSuccess && Kind == AuroraPageKind.Web)
             _ = FetchFaviconAsync();
+        // 内核页的宿主是 aurora.local，真实站点图标只能按目标源抓取。
+        if (e.IsSuccess && IsKernelPage && !string.IsNullOrEmpty(kernelTargetUrl))
+            _ = FetchFaviconAsync(kernelTargetUrl);
     }
 
-    private async Task FetchFaviconAsync()
+    private async Task FetchFaviconAsync(string? fallbackPageUrl = null)
     {
         try
         {
@@ -391,7 +540,7 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
             var raw = await webView.CoreWebView2.ExecuteScriptAsync(script);
             var href = JsonSerializer.Deserialize<string>(raw) ?? "";
             if (string.IsNullOrWhiteSpace(href)
-                && Uri.TryCreate(webView.CoreWebView2.Source, UriKind.Absolute, out var pageUri))
+                && Uri.TryCreate(fallbackPageUrl ?? webView.CoreWebView2.Source, UriKind.Absolute, out var pageUri))
                 href = pageUri.GetLeftPart(UriPartial.Authority) + "/favicon.ico";
             if (!Uri.TryCreate(href, UriKind.Absolute, out var iconUri) || iconUri.Scheme is not ("http" or "https"))
                 return;
@@ -472,7 +621,6 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
     private void Core_WebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
     {
         var core = (CoreWebView2)sender!;
-        if (!IsTrustedAuroraMessage(core, e)) return;
         var message = e.WebMessageAsJson;
         try
         {
@@ -481,7 +629,16 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
             if (!root.TryGetProperty("action", out var actionElement))
                 return;
             var action = actionElement.GetString();
-            if (action is not ("navigate" or "fetch" or "font" or "history" or "openExternal" or "theme"))
+            // 崩溃页是外壳生成的静态页面（about:blank 来源），只接受重试动作。
+            if (showingCrashPage)
+            {
+                if (action == "retry")
+                    owner.RetryTabAfterCrash(this);
+                return;
+            }
+            if (!IsTrustedAuroraMessage(core, e)) return;
+            if (action is not ("navigate" or "fetch" or "font" or "history" or "openExternal" or "theme"
+                or "urlSync" or "historySync" or "fallback" or "vaultSave"))
                 return;
             var id = root.TryGetProperty("id", out var idElement) ? idElement.GetString() : null;
             var url = root.TryGetProperty("url", out var urlElement) ? urlElement.GetString() : null;
@@ -506,8 +663,39 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
                 _ = FetchAsync(id, fontUri, null, null, null, true);
             else if (action == "history")
                 _ = ReplyHistoryAsync(core);
-            else if (action == "openExternal" && id is not null)
-                _ = OpenUpdateExternalAsync(core, id, url);
+            else if (action == "urlSync")
+            {
+                if (!string.IsNullOrWhiteSpace(url) && Uri.TryCreate(url, UriKind.Absolute, out var syncedUri)
+                    && syncedUri.Scheme is "http" or "https")
+                {
+                    kernelTargetUrl = syncedUri.AbsoluteUri;
+                    NotifyChanged();
+                }
+            }
+            else if (action == "historySync")
+            {
+                if (root.TryGetProperty("state", out var stateElement) && stateElement.ValueKind == JsonValueKind.Object)
+                    ApplyKernelState(stateElement);
+            }
+            else if (action == "fallback")
+            {
+                // 与 macOS 行为一致：不再回退到 WebView2，由内核页自身的提示条告知用户。
+                System.Diagnostics.Debug.WriteLine("[Aurora] kernel fallback suppressed: " + url);
+            }
+            else if (action == "openExternal")
+            {
+                var mode = root.TryGetProperty("mode", out var modeElement) ? modeElement.GetString() : null;
+                if (id is not null)
+                    _ = OpenUpdateExternalAsync(core, id, url);
+                else
+                    owner.HandleExternalOpen(url, mode);
+            }
+            else if (action == "vaultSave")
+            {
+                var json = root.TryGetProperty("json", out var jsonElement) ? jsonElement.GetString() : null;
+                if (!string.IsNullOrEmpty(json) && !PasswordVaultStore.SaveJson(json))
+                    System.Diagnostics.Debug.WriteLine("[Aurora] vault save failed");
+            }
             else if (action == "theme")
             {
                 var theme = root.TryGetProperty("theme", out var themeElement) ? themeElement.GetString() : null;
@@ -517,6 +705,37 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
         catch (Exception ex) when (ex is JsonException or InvalidOperationException or KeyNotFoundException)
         {
         }
+    }
+
+    /// <summary>接收内核页的 historySync：标题、前进后退可用性、加载状态与真实地址。</summary>
+    private void ApplyKernelState(JsonElement state)
+    {
+        static string? Text(JsonElement element, string name) =>
+            element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
+                ? value.GetString()
+                : null;
+        static bool Flag(JsonElement element, string name) =>
+            element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.True;
+
+        var url = Text(state, "url");
+        var title = Text(state, "title");
+        var loading = Flag(state, "loading");
+        kernelState = new KernelNavigationState(
+            url, title, Flag(state, "canGoBack"), Flag(state, "canGoForward"), loading, Flag(state, "failed"));
+        if (!string.IsNullOrWhiteSpace(url) && Uri.TryCreate(url, UriKind.Absolute, out var kernelUrl)
+            && kernelUrl.Scheme is "http" or "https")
+            kernelTargetUrl = url;
+        if (!IsStartPage && !showingErrorPage)
+        {
+            if (!string.IsNullOrWhiteSpace(title))
+                Title = title!;
+            else if (string.IsNullOrEmpty(kernelTargetUrl))
+                Title = "内核演示";
+        }
+        IsLoading = loading;
+        OnPropertyChanged(nameof(CanGoBack));
+        OnPropertyChanged(nameof(CanGoForward));
+        NotifyChanged();
     }
 
     private async Task OpenUpdateExternalAsync(CoreWebView2 core, string id, string? url)
@@ -685,7 +904,7 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
     private void Core_ProcessFailed(object? sender, CoreWebView2ProcessFailedEventArgs e)
     {
         if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited)
-            webView.CoreWebView2.Reload();
+            owner.HandleTabProcessFailure(this);
     }
 
     private void WebView_KeyDown(object sender, KeyEventArgs e)
@@ -784,3 +1003,12 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
         webView.Dispose();
     }
 }
+
+/// <summary>内核页经 historySync 上报的导航状态。</summary>
+public sealed record KernelNavigationState(
+    string? Url,
+    string? Title,
+    bool CanGoBack,
+    bool CanGoForward,
+    bool Loading,
+    bool Failed);

@@ -22,7 +22,7 @@ public static class Scripts
         }
     }
 
-    /// <summary>仅注入 Aurora 自有页面：实际版本与固定下载页外部打开桥。</summary>
+    /// <summary>仅注入 Aurora 自有页面：实际版本、固定下载页外部打开桥与密码库持久化。</summary>
     public static string PlatformBridge() =>
         "(function () {if(window.top!==window||location.protocol!=='https:'||location.hostname!=='aurora.local')return;" +
         "window.__AURORA_APP_VERSION__=" + JsonSerializer.Serialize(AppVersion) + ";" +
@@ -35,17 +35,39 @@ public static class Scripts
         "var id='e'+(++seq);pending[id]=resolve;" +
         "try{window.chrome.webview.postMessage({action:'openExternal',id:id,url:String(url)});}" +
         "catch(e){delete pending[id];resolve({ok:false,error:'bridge unavailable'});}" +
-        "});};})();";
+        "});};" +
+        // 密码库载荷已由外壳用 DPAPI 加密落盘；页面只提供/接收序列化字符串。
+        "window.AuroraPlatform.saveVault=function(json){" +
+        "try{window.chrome.webview.postMessage({action:'vaultSave',json:String(json)});return true;}" +
+        "catch(e){return false;}};" +
+        "})();";
 
+    /// <summary>内核页与起始页通用的外壳桥；与 macOS WebViewFactory 的 AuroraShell 对齐。</summary>
     public const string ShellBridge = """
         (function () {
+          if (!window.chrome || !window.chrome.webview) { return; }
+          var native = window.chrome.webview;
           window.AuroraShell = {
             navigate: function (text) {
-              window.chrome.webview.postMessage({ action: 'navigate', text: String(text) });
+              native.postMessage({ action: 'navigate', text: String(text) });
             },
             history: function (cb) {
               window.__auroraHistoryCb = cb;
-              window.chrome.webview.postMessage({ action: 'history' });
+              native.postMessage({ action: 'history' });
+            },
+            urlSync: function (url) {
+              try { native.postMessage({ action: 'urlSync', url: String(url) }); } catch (e) { }
+            },
+            historySync: function (state) {
+              try { native.postMessage({ action: 'historySync', state: state || {} }); } catch (e) { }
+            },
+            fallback: function (url) {
+              try { native.postMessage({ action: 'fallback', url: String(url) }); } catch (e) { }
+            },
+            openExternal: function (url, mode) {
+              try {
+                native.postMessage({ action: 'openExternal', url: String(url), mode: String(mode || 'newtab') });
+              } catch (e) { }
             }
           };
         })();

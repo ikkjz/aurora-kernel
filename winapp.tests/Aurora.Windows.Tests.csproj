@@ -13,5 +13,8 @@
       <PrivateAssets>all</PrivateAssets>
     </PackageReference>
     <Compile Include="..\winapp\WindowPlacement.cs" Link="WindowPlacement.cs" />
+    <Compile Include="..\winapp\CrashRecovery.cs" Link="CrashRecovery.cs" />
+    <Compile Include="..\winapp\UrlResolver.cs" Link="UrlResolver.cs" />
+    <Compile Include="..\winapp\PasswordVaultStore.cs" Link="PasswordVaultStore.cs" />
   </ItemGroup>
 </Project>

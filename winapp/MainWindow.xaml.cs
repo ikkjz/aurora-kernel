@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
+using System.Net.Http;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -18,6 +19,7 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer metricsTimer = new() { Interval = TimeSpan.FromSeconds(3) };
     private readonly SessionSnapshot? initialSession;
     private readonly SystemMetrics systemMetrics = new();
+    private readonly CrashRecoveryTracker crashTracker = new();
     private CoreWebView2Environment? environment;
     private BrowserTab? activeTab;
     private bool restoringSession;
@@ -168,6 +170,80 @@ public partial class MainWindow : Window
 
     private async Task CreateTabAsync(Uri uri) => await CreateTabAsync(uri, true);
 
+    /// <summary>渲染进程崩溃：按退避策略恢复，连续崩溃达到阈值后显示静态崩溃页。</summary>
+    internal void HandleTabProcessFailure(BrowserTab tab)
+    {
+        var decision = crashTracker.Record(tab.Id, DateTimeOffset.UtcNow);
+        if (decision.Kind == CrashDecisionKind.GiveUp)
+        {
+            tab.ShowCrashPage();
+            ShowToast("页面连续崩溃，已停止自动恢复");
+            return;
+        }
+        _ = RecoverTabAsync(tab, decision.Delay);
+    }
+
+    private async Task RecoverTabAsync(BrowserTab tab, TimeSpan delay)
+    {
+        if (delay > TimeSpan.Zero)
+            await Task.Delay(delay);
+        if (tabs.Contains(tab))
+            tab.RecoverAfterCrash();
+    }
+
+    /// <summary>崩溃页上的“重新加载”：清除熔断记录后按会话地址重建。</summary>
+    internal void RetryTabAfterCrash(BrowserTab tab)
+    {
+        crashTracker.Reset(tab.Id);
+        tab.RecoverAfterCrash();
+    }
+
+    /// <summary>页面成功加载后清除该标签的崩溃累积计数。</summary>
+    internal void NotifyTabNavigationSucceeded(BrowserTab tab) => crashTracker.Reset(tab.Id);
+
+    /// <summary>内核页链接外溢：新标签、下载或系统协议交给外壳处理。</summary>
+    internal void HandleExternalOpen(string? url, string? mode)
+    {
+        if (string.IsNullOrWhiteSpace(url))
+            return;
+        switch (mode)
+        {
+            case "system":
+                if (!Uri.TryCreate(url, UriKind.Absolute, out var systemUri)
+                    || systemUri.Scheme is not ("mailto" or "tel"))
+                    return;
+                try
+                {
+                    Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+                }
+                catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+                {
+                }
+                return;
+            case "download":
+                if (Uri.TryCreate(url, UriKind.Absolute, out var downloadUri) && downloadUri.Scheme is "http" or "https")
+                    _ = DownloadWithToastAsync(downloadUri);
+                return;
+            default:
+                if (Uri.TryCreate(url, UriKind.Absolute, out var tabUri) && tabUri.Scheme is "http" or "https")
+                    _ = CreateTabAsync(tabUri);
+                return;
+        }
+    }
+
+    private async Task DownloadWithToastAsync(Uri uri)
+    {
+        try
+        {
+            ShowToast("正在下载：" + Path.GetFileName(uri.LocalPath));
+            await DownloadManager.DownloadAsync(uri, ShowToast);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException or UnauthorizedAccessException or TaskCanceledException)
+        {
+            ShowToast("下载失败：" + ex.Message);
+        }
+    }
+
     private void ActivateTab(BrowserTab tab)
     {
         activeTab = tab;
@@ -209,6 +285,7 @@ public partial class MainWindow : Window
         if (index < 0)
             return;
         var wasActive = ReferenceEquals(activeTab, tab);
+        crashTracker.Reset(tab.Id);
         tab.Changed -= Tab_Changed;
         tab.Dispose();
         ContentHost.Children.Remove(tab.WebView);
@@ -637,6 +714,35 @@ public partial class MainWindow : Window
                 restoreOk = !victim.IsSuspended;
             }
 
+            // 内核渲染证据：优先检查本次自测创建的标签，避免命中恢复的旧标签。
+            var kernelTab = created.LastOrDefault(t => t.IsKernelPage)
+                            ?? tabs.FirstOrDefault(t => t.IsKernelPage);
+            object? kernel = null;
+            if (kernelTab is not null)
+            {
+                string? engineStats = null;
+                try
+                {
+                    if (kernelTab.WebView.CoreWebView2 is { } core)
+                    {
+                        engineStats = await core.ExecuteScriptAsync(
+                            "(function(){var e=window.AuroraApp&&AuroraApp.engine;if(!e)return null;" +
+                            "var s=e.getStats?e.getStats():null;return JSON.stringify({url:e.url||'',title:e.title||''," +
+                            "nodes:(s&&s.nodes)||0,boxes:(s&&s.boxes)||0});})()");
+                    }
+                }
+                catch (InvalidOperationException)
+                {
+                }
+                kernel = new
+                {
+                    displayUrl = kernelTab.DisplayUrl,
+                    target = kernelTab.KernelTargetUrl,
+                    state = kernelTab.KernelState,
+                    engine = engineStats
+                };
+            }
+
             var report = new
             {
                 ok = error is null && restoreOk,
@@ -647,6 +753,7 @@ public partial class MainWindow : Window
                 live,
                 suspended,
                 restoreOk,
+                kernel,
                 error,
                 ts = DateTimeOffset.UtcNow.ToString("o")
             };
