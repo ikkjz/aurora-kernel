@@ -24,7 +24,7 @@ Please do not disclose vulnerability details in a public issue, discussion, or s
 
 https://github.com/ikkjz/aurora-kernel/security/advisories/new
 
-If that entry is unavailable, contact the maintainer privately through https://ikkjz.com. If you cannot establish a private channel, open an issue titled `[Security] Request private contact` containing no vulnerability details.
+If that entry is unavailable, contact the maintainer privately through https://ikkjz.com or i-kf@mail.ikekj.top . If you cannot establish a private channel, open an issue titled `[Security] Request private contact` containing no vulnerability details.
 
 Please include, where possible:
 
@@ -115,7 +115,7 @@ Aurora Browser & Kernel（以下简称 Aurora）是一个实验性跨平台浏�
 
 https://github.com/ikkjz/aurora-kernel/security/advisories/new
 
-如果该入口不可用，请通过维护者网站 https://ikkjz.com 私下联系。若仍无法建立私密渠道，可新建标题为 `[安全] 请求私下联系渠道` 的 Issue，正文不要包含任何漏洞细节。
+如果该入口不可用，请通过维护者网站 https://ikkjz.com或i-kf@mail.ikekj.top 私下联系。若仍无法建立私密渠道，可新建标题为 `[安全] 请求私下联系渠道` 的 Issue，正文不要包含任何漏洞细节。
 
 报告中请尽量包含：
 
