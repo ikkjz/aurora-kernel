@@ -226,6 +226,6 @@ AURORA_DEBUG=1 ./dist/Aurora.app/Contents/MacOS/Aurora
 
 ## 贡献者
 
-<a href="https://github.com/HKUDS/DeepTutor/graphs/contributors">
-  <img src="[https://contrib.rocks/image?repo=ikkjz/aurora-kernel&max=999]" alt="Contributors" />
+<a href="https://github.com/ikkjz/aurora-kernel/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=ikkjz/aurora-kernel&max=999" alt="Contributors" />
 </a>
