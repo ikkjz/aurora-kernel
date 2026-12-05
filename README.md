@@ -223,3 +223,9 @@ AURORA_DEBUG=1 ./dist/Aurora.app/Contents/MacOS/Aurora
 ## 许可证
 
 [GPL-3.0](LICENSE)
+
+## 贡献者
+
+<a href="https://github.com/HKUDS/DeepTutor/graphs/contributors">
+  <img src="[https://contrib.rocks/image?repo=ikkjz/aurora-kernel&max=999]" alt="Contributors" />
+</a>
