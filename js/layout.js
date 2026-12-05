@@ -987,6 +987,18 @@
     const borV = b.top + b.bottom;
     const bs = style.boxSizing === 'border-box';
 
+    // 父子外边距合并：父级无上边框/内边距且不建立 BFC 时，
+    // 父级上外边距取自身与首个流内块级子项上外边距的较大值（Blink BFC offset 语义）。
+    let marginTopPx = m.top.px;
+    if (box.type === 'block' && !opts.flexItem &&
+        !establishesNewFormattingContext(style) && p.top === 0 && b.top === 0) {
+      const childMT = firstChildMarginTop(box, ctx, cbW);
+      if (childMT > marginTopPx) {
+        marginTopPx = childMT;
+        box._collapsedFirstChildTop = true;
+      }
+    }
+
     let contentW = null;
     if (opts.forcedContentWidth != null) {
       contentW = opts.forcedContentWidth;
@@ -1042,11 +1054,11 @@
       mr = Math.max(0, cbW - outerW - ml);
     }
 
-    box.margin = { top: m.top.px, right: mr, bottom: m.bottom.px, left: ml };
+    box.margin = { top: marginTopPx, right: mr, bottom: m.bottom.px, left: ml };
     box.padding = { top: p.top, right: p.right, bottom: p.bottom, left: p.left };
     box.border = { top: b.top, right: b.right, bottom: b.bottom, left: b.left };
     box.x = opts.originX != null ? opts.originX : cb.x + ml;
-    box.y = opts.originY != null ? opts.originY : cb.y + m.top.px;
+    box.y = opts.originY != null ? opts.originY : cb.y + marginTopPx;
     box.w = outerW;
     box.contentX = box.x + b.left + p.left;
     box.contentY = box.y + b.top + p.top;
@@ -1064,6 +1076,19 @@
       contentH = Math.max(0, contentW / ratio);
     }
     const definiteH = contentH != null;
+    // 确定高度先应用 min/max，再作为后代百分比高度的基准；min 优先于 max。
+    function constrainHeight(value) {
+      if (style.maxHeight && style.maxHeight !== 'none') {
+        const v = len(style.maxHeight, cbH, style, ctx);
+        if (v != null) value = Math.min(value, bs ? v - padV - borV : v);
+      }
+      if (style.minHeight) {
+        const v = len(style.minHeight, cbH, style, ctx);
+        if (v != null) value = Math.max(value, bs ? v - padV - borV : v);
+      }
+      return Math.max(0, value);
+    }
+    if (definiteH) contentH = constrainHeight(contentH);
     box._definiteH = definiteH;
     box.contentH = definiteH ? contentH : 0;
     box.h = (definiteH ? contentH : 0) + padV + borV;
@@ -1104,15 +1129,7 @@
 
     if (!definiteH) {
       const bottom = box._contentBottom != null ? box._contentBottom : box.contentY;
-      contentH = Math.max(0, bottom - box.contentY);
-    }
-    if (style.minHeight) {
-      const v = len(style.minHeight, cbH, style, ctx);
-      if (v != null) contentH = Math.max(contentH, bs ? v - padV - borV : v);
-    }
-    if (style.maxHeight && style.maxHeight !== 'none') {
-      const v = len(style.maxHeight, cbH, style, ctx);
-      if (v != null) contentH = Math.min(contentH, bs ? v - padV - borV : v);
+      contentH = constrainHeight(Math.max(0, bottom - box.contentY));
     }
     contentH = Math.max(0, contentH);
     box.contentH = contentH;
@@ -1154,10 +1171,41 @@
     return false;
   }
 
+  function establishesNewFormattingContext(style) {
+    if (!style) return false;
+    if ((style.overflowX && style.overflowX !== 'visible') ||
+        (style.overflowY && style.overflowY !== 'visible')) return true;
+    if (style.float && style.float !== 'none') return true;
+    if (style.position === 'absolute' || style.position === 'fixed') return true;
+    const d = style.display;
+    return d === 'flow-root' || d === 'inline-block' || d === 'table-cell';
+  }
+
+  // 父级上外边距与第一个流内块级子项的上外边距合并（Blink 的 margin strut 语义）：
+  // 只有父级没有上边框/内边距且不建立 BFC 时才合并，取两者较大值。
+  function firstChildMarginTop(box, ctx, base) {
+    if (establishesNewFormattingContext(box.style)) return 0;
+    const edges = resolveEdges(box.style, base, ctx);
+    if (edges.p.top > 0 || edges.b.top > 0) return 0;
+    for (let i = 0; i < box.children.length; i++) {
+      const c = box.children[i];
+      const cs = c.style;
+      if (!cs || cs.position === 'absolute' || cs.position === 'fixed') continue;
+      if (cs.float && cs.float !== 'none') continue;
+      if (c.type !== 'block' && c.type !== 'flex' && c.type !== 'grid' && c.type !== 'table') continue;
+      const ce = resolveEdges(cs, base, ctx);
+      const mt = ce.m.top.auto ? 0 : ce.m.top.px;
+      return Math.max(mt, firstChildMarginTop(c, ctx, base));
+    }
+    return 0;
+  }
+
   function layoutBlockChildren(box, ctx) {
     const definiteH = box._definiteH ? box.contentH : undefined;
     let y = box.contentY;
     let bottom = y;
+    // 相邻块级兄弟的外边距合并（对照 WeasyPrint block.py / litehtml render_block）
+    let prevBlock = null;
 
     // 浮动游标：同一浮动行内依次排布，放不下就换行
     let floatRowTop = null;
@@ -1216,12 +1264,31 @@
         floatRowTop = null;
       }
 
-      layoutBox(child, { x: box.contentX, y: y, w: box.contentW, h: definiteH }, ctx, {});
-      bottom = Math.max(bottom, child.y + child.h + child.margin.bottom);
-      y = child.y + child.h + child.margin.bottom;
+      // 相邻兄弟：取两者外边距的较大值，而不是相加
+      const childEdges = resolveEdges(child.style, box.contentW, ctx);
+      const childMT = childEdges.m.top.auto ? 0 : childEdges.m.top.px;
+      let originY = null;
+      if (prevBlock) originY = prevBlock.bottomEdge + Math.max(prevBlock.marginBottom, childMT);
+      else if (box._collapsedFirstChildTop) originY = box.contentY; // 已与父级上外边距合并
+
+      layoutBox(child, { x: box.contentX, y: y, w: box.contentW, h: definiteH }, ctx,
+        originY != null ? { originY: originY } : {});
+
+      const childBottomEdge = child.y + child.h;
+      const effMB = Math.max(child.margin.bottom, child._childBottomMargin || 0);
+      prevBlock = { bottomEdge: childBottomEdge, marginBottom: effMB };
+      bottom = Math.max(bottom, childBottomEdge + child.margin.bottom);
+      y = childBottomEdge + child.margin.bottom;
     }
 
-    box._contentBottom = Math.max(bottom, box.contentY);
+    // 高度 auto 且无下内边距/边框时，最后一个块级子项的外边距与父级合并，不计入父级高度
+    if (!box._definiteH && prevBlock && box.padding.bottom === 0 && box.border.bottom === 0) {
+      box._childBottomMargin = prevBlock.marginBottom;
+      box.margin.bottom = Math.max(box.margin.bottom, prevBlock.marginBottom);
+      box._contentBottom = Math.max(prevBlock.bottomEdge, bottom - prevBlock.marginBottom, box.contentY);
+    } else {
+      box._contentBottom = Math.max(bottom, box.contentY);
+    }
   }
 
   function layoutFloat(box, parent, ctx, y) {
@@ -1986,6 +2053,8 @@
     const items = box.children.filter(function (c) {
       return c.style.position !== 'absolute' && c.style.position !== 'fixed';
     });
+    // grid order：自动放置按 order-modified document order（对照 Taffy）
+    items.sort(function (a, b) { return (a.style.order || 0) - (b.style.order || 0); });
 
     // repeat(auto-fill / auto-fit, minmax(X, 1fr)) 按容器宽度推导列数
     const autoRepeat = String(style.gridTemplateColumns || '')
@@ -2388,12 +2457,14 @@
     const mr = edges.m.right.auto ? 0 : edges.m.right.px;
 
     let content = null;
-    if (s.width && s.width !== 'auto') {
+    // 指定尺寸建议：flex-basis 优先，其次 width；无显式尺寸时按内容宽度。
+    const basis = s.flexBasis && s.flexBasis !== 'auto' && s.flexBasis !== 'content';
+    if (basis) {
+      const bp = len(s.flexBasis, cbW, s, ctx);
+      if (bp != null) content = s.boxSizing === 'border-box' ? bp - padH : bp;
+    } else if (s.width && s.width !== 'auto') {
       const wp = len(s.width, cbW, s, ctx);
       if (wp != null) content = s.boxSizing === 'border-box' ? wp - padH : wp;
-    } else if (s.flexBasis && s.flexBasis !== 'auto' && s.flexBasis !== 'content') {
-      const bp = len(s.flexBasis, cbW, s, ctx);
-      if (bp != null) content = bp;
     }
     if (content == null) {
       const mc = Math.max(0, Math.ceil(maxContentWidth(item, ctx, cbW) - padH));
@@ -2479,11 +2550,18 @@
       const bp = len(s.flexBasis, cbW, s, ctx);
       if (bp != null) specified = Math.max(0, bp);
     }
-    if (specified == null) return null;
     // 显式 min-width 优先于自动最小尺寸
     if (s.minWidth && s.minWidth !== 'auto') return null;
-    const contentSize = Math.max(0, contentMinWidth(item, ctx, cbW) - padH);
-    return Math.max(0, Math.min(contentSize, specified));
+    // 滚动容器不参与 content-based 最小尺寸
+    if (s.overflowX !== 'visible' || s.overflowY !== 'visible') return null;
+    let result = Math.max(0, contentMinWidth(item, ctx, cbW) - padH);
+    // 自动最小尺寸还要与指定尺寸建议取较小者，否则 width:100% 的项会被自身撑宽。
+    if (specified != null) result = Math.min(result, specified);
+    if (s.maxWidth && s.maxWidth !== 'none') {
+      const mv = len(s.maxWidth, cbW, s, ctx);
+      if (mv != null) result = Math.min(result, s.boxSizing === 'border-box' ? mv - padH : mv);
+    }
+    return Math.max(0, result);
   }
 
   function layoutFlex(box, ctx) {
@@ -2502,6 +2580,8 @@
     const items = box.children.filter(function (c) {
       return c.style.position !== 'absolute' && c.style.position !== 'fixed';
     });
+    // flex order：按 order-modified document order 排列（稳定排序）
+    items.sort(function (a, b) { return (a.style.order || 0) - (b.style.order || 0); });
 
     if (isRow) {
       const bases = items.map(function (item) { return flexBaseWidth(item, contentW, ctx); });
@@ -2527,6 +2607,7 @@
       }
 
       let y = contentY;
+      const lines = [];
       for (let g = 0; g < groups.length; g++) {
         const group = groups[g];
         let baseTotal = 0;
@@ -2588,7 +2669,7 @@
         for (let k = 0; k < group.length; k++) {
           const i = group[k];
           const item = items[i];
-          layoutBox(item, { x: cursor, y: y, w: contentW, h: undefined }, ctx,
+          layoutBox(item, { x: cursor, y: y, w: contentW, h: definiteH ? box.contentH : undefined }, ctx,
             { forcedContentWidth: widths[k], flexItem: true });
           if (item.style.margin.left === 'auto') {
             const targetX = contentX + contentW - item.w - item.margin.right;
@@ -2603,7 +2684,8 @@
           const item = laid[k];
           crossH = Math.max(crossH, item.h + item.margin.top + item.margin.bottom);
         }
-        if (definiteH) crossH = Math.max(crossH, box.contentH);
+        // 单行时交叉轴尺寸取容器尺寸；多行时每行保持自身高度，由 align-content 分配剩余空间。
+        if (definiteH && groups.length === 1) crossH = Math.max(crossH, box.contentH);
 
         // 拉伸
         for (let k = 0; k < laid.length; k++) {
@@ -2611,10 +2693,24 @@
           const align = item.style.alignSelf && item.style.alignSelf !== 'auto' ? item.style.alignSelf : alignItems;
           const autoHeight = !(item.style.height && item.style.height !== 'auto');
           if (align === 'stretch' && autoHeight) {
-            const targetH = crossH - item.margin.top - item.margin.bottom;
+            const targetH = Math.max(0, crossH - item.margin.top - item.margin.bottom);
             const padV = item.padding.top + item.padding.bottom + item.border.top + item.border.bottom;
-            item.h = Math.max(item.h, targetH);
-            item.contentH = Math.max(0, item.h - padV);
+            const bsItem = item.style.boxSizing === 'border-box';
+            let targetCH = Math.max(0, targetH - padV);
+            // stretch 同样受 min/max-height 约束
+            if (item.style.maxHeight && item.style.maxHeight !== 'none') {
+              const v = len(item.style.maxHeight, box.contentH, item.style, ctx);
+              if (v != null) targetCH = Math.min(targetCH, bsItem ? v - padV : v);
+            }
+            if (item.style.minHeight) {
+              const v = len(item.style.minHeight, box.contentH, item.style, ctx);
+              if (v != null) targetCH = Math.max(targetCH, bsItem ? v - padV : v);
+            }
+            // stretch 后的高度是后代百分比高度的基准，需要重新布局子树。
+            layoutBox(item, { x: item.x, y: item.y, w: contentW, h: definiteH ? box.contentH : undefined }, ctx, {
+              originX: item.x, originY: item.y, forcedContentWidth: item.contentW,
+              forcedContentHeight: Math.max(0, targetCH), flexItem: true
+            });
           }
         }
 
@@ -2674,9 +2770,56 @@
           }
         }
 
+        lines.push({ y: y, crossH: crossH, items: laid });
         y += crossH + gap;
       }
       box._contentBottom = Math.max(contentY, y - (groups.length ? gap : 0));
+
+      // align-content + wrap-reverse：多行时在交叉轴分配剩余空间
+      if (lines.length) {
+        const n = lines.length;
+        const total = lines.reduce(function (s, l) { return s + l.crossH; }, 0) + gap * (n - 1);
+        const free = definiteH ? Math.max(0, box.contentH - total) : 0;
+        let offset = 0;
+        let between = gap;
+        const ac = style.alignContent || 'stretch';
+        if (free > 0) {
+          if (ac === 'center') offset = free / 2;
+          else if (ac === 'flex-end' || ac === 'end') offset = free;
+          else if (ac === 'space-between' && n > 1) between = gap + free / (n - 1);
+          else if (ac === 'space-around') {
+            const u = free / n;
+            offset = u / 2;
+            between = gap + u;
+          } else if (ac === 'space-evenly') {
+            const u = free / (n + 1);
+            offset = u;
+            between = gap + u;
+          }
+        }
+        const containerCross = definiteH ? box.contentH : total;
+        const reverseWrap = wrap && style.flexWrap === 'wrap-reverse';
+        let cursor = offset;
+        for (let li = 0; li < n; li++) {
+          const line = lines[li];
+          const top = reverseWrap ?
+            contentY + containerCross - cursor - line.crossH :
+            contentY + cursor;
+          const delta = top - line.y;
+          if (delta) {
+            for (let k = 0; k < line.items.length; k++) shiftBox(line.items[k], 0, delta);
+          }
+          cursor += line.crossH + between;
+        }
+        let lineBottom = contentY;
+        for (let li = 0; li < n; li++) {
+          const its = lines[li].items;
+          for (let k = 0; k < its.length; k++) {
+            lineBottom = Math.max(lineBottom, its[k].y + its[k].h + its[k].margin.bottom);
+          }
+        }
+        box._contentBottom = Math.max(box.contentY, lineBottom);
+      }
     } else {
       // column
       let y = contentY;
@@ -2916,6 +3059,9 @@
       cw -= padH + borH;
       ch -= padV + borV;
     }
+    // flex 分配的主轴/交叉轴尺寸必须覆盖控件固有尺寸
+    if (opts.forcedContentWidth != null) cw = opts.forcedContentWidth;
+    if (opts.forcedContentHeight != null) ch = opts.forcedContentHeight;
     cw = Math.max(0, cw);
     ch = Math.max(0, ch);
 

@@ -613,12 +613,15 @@
       }
       return;
     }
-    if (p === 'gap') {
+    // gap / grid-gap 简写及 legacy 长写（grid-row-gap、grid-column-gap）
+    if (p === 'gap' || p === 'grid-gap') {
       const tokens = splitValues(value);
       raw['row-gap'] = tokens[0] || 'normal';
       raw['column-gap'] = tokens[1] || tokens[0] || 'normal';
       return;
     }
+    if (p === 'grid-row-gap') { raw['row-gap'] = value; return; }
+    if (p === 'grid-column-gap') { raw['column-gap'] = value; return; }
     if (p === 'background-position' || p === 'background-size' || p === 'background-repeat' ||
         p === 'background-color' || p === 'background-image' || p === 'box-shadow' ||
         p === 'text-dec' || p === 'border-radius') {
@@ -653,6 +656,13 @@
       const name = (comma === -1 ? inner : inner.slice(0, comma)).trim();
       const fallback = comma === -1 ? '' : inner.slice(comma + 1).trim();
       let replacement = custom[name];
+      if (replacement == null) {
+        // 兼容旧 WASM 解析产物：自定义属性名可能被小写化，按不区分大小写再查一次
+        const lower = name.toLowerCase();
+        for (const key in custom) {
+          if (key.toLowerCase() === lower) { replacement = custom[key]; break; }
+        }
+      }
       if (replacement == null) replacement = fallback;
       out += substituteVars(replacement, custom, d + 1);
       i = j + 1;
@@ -722,12 +732,14 @@
       flexWrap: 'nowrap',
       justifyContent: 'flex-start',
       alignItems: 'stretch',
+      alignContent: 'stretch',
       alignSelf: 'auto',
       justifyItems: 'stretch',
       justifySelf: 'auto',
       flexGrow: 0,
       flexShrink: 1,
       flexBasis: 'auto',
+      order: 0,
       rowGap: 'normal',
       columnGap: 'normal',
       gridTemplateColumns: null,
@@ -907,7 +919,9 @@
     }
     style.display = normalizeDisplay(dispValue);
 
-    style.boxSizing = (raw['box-sizing'] || 'content-box').toLowerCase();
+    const boxSizing = String(raw['box-sizing'] || 'content-box').trim().toLowerCase();
+    style.boxSizing = boxSizing === 'inherit' && parentStyle ? parentStyle.boxSizing
+      : (boxSizing === 'border-box' ? 'border-box' : 'content-box');
     style.position = (raw['position'] || 'static').toLowerCase();
     // 绝对/固定定位会把行内级元素块级化
     if (style.position === 'absolute' || style.position === 'fixed') {
@@ -918,6 +932,10 @@
       style.float = parentStyle && parentStyle.float ? parentStyle.float : 'none';
     } else if (/^(initial|unset|revert)$/.test(style.float)) {
       style.float = 'none';
+    }
+    // float 同样会把行内级元素块级化（CSS 2.1 §9.7）
+    if (style.float !== 'none' && (style.display === 'inline' || style.display === 'inline-block')) {
+      style.display = 'block';
     }
     style.visibility = raw['visibility'] || (parentStyle ? parentStyle.visibility : 'visible');
     style.direction = raw['direction'] || (parentStyle ? parentStyle.direction : 'ltr');
@@ -1120,7 +1138,12 @@
     if (raw['flex-wrap']) style.flexWrap = raw['flex-wrap'].toLowerCase();
     if (raw['justify-content']) style.justifyContent = raw['justify-content'].toLowerCase();
     if (raw['align-items']) style.alignItems = raw['align-items'].toLowerCase();
+    if (raw['align-content']) style.alignContent = raw['align-content'].toLowerCase();
     if (raw['align-self']) style.alignSelf = raw['align-self'].toLowerCase();
+    if (raw['order']) {
+      const o = parseInt(raw['order'], 10);
+      if (!isNaN(o)) style.order = o;
+    }
     if (raw['justify-items']) style.justifyItems = raw['justify-items'].toLowerCase();
     if (raw['justify-self']) style.justifySelf = raw['justify-self'].toLowerCase();
     if (raw['flex-grow']) {
@@ -1484,6 +1507,16 @@
       }
       const pseudoSink = ctx.hasPseudo ? {} : null;
       const style = computeStyle(el, parentStyle, ctx, null, pseudoSink);
+      // display:contents 不生成盒，块级化依据真正的布局父级，而非 DOM 直接父级。
+      let layoutParent = el.parent;
+      while (layoutParent && layoutParent._style && layoutParent._style.display === 'contents') {
+        layoutParent = layoutParent.parent;
+      }
+      const parentDisplay = layoutParent && layoutParent._style && layoutParent._style.display;
+      if ((parentDisplay === 'flex' || parentDisplay === 'grid') &&
+          (style.display === 'inline' || style.display === 'inline-block')) {
+        style.display = 'block';
+      }
       el._style = style;
       if (style.transitions && style.transitions.length) {
         transitionElements.push(el);

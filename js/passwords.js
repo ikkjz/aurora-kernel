@@ -17,6 +17,20 @@
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
 
+  /* Windows 外壳会在文档创建前注入 DPAPI 解密后的载荷；写入时同步回存外壳，
+     localStorage 仅作为非 Windows 环境与迁移期的回退。 */
+  function savePayload(payload) {
+    root.__AURORA_VAULT_PAYLOAD__ = payload;
+    try {
+      if (root.localStorage) root.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    } catch (e) { /* 配额或隐私模式受限时仅依赖外壳存储 */ }
+    try {
+      if (root.AuroraPlatform && typeof root.AuroraPlatform.saveVault === 'function') {
+        root.AuroraPlatform.saveVault(JSON.stringify(payload));
+      }
+    } catch (e) { /* 非 Windows 外壳时忽略 */ }
+  }
+
   /* ---------------- 编码与加密 ---------------- */
 
   function toBase64(bytes) {
@@ -134,6 +148,8 @@
 
     get payload() {
       try {
+        const injected = root.__AURORA_VAULT_PAYLOAD__;
+        if (injected) return typeof injected === 'string' ? JSON.parse(injected) : injected;
         const raw = root.localStorage && root.localStorage.getItem(STORAGE_KEY);
         return raw ? JSON.parse(raw) : null;
       } catch (e) { return null; }
@@ -179,7 +195,7 @@
         createdAt: Date.now(),
         updatedAt: Date.now()
       };
-      root.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+      savePayload(payload);
       this.key = key;
       this.entries = [];
       this.touch();
@@ -210,7 +226,7 @@
       payload.iv = encrypted.iv;
       payload.data = encrypted.data;
       payload.updatedAt = Date.now();
-      root.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+      savePayload(payload);
       this.touch();
       this.emit();
     }
