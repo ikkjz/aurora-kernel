@@ -5,6 +5,8 @@ build/
 # wasm 内核为构建产物，由 kernel/build-wasm.sh 生成
 assets/kernel.wasm
 .screenshots/
+# VitePress 开发缓存（构建产物 dist/ 已被上面的规则忽略）
+docs/.vitepress/cache/
 .trae/
 .trae-html-share-packages/
 .workbuddy/

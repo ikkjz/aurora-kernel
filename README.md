@@ -220,6 +220,18 @@ AURORA_DEBUG=1 ./dist/Aurora.app/Contents/MacOS/Aurora
 
 路线图：[#1](https://github.com/ikkjz/aurora-kernel/issues/1) · 新手任务：[#2](https://github.com/ikkjz/aurora-kernel/issues/2)
 
+## 文档站点
+
+`docs/` 下是 VitePress 文档站，包含项目介绍、安装流程、配置说明与开发者文档：
+
+```bash
+cd docs
+pnpm install
+pnpm dev
+```
+
+推送到 `main` 且改动 `docs/**` 时，`.github/workflows/docs.yml` 会构建并部署到 GitHub Pages（需在仓库设置中将 Pages 源设为 GitHub Actions）。
+
 ## 许可证
 
 [GPL-3.0](LICENSE)
