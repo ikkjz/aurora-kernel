@@ -84,9 +84,12 @@ public static class PasswordVaultStore
     public static string BuildInjectionScript()
     {
         var json = LoadJson();
-        return json is null
+        var body = json is null
             ? "window.__AURORA_VAULT_PAYLOAD__=null;"
             : "window.__AURORA_VAULT_PAYLOAD__=" + json + ";";
+        // 只对 Aurora 虚拟主机注入：即使未来标签误载远程文档，也不会把设备密钥交给页面。
+        return "(function(){if(window.top!==window||location.protocol!=='https:'||" +
+               "location.hostname!=='aurora.local')return;" + body + "})();";
     }
 
     private static byte[]? Protect(byte[] data) => Transform(data, protect: true);

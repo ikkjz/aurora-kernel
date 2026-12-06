@@ -94,8 +94,12 @@ final class AuroraKernelBridge: NSObject, WKScriptMessageHandler {
     }
 
     static func trustedHostURL(_ url: URL) -> Bool {
-        url.scheme?.lowercased() == "aurora" && ["start", "kernel"].contains(url.host?.lowercased() ?? "")
-            && ["", "/", "/index.html"].contains(url.path) && url.user == nil && url.password == nil && url.port == nil
+        guard url.scheme?.lowercased() == "aurora",
+              url.user == nil, url.password == nil, url.port == nil else { return false }
+        let host = url.host?.lowercased() ?? ""
+        if host == "settings" { return true }
+        return ["start", "kernel"].contains(host)
+            && ["", "/", "/index.html"].contains(url.path)
     }
 
     private func handleFetch(_ message: WKScriptMessage) { handleResource(message, binary: false) }
@@ -360,7 +364,7 @@ enum Scripts {
         """
         (function () {
           if (window.top !== window || location.protocol !== 'aurora:' ||
-              (location.hostname !== 'start' && location.hostname !== 'kernel')) return;
+              (location.hostname !== 'start' && location.hostname !== 'kernel' && location.hostname !== 'settings')) return;
           window.__AURORA_APP_VERSION__ = "\(AuroraKernelBridge.jsString(version))";
           var pending = {}, seq = 0;
           window.__auroraOpenExternalResolve = function (id, payload) {
@@ -395,7 +399,7 @@ enum Scripts {
     (function () {
       if (!window.webkit || !window.webkit.messageHandlers || !window.webkit.messageHandlers.auroraFetch) return;
       // WKUserScripts are attached to a configuration, not an origin. Do nothing after remote navigation.
-      if (location.protocol !== 'aurora:' || !/^(start|kernel)$/.test(location.hostname)) return;
+      if (location.protocol !== 'aurora:' || !/^(start|kernel|settings)$/.test(location.hostname)) return;
       var native = window.webkit.messageHandlers.auroraFetch;
       var fontNative = window.webkit.messageHandlers.auroraFont;
       var originalFetch = window.fetch.bind(window);
@@ -579,7 +583,7 @@ enum Scripts {
     /// openExternal 把 _blank/下载/非 http 链接交给外壳 WebKit/系统处理
     static let shellBridge = """
     (function () {
-      if (location.protocol !== 'aurora:' || !/^(start|kernel)$/.test(location.hostname)) return;
+      if (location.protocol !== 'aurora:' || !/^(start|kernel|settings)$/.test(location.hostname)) return;
       window.AuroraShell = {
         navigate: function (text) {
           try {

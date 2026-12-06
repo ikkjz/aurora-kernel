@@ -18,6 +18,8 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
     private let kernelButton = NSButton()
     private let downloadsButton = NSButton()
     private let translateButton = NSButton()
+    private let aiButton = NSButton()
+    private let settingsButton = NSButton()
     private let toastLabel = NSTextField(labelWithString: "")
     private var toastTimer: Timer?
 
@@ -185,6 +187,14 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
                             tooltip: "翻译当前网页", action: #selector(showTranslationMenu))
         toolbar.addSubview(translateButton)
 
+        configureToolButton(aiButton, symbol: "sparkles",
+                            tooltip: "AI 助手", action: #selector(toggleAIAssistant))
+        toolbar.addSubview(aiButton)
+
+        configureToolButton(settingsButton, symbol: "gearshape",
+                            tooltip: "设置", action: #selector(openSettingsPage))
+        toolbar.addSubview(settingsButton)
+
         NSLayoutConstraint.activate([
             navStack.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 12),
             navStack.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
@@ -204,8 +214,14 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
             omnibox.centerYAnchor.constraint(equalTo: omniboxContainer.centerYAnchor),
             omnibox.heightAnchor.constraint(equalToConstant: 20),
 
-            translateButton.trailingAnchor.constraint(equalTo: downloadsButton.leadingAnchor, constant: -6),
+            translateButton.trailingAnchor.constraint(equalTo: aiButton.leadingAnchor, constant: -6),
             translateButton.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
+
+            aiButton.trailingAnchor.constraint(equalTo: settingsButton.leadingAnchor, constant: -6),
+            aiButton.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
+
+            settingsButton.trailingAnchor.constraint(equalTo: downloadsButton.leadingAnchor, constant: -6),
+            settingsButton.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
 
             downloadsButton.trailingAnchor.constraint(equalTo: kernelButton.leadingAnchor, constant: -6),
             downloadsButton.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
@@ -540,6 +556,23 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
 
     @objc func openKernelDemo() {
         createTab(url: URL(string: "aurora://kernel?page=typeset")!)
+    }
+
+    /// 右侧 AI 助手：只在 Aurora 自有页面里存在，其他页面静默忽略
+    @objc func toggleAIAssistant() {
+        activeTab?.webView?.evaluateJavaScript("window.AuroraAI && window.AuroraAI.toggle();",
+                                               completionHandler: nil)
+    }
+
+    /// 打开内置设置页（aurora://settings）；已有起始页标签时复用，否则新建标签避免关闭当前页面
+    @objc func openSettingsPage() {
+        guard let url = URL(string: "aurora://settings") else { return }
+        if let tab = activeTab, tab.kind == .start {
+            tab.load(url)
+            updateChrome()
+        } else {
+            createTab(url: url)
+        }
     }
 
     /// 菜单/快捷键“用自研内核打开当前页”：仅当活动标签为 http(s) 时新建自研标签

@@ -152,6 +152,43 @@ enum IOSScripts {
           }
         });
       };
+      var aiPending = {}, aiSeq = 0;
+      window.__auroraAIFetchResolve = function (id, payload) {
+        var task = aiPending[id];
+        if (!task) return;
+        delete aiPending[id];
+        if (!payload || payload.error) {
+          task.reject(new Error((payload && payload.error) || 'request failed'));
+          return;
+        }
+        var status = payload.status || 0;
+        var text = payload.body || '';
+        task.resolve({
+          ok: status >= 200 && status < 300,
+          status: status,
+          text: function () { return Promise.resolve(text); },
+          json: function () { return Promise.resolve(JSON.parse(text || 'null')); }
+        });
+      };
+      window.AuroraPlatform.aiFetch = function (url, options) {
+        return new Promise(function (resolve, reject) {
+          var id = 'a' + (++aiSeq);
+          aiPending[id] = { resolve: resolve, reject: reject };
+          options = options || {};
+          try {
+            window.webkit.messageHandlers.auroraAIFetch.postMessage({
+              id: id,
+              url: String(url),
+              method: String(options.method || 'POST'),
+              headers: options.headers || {},
+              body: options.body == null ? null : String(options.body)
+            });
+          } catch (e) {
+            delete aiPending[id];
+            reject(e);
+          }
+        });
+      };
     })();
     """
 

@@ -271,6 +271,12 @@
                 <Button Width="42" Height="30" Margin="3,0,0,0" Background="Transparent" BorderThickness="0"
                         Foreground="{DynamicResource AccentBrush}" FontSize="12" Cursor="Hand" Click="Kernel_Click"
                         ToolTip="打开 Aurora 自研内核演示">内核</Button>
+                <Button Width="34" Height="30" Margin="3,0,0,0" Background="Transparent" BorderThickness="0"
+                        Foreground="{DynamicResource AccentBrush}" FontSize="12" Cursor="Hand" Click="AI_Click"
+                        ToolTip="AI 助手">AI</Button>
+                <Button Style="{StaticResource IconButtonStyle}" Margin="3,0,0,0" Click="Settings_Click" ToolTip="设置">
+                    <TextBlock Text="&#xE713;" FontFamily="Segoe MDL2 Assets" FontSize="15" />
+                </Button>
                 <Button Style="{StaticResource IconButtonStyle}" Margin="6,0,0,0" Click="Menu_Click" ToolTip="浏览器菜单">
                     <Button.ContextMenu>
                         <ContextMenu>
@@ -280,6 +286,8 @@
                             <MenuItem Header="前进" Click="Forward_Click" />
                             <MenuItem Header="重新加载" Click="Reload_Click" />
                             <MenuItem Header="翻译此页" Click="Translate_Click" />
+                            <MenuItem Header="AI 助手" Click="AI_Click" />
+                            <MenuItem Header="设置" Click="Settings_Click" />
                             <Separator />
                             <MenuItem Header="开发者工具" Click="DevTools_Click" InputGestureText="Ctrl+Shift+I" />
                             <MenuItem Header="下载目录" Click="Downloads_Click" />

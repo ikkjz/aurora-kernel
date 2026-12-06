@@ -18,6 +18,10 @@ final class AuroraSchemeHandler: NSObject, WKURLSchemeHandler {
             return
         }
         var path = url.path
+        // aurora://settings/<section> 统一回落到起始页，由前端读取 location 还原分类
+        if url.host?.lowercased() == "settings" {
+            path = "/index.html"
+        }
         if path.isEmpty || path == "/" {
             path = "/index.html"
         }

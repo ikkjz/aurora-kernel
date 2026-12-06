@@ -57,8 +57,8 @@ jobs:
       - name: Check version sources
         run: node tools/version.mjs --check
 
-      - name: Test update, version, and password logic
-        run: node --test tools/update.test.mjs tools/version.test.mjs tools/passwords.test.mjs
+      - name: Test update, version, password, and AI logic
+        run: node --test tools/update.test.mjs tools/version.test.mjs tools/passwords.test.mjs tools/ai.test.mjs
 
       - name: Test Windows application
         run: dotnet test winapp.tests/Aurora.Windows.Tests.csproj -c Release

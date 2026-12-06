@@ -98,12 +98,41 @@
     } catch (e) { /* 无 matchMedia 时保持当前主题 */ }
   })();
 
-  const DEFAULT_SETTINGS = { searchEngine: 'baidu', hiddenIcons: [], adblock: false, geoMode: 'auto', geoCity: null };
+  const DEFAULT_SETTINGS = {
+    searchEngine: 'baidu',
+    hiddenIcons: [],
+    adblock: false,
+    geoMode: 'auto',
+    geoCity: null,
+    nickname: '',
+    customSearch: null,
+    bookmarkBarMode: 'auto',
+    pageWidth: 0,
+    perfTier: '',
+    accent: 'aurora',
+    reduceMotion: false,
+    highContrast: false,
+    autoSavePasswords: true,
+    memorySaver: false,
+    clearSiteDataOnStart: false,
+    stripTracking: false,
+    downloadAsk: true,
+    downloadShowAfter: true,
+    downloadDir: '',
+    sitePermissions: {},
+    aiProvider: 'deepseek',
+    aiConfigs: {},
+    aiCustom: [],
+    aiTranslateMode: 'replace',
+    aiTranslatePrompt: true
+  };
 
   const SEARCH_ENGINES = {
     baidu: { name: '百度', url: 'https://www.baidu.com/s?wd=' },
     google: { name: '谷歌', url: 'https://www.google.com/search?q=' },
-    bing: { name: '微软 Bing', url: 'https://www.bing.com/search?q=' }
+    bing: { name: '微软 Bing', url: 'https://www.bing.com/search?q=' },
+    duckduckgo: { name: 'DuckDuckGo', url: 'https://duckduckgo.com/?q=' },
+    sogou: { name: '搜狗', url: 'https://www.sogou.com/web?query=' }
   };
 
   const ICON_ROWS = [
@@ -201,6 +230,173 @@
     goForward: function () {},
     refresh: function () {}
   };
+
+  function freshDefaultSettings() {
+    return JSON.parse(JSON.stringify(DEFAULT_SETTINGS));
+  }
+
+  /* ---------------- 设置应用：主题色 / 无障碍 / 内存 / 网站权限 ---------------- */
+
+  function applyAccent(key, persist) {
+    const value = key && key !== 'aurora' ? String(key) : '';
+    if (value) document.documentElement.dataset.accent = value;
+    else document.documentElement.removeAttribute('data-accent');
+    state.settings.accent = value || 'aurora';
+    if (persist) STORAGE.set('aurora3.settings', state.settings);
+  }
+
+  function applyAccessibility(persist) {
+    const root = document.documentElement;
+    root.classList.toggle('reduce-motion', !!state.settings.reduceMotion);
+    root.classList.toggle('high-contrast', !!state.settings.highContrast);
+    if (persist) STORAGE.set('aurora3.settings', state.settings);
+  }
+
+  /** 站点缓存：定位、天气与图标缓存；账号、书签与密码库不在其中 */
+  function clearSiteCaches() {
+    STORAGE.set('aurora3.geo', null);
+    STORAGE.set('aurora3.weather', null);
+    STORAGE.set('aurora3.iconUrls', {});
+  }
+
+  function clearBrowsingData(options) {
+    const opts = options || {};
+    if (opts.history) {
+      state.recents = [];
+      STORAGE.set('aurora3.recent', []);
+      renderRecent();
+    }
+    if (opts.icons) STORAGE.set('aurora3.iconUrls', {});
+    if (opts.siteData) clearSiteCaches();
+  }
+
+  /** 隐私：移除常见跟踪参数（utm_*、fbclid、gclid 等） */
+  function stripTrackingParams(text) {
+    if (!state.settings.stripTracking || !/^https?:\/\//i.test(text)) return text;
+    const pattern = /^(utm_.+|fbclid|gclid|gclsrc|dclid|msclkid|mc_cid|mc_eid|igshid|yclid|_openstat|spm)$/i;
+    try {
+      const url = new URL(text);
+      const keys = [];
+      url.searchParams.forEach(function (value, key) { keys.push(key); });
+      let changed = false;
+      keys.forEach(function (key) {
+        if (pattern.test(key)) { url.searchParams.delete(key); changed = true; }
+      });
+      return changed ? url.href : text;
+    } catch (e) { return text; }
+  }
+
+  /* 网站权限：按站点保存询问/允许/阻止，供原生权限桥与后续能力使用 */
+  const SITE_PERMISSIONS = ['geolocation', 'camera', 'microphone', 'notifications'];
+
+  function normalizeSiteOrigin(value) {
+    let text = String(value || '').trim();
+    if (!text) return '';
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) text = 'https://' + text;
+    try {
+      const url = new URL(text);
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') return '';
+      return url.origin;
+    } catch (e) { return ''; }
+  }
+
+  function getSitePermissions() {
+    return state.settings.sitePermissions || {};
+  }
+
+  function setSitePermission(origin, permission, value) {
+    if (SITE_PERMISSIONS.indexOf(permission) < 0) return;
+    if (['ask', 'allow', 'block'].indexOf(value) < 0) return;
+    const map = getSitePermissions();
+    const key = normalizeSiteOrigin(origin);
+    if (!key) return;
+    const entry = map[key] || {};
+    entry[permission] = value;
+    map[key] = entry;
+    state.settings.sitePermissions = map;
+    STORAGE.set('aurora3.settings', state.settings);
+  }
+
+  function addSitePermission(origin) {
+    const key = normalizeSiteOrigin(origin);
+    if (!key) return '';
+    const map = getSitePermissions();
+    if (!map[key]) {
+      map[key] = { geolocation: 'ask', camera: 'ask', microphone: 'ask', notifications: 'ask' };
+      state.settings.sitePermissions = map;
+      STORAGE.set('aurora3.settings', state.settings);
+    }
+    return key;
+  }
+
+  function removeSitePermission(origin) {
+    const key = normalizeSiteOrigin(origin);
+    const map = getSitePermissions();
+    if (key && map[key]) {
+      delete map[key];
+      state.settings.sitePermissions = map;
+      STORAGE.set('aurora3.settings', state.settings);
+    }
+  }
+
+  function currentSiteOrigin() {
+    if (state.mode !== 'page') return '';
+    const url = currentEngine().url;
+    return /^https?:/i.test(url) ? normalizeSiteOrigin(url) : '';
+  }
+
+  /* 省内存：后台标签进入 dormant（释放画布、图片与布局缓存），切回时恢复 */
+  function applyMemorySaver() {
+    const active = activeTab();
+    state.tabs.forEach(function (tab) {
+      const engine = tab.engine;
+      if (!engine) return;
+      if (state.settings.memorySaver && tab !== active) {
+        engine.setDormant(true);
+      } else if (engine._dormant) {
+        engine.setDormant(false);
+        if (tab !== active || state.mode !== 'page') engine.setActive(false);
+      }
+    });
+  }
+
+  function releaseBackgroundMemory() {
+    const active = activeTab();
+    let released = 0;
+    state.tabs.forEach(function (tab) {
+      if (tab === active || !tab.engine || tab.engine._dormant) return;
+      tab.engine.setDormant(true);
+      released++;
+    });
+    return released;
+  }
+
+  function resetSettings() {
+    if (global.confirm && !global.confirm('将设置恢复到默认值？书签、历史记录和密码不会被删除。')) return false;
+    state.settings = freshDefaultSettings();
+    state.settings.hiddenIcons = [];
+    state.settings.sitePermissions = {};
+    state.settings.aiConfigs = {};
+    state.settings.aiCustom = [];
+    STORAGE.set('aurora3.settings', state.settings);
+    try { global.localStorage.removeItem(THEME_KEY); } catch (e) { /* ignore */ }
+    setThemePref('system', true);
+    applyAccent('aurora', true);
+    applyAccessibility(true);
+    state.desiredWidth = 0;
+    global.__auroraPerfTier = undefined;
+    state.tabs.forEach(function (tab) {
+      if (tab.engine && tab.engine.perf) tab.engine.perf.manual = false;
+    });
+    applyToolVisibility();
+    applyMemorySaver();
+    renderBookmarks();
+    renderRecent();
+    updateGreeting();
+    applyViewport();
+    toast('设置已重置');
+    return true;
+  }
 
   /* ---------------- 小工具 ---------------- */
 
@@ -392,6 +588,14 @@
         const next = STORAGE.get('aurora3.theme', 'system');
         themePref = THEMES[next] ? next : 'system';
         applyTheme(false);
+      } else if (e.key === 'aurora3.settings') {
+        const next = STORAGE.get('aurora3.settings', null);
+        if (next && typeof next === 'object') {
+          state.settings = Object.assign(freshDefaultSettings(), next);
+          if (!state.settings.sitePermissions) state.settings.sitePermissions = {};
+          applyAccent(state.settings.accent, false);
+          applyAccessibility(false);
+        }
       }
     });
   }
@@ -505,12 +709,19 @@
   /* ---------------- 初始化 ---------------- */
 
   function init() {
-    state.settings = Object.assign({}, DEFAULT_SETTINGS, STORAGE.get('aurora3.settings', {}));
+    const storedSettings = STORAGE.get('aurora3.settings', {});
+    // 深拷贝默认值，避免某个设置对象被原地修改后污染后续重置
+    state.settings = Object.assign(freshDefaultSettings(), storedSettings || {});
     if (!Array.isArray(state.settings.hiddenIcons)) state.settings.hiddenIcons = [];
     // 常驻图标不允许被旧状态隐藏，避免设置入口消失。
     state.settings.hiddenIcons = state.settings.hiddenIcons.filter(function (name) {
       return name !== 'download' && name !== 'settings' && name !== 'profile';
     });
+    // 手动性能档位：新引擎构造时读取 __auroraPerfTier 并关闭自动降级
+    if (state.settings.perfTier && global.Aurora && global.Aurora.Perf && global.Aurora.Perf.tiers[state.settings.perfTier]) {
+      global.__auroraPerfTier = state.settings.perfTier;
+    }
+    state.desiredWidth = Number(state.settings.pageWidth) || 0;
     const savedFavorites = STORAGE.get('aurora3.favs', null);
     state.favorites = Array.isArray(savedFavorites) ? savedFavorites : DEFAULT_FAVS.slice();
     // 收藏是星号按钮的主数据；Windows 快捷方式是起始页投影，书签栏保持独立。
@@ -526,7 +737,19 @@
     state.bookmarks = Array.isArray(savedBookmarks) ? savedBookmarks : [];
     state.quicknote = STORAGE.get('aurora3.quicknote', '') || '';
     state.recents = STORAGE.get('aurora3.recent', null) || [];
+    if (!state.settings.sitePermissions || typeof state.settings.sitePermissions !== 'object') {
+      state.settings.sitePermissions = {};
+    }
+    if (state.settings.clearSiteDataOnStart) clearSiteCaches();
+    applyAccent(state.settings.accent, false);
+    applyAccessibility(false);
     bindStorage();
+    initSettingsPage();
+    initAIPanel();
+    // 设备密钥密码库在启动时静默解锁，之后的页面加载即可自动填充
+    if (global.AuroraPasswords && global.AuroraPasswords.ensureUnlocked) {
+      global.AuroraPasswords.ensureUnlocked().catch(function () { /* 主密码库保持锁定 */ });
+    }
 
     bindTabs();
     bindToolbar();
@@ -561,6 +784,8 @@
           engine.scrollTo(Number(params.get('auroraScrollY')) || 0, Number(params.get('auroraScrollX')) || 0);
         });
       }
+    } else if (readInitialSettings()) {
+      openSettingsPage(readInitialSettings(), { reuseHome: true });
     } else {
       const page = readInitialPage();
       if (page) {
@@ -596,6 +821,20 @@
       const params = new URLSearchParams(location.search);
       const page = params.get('page');
       if (page && global.Aurora.Samples.get(page)) return page;
+    } catch (e) { /* ignore */ }
+    return '';
+  }
+
+  /* 原生外壳深链：Win 用 ?auroraSettings=，macOS 直接加载 aurora://settings… */
+  function readInitialSettings() {
+    try {
+      if (location.protocol === 'aurora:' && (location.hostname || '').toLowerCase() === 'settings') {
+        const fromPath = (location.pathname || '').replace(/^\/+|\/+$/g, '');
+        const params = new URLSearchParams(location.search);
+        return normalizeSettingsSection(params.get('section') || fromPath);
+      }
+      const params = new URLSearchParams(location.search);
+      if (params.has('auroraSettings')) return normalizeSettingsSection(params.get('auroraSettings'));
     } catch (e) { /* ignore */ }
     return '';
   }
@@ -720,7 +959,15 @@
     if (!wrap) return;
     wrap.hidden = false;
     state.tabs.forEach(function (t) {
-      if (t.engine) t.engine.setActive(t === tab);
+      if (t.engine) {
+        if (t === tab) {
+          if (t.engine._dormant) t.engine.setDormant(false);
+          t.engine.setActive(true);
+        } else {
+          if (state.settings.memorySaver) t.engine.setDormant(true);
+          t.engine.setActive(false);
+        }
+      }
       if (t.container) t.container.hidden = t !== tab;
     });
   }
@@ -729,7 +976,10 @@
     const wrap = $('canvas-wrap');
     if (wrap) wrap.hidden = true;
     state.tabs.forEach(function (t) {
-      if (t.engine) t.engine.setActive(false);
+      if (t.engine) {
+        if (state.settings.memorySaver) t.engine.setDormant(true);
+        t.engine.setActive(false);
+      }
       if (t.container) t.container.hidden = true;
     });
   }
@@ -777,7 +1027,9 @@
     closePopover();
     // 每个标签各自持有引擎、滚动位置与历史栈，切回时直接复用，无需重新导航
     state.engine = tab.engine;
-    if (tab.url === 'about:start' || !tab.engine) {
+    if (tab.settingsTab) {
+      showSettings(tab, tab.settingsHistory ? tab.settingsHistory[tab.settingsIndex] : 'appearance', true);
+    } else if (tab.url === 'about:start' || !tab.engine) {
       showHome();
     } else {
       tab.engine.setActive(true);
@@ -788,6 +1040,7 @@
     updateAddress(currentEngine());
     updateNav(currentEngine());
     updateStarState();
+    notifyAISurface();
   }
 
   function closeTab(id) {
@@ -857,10 +1110,16 @@
 
   function showHome() {
     state.mode = 'home';
+    hideSettings();
     $('home').hidden = false;
     hideAllTabPages();
     const tab = activeTab();
-    if (tab) { tab.url = 'about:start'; tab.title = '新标签页'; }
+    if (tab) {
+      tab.url = 'about:start';
+      tab.title = '新标签页';
+      tab.settingsTab = false;
+      tab.settingsHistory = null;
+    }
     renderTabs();
     renderHome();
     updateAddress(EMPTY_ENGINE);
@@ -869,17 +1128,151 @@
     const input = $('url');
     input.value = '';
     document.title = '新标签页 · Aurora 内核';
+    notifyAISurface();
   }
 
   function hideHome() {
     state.mode = 'page';
+    hideSettings();
     $('home').hidden = true;
     const tab = activeTab();
     if (tab && tab.engine) tab.engine.setActive(true);
     showTabPage(tab);
   }
 
+  /* ---------------- 设置页（aurora://settings） ---------------- */
+
+  const SETTINGS_SECTIONS = ['account', 'appearance', 'search', 'ai', 'passwords', 'privacy', 'permissions',
+    'performance', 'downloads', 'bookmarks', 'history', 'homepage', 'toolbar', 'accessibility',
+    'advanced', 'about', 'reset'];
+
+  function normalizeSettingsSection(value) {
+    const key = String(value || '').trim().toLowerCase().replace(/^\/+|\/+$/g, '');
+    return SETTINGS_SECTIONS.indexOf(key) >= 0 ? key : 'appearance';
+  }
+
+  function settingsUrl(section) {
+    return section && section !== 'appearance'
+      ? 'aurora://settings/' + section
+      : 'aurora://settings';
+  }
+
+  /** 解析地址栏输入中的设置页地址；不是设置页时返回 null */
+  function parseSettingsTarget(text) {
+    const match = /^(?:aurora:\/\/settings|about:settings)(?:\/([\w-]+))?\/?(?:\?(.*))?$/i.exec(String(text || '').trim());
+    if (!match) return null;
+    let section = match[1] || '';
+    if (!section && match[2]) {
+      const params = new URLSearchParams(match[2]);
+      section = params.get('section') || '';
+    }
+    return normalizeSettingsSection(section);
+  }
+
+  /** 打开设置：复用已有的设置标签；启动深链时可复用空白的首页标签 */
+  function openSettingsPage(section, options) {
+    closePopover();
+    const key = normalizeSettingsSection(section);
+    const existing = state.tabs.filter(function (tab) { return tab.settingsTab; })[0];
+    if (existing && existing.engine == null) {
+      if (existing.id !== state.activeTabId) activateTab(existing.id);
+      openSettingsSection(key);
+      return;
+    }
+    const active = activeTab();
+    if (options && options.reuseHome && active && !active.engine && !active.settingsTab && active.url === 'about:start') {
+      active.settingsTab = true;
+      active.settingsHistory = ['appearance'];
+      active.settingsIndex = 0;
+      showSettings(active, key, false);
+      return;
+    }
+    const tab = createTab(true);
+    tab.settingsTab = true;
+    tab.settingsHistory = ['appearance'];
+    tab.settingsIndex = 0;
+    showSettings(tab, key, false);
+  }
+
+  /** 设置标签页内的分类切换：写入标签级历史，地址栏同步为 aurora://settings/<section> */
+  function openSettingsSection(section) {
+    const key = normalizeSettingsSection(section);
+    const tab = activeTab();
+    if (!tab || !tab.settingsTab) { openSettingsPage(key); return; }
+    const history = tab.settingsHistory || (tab.settingsHistory = ['appearance']);
+    if (history[tab.settingsIndex] !== key) {
+      history.splice(tab.settingsIndex + 1);
+      history.push(key);
+      tab.settingsIndex = history.length - 1;
+    }
+    showSettings(tab, key, true);
+  }
+
+  function showSettings(tab, section, keepHistory) {
+    if (!tab) return;
+    const key = normalizeSettingsSection(section);
+    state.mode = 'settings';
+    state.engine = null;
+    if (!keepHistory) {
+      const history = tab.settingsHistory || (tab.settingsHistory = ['appearance']);
+      if (history[tab.settingsIndex] !== key) {
+        history.splice(tab.settingsIndex + 1);
+        history.push(key);
+        tab.settingsIndex = history.length - 1;
+      }
+    }
+    hideAllTabPages();
+    $('home').hidden = true;
+    const page = $('settings-page');
+    if (page) page.hidden = false;
+    tab.url = settingsUrl(key);
+    tab.title = '设置';
+    renderTabs();
+    if (global.Aurora.SettingsPage) global.Aurora.SettingsPage.show(page, key);
+    updateAddress(EMPTY_ENGINE);
+    updateNav(EMPTY_ENGINE);
+    updateStarState();
+    document.title = '设置 · Aurora 内核';
+    if (key === 'about') refreshAboutStatus(cachedUpdateResult());
+    applyViewport();
+    notifyAISurface();
+  }
+
+  function hideSettings() {
+    const page = $('settings-page');
+    if (page) page.hidden = true;
+    if (global.Aurora.SettingsPage) global.Aurora.SettingsPage.hide();
+  }
+
+  function settingsBack() {
+    const tab = activeTab();
+    if (!tab || !tab.settingsTab || !tab.settingsHistory) return false;
+    if (tab.settingsIndex <= 0) return false;
+    tab.settingsIndex -= 1;
+    showSettings(tab, tab.settingsHistory[tab.settingsIndex], true);
+    return true;
+  }
+
+  function settingsForward() {
+    const tab = activeTab();
+    if (!tab || !tab.settingsTab || !tab.settingsHistory) return false;
+    if (tab.settingsIndex >= tab.settingsHistory.length - 1) return false;
+    tab.settingsIndex += 1;
+    showSettings(tab, tab.settingsHistory[tab.settingsIndex], true);
+    return true;
+  }
+
+  function updateGreeting() {
+    const node = $('greeting');
+    if (!node) return;
+    const hour = new Date().getHours();
+    const part = hour < 5 ? '夜深了' : hour < 11 ? '早上好' : hour < 14 ? '中午好' : hour < 18 ? '下午好' : '晚上好';
+    const name = String(state.settings.nickname || '').trim() || '用户';
+    node.textContent = part + '，' + name;
+  }
+
   function renderHome() {
+    updateGreeting();
     renderShortcuts();
     renderBookmarks();
     renderRecent();
@@ -985,7 +1378,8 @@
     const bar = $('bookmarkbar');
     if (!bar) return;
     bar.innerHTML = '';
-    bar.hidden = !state.bookmarks.length;
+    const mode = state.settings.bookmarkBarMode || 'auto';
+    bar.hidden = mode === 'never' || (mode === 'auto' && !state.bookmarks.length);
     state.bookmarks.forEach(function (mark) {
       const item = el('div', 'bookmark');
       const open = el('button', 'bookmark-open');
@@ -1003,6 +1397,8 @@
       all.type = 'button';
       all.addEventListener('click', function (e) { e.stopPropagation(); openBookmarks(all); });
       bar.appendChild(all);
+    } else if (mode === 'always' && !bar.hidden) {
+      bar.appendChild(el('span', 'bookmark-empty', '暂无书签 · 按 Ctrl+D 收藏当前页面'));
     }
   }
 
@@ -1146,8 +1542,21 @@
   }
 
   function searchWith(query) {
-    const engine = SEARCH_ENGINES[state.settings.searchEngine] || SEARCH_ENGINES.baidu;
-    navigate(engine.url + encodeURIComponent(query));
+    const engine = currentSearchEngine();
+    const url = engine.url.indexOf('%s') >= 0
+      ? engine.url.replace('%s', encodeURIComponent(query))
+      : engine.url + encodeURIComponent(query);
+    navigate(url);
+  }
+
+  function currentSearchEngine() {
+    if (state.settings.searchEngine === 'custom') {
+      const custom = state.settings.customSearch;
+      if (custom && /^https?:\/\//i.test(custom.url || '') && custom.url.indexOf('%s') >= 0) {
+        return { name: custom.name || '自定义', url: custom.url };
+      }
+    }
+    return SEARCH_ENGINES[state.settings.searchEngine] || SEARCH_ENGINES.baidu;
   }
 
   function recordVisit(engine) {
@@ -1173,19 +1582,29 @@
   function navigate(value) {
     const text = String(value || '').trim();
     if (!text) return;
+    // 内置设置页：在所有外壳路由之前拦截，保证 Windows/macOS 原生外壳也能打开
+    const settingsTarget = parseSettingsTarget(text);
+    if (settingsTarget) { openSettingsPage(settingsTarget); return; }
+    const target = stripTrackingParams(text);
+    // 从设置标签页发起导航时，把它变回普通页面标签
+    const tab = activeTab();
+    if (tab && tab.settingsTab) {
+      tab.settingsTab = false;
+      tab.settingsHistory = null;
+      tab.settingsIndex = 0;
+    }
     // 原生外壳模式：起始页的搜索/收藏交给原生打开真实标签，不再走 canvas 内核
     if (global.AuroraShell && !global.__auroraKernelMode && global.AuroraShell.navigate) {
-      global.AuroraShell.navigate(text);
+      global.AuroraShell.navigate(target);
       return;
     }
-    if (!isLikelyUrl(text)) {
-      searchWith(text);
+    if (!isLikelyUrl(target)) {
+      searchWith(target);
       return;
     }
     closePopover();
-    const tab = activeTab();
-    if (tab) { tab.url = text; tab.title = '加载中…'; renderTabs(); }
-    loadIntoEngine(text);
+    if (tab) { tab.url = target; tab.title = '加载中…'; renderTabs(); }
+    loadIntoEngine(target);
   }
 
   function loadIntoEngine(url) {
@@ -1207,6 +1626,11 @@
 
   function reload() {
     const engine = currentEngine();
+    if (state.mode === 'settings') {
+      const tab = activeTab();
+      if (tab) showSettings(tab, tab.settingsHistory ? tab.settingsHistory[tab.settingsIndex] : 'appearance', true);
+      return;
+    }
     if (state.mode === 'home') { renderHome(); return; }
     if (/^https?:/i.test(engine.url)) {
       loadIntoEngine(engine.url);
@@ -1234,8 +1658,14 @@
     });
 
     // 前进/后退始终作用于当前活动标签的引擎，而不是初始化时捕获的实例
-    $('btn-back').addEventListener('click', function () { currentEngine().goBack(); });
-    $('btn-forward').addEventListener('click', function () { currentEngine().goForward(); });
+    $('btn-back').addEventListener('click', function () {
+      if (state.mode === 'settings') { settingsBack(); return; }
+      currentEngine().goBack();
+    });
+    $('btn-forward').addEventListener('click', function () {
+      if (state.mode === 'settings') { settingsForward(); return; }
+      currentEngine().goForward();
+    });
     $('btn-reload').addEventListener('click', reload);
     $('btn-start').addEventListener('click', goHome);
     $('btn-home').addEventListener('click', goHome);
@@ -1281,7 +1711,7 @@
       case 'download': openDownloads(btn); break;
       case 'settings': openSettings(); break;
       case 'adblock': toggleAdblock(); break;
-      case 'ai': openAI(btn); break;
+      case 'ai': toggleAIPanel(); break;
       case 'star': toggleFavorite(); break;
       case 'toolbox': openToolbox(btn); break;
       case 'profile': openProfile(btn); break;
@@ -1355,8 +1785,10 @@
     updateStarState();
   }
 
-  function toggleAdblock() {
-    state.settings.adblock = !state.settings.adblock;
+  function toggleAdblock(next) {
+    const target = next === undefined ? !state.settings.adblock : !!next;
+    if (!!state.settings.adblock === target) return;
+    state.settings.adblock = target;
     STORAGE.set('aurora3.settings', state.settings);
     // 每个标签的引擎各自记录是否已注入拦截样式，切换开关时统一复位
     state.tabs.forEach(function (tab) { if (tab.engine) tab.engine._adblockApplied = false; });
@@ -1394,6 +1826,7 @@
       state.updateService.check({ manual: false }).then(function (result) {
         state.updateAvailable = !!result.available;
         if (state.modal && state.modal.kind === 'about') refreshAboutStatus(result);
+        if (state.mode === 'settings') refreshAboutStatus(result);
         if (result.available && !state.updateService.wasNotified(result.version)) showUpdateDialog(result);
       }, function () { /* 自动检查失败完全静默，并保留上次成功缓存 */ });
     }, 0);
@@ -1423,34 +1856,42 @@
   }
 
   function refreshAboutStatus(result, error, throttled) {
-    const status = $('about-update-status');
-    if (!status) return;
-    status.classList.remove('error', 'success');
+    const statuses = document.querySelectorAll('.about-update-status');
+    if (!statuses.length) return;
+    let text = '';
+    let stateClass = '';
     if (error) {
-      status.textContent = updateErrorText(error);
-      status.classList.add('error');
-      return;
-    }
-    if (throttled) {
-      status.textContent = '检查过于频繁，请稍后再试';
-      status.classList.add('error');
-      return;
-    }
-    const current = result || cachedUpdateResult();
-    if (current.available) {
-      status.textContent = '有新版本可用：' + current.version;
-      status.classList.add('success');
-    } else if (current.ignored) {
-      status.textContent = '最新 Release 不是稳定版本';
-    } else if (current.cached) {
-      status.textContent = '已是最新版本（最近检查：' + new Date(current.checkedAt).toLocaleString() + '）';
+      text = updateErrorText(error);
+      stateClass = 'error';
+    } else if (throttled) {
+      text = '检查过于频繁，请稍后再试';
+      stateClass = 'error';
     } else {
-      status.textContent = '已是最新版本';
+      const current = result || cachedUpdateResult();
+      if (current.available) {
+        text = '有新版本可用：' + current.version;
+        stateClass = 'success';
+      } else if (current.ignored) {
+        text = '最新 Release 不是稳定版本';
+      } else if (current.cached) {
+        text = '已是最新版本（最近检查：' + new Date(current.checkedAt).toLocaleString('zh-CN') + '）';
+      } else {
+        text = '已是最新版本';
+      }
+      const currentAvailable = !!current.available;
+      const actions = document.querySelectorAll('.about-update-action');
+      for (let i = 0; i < actions.length; i++) actions[i].hidden = !currentAvailable;
+      const buttons = document.querySelectorAll('.about-update-now');
+      for (let i = 0; i < buttons.length; i++) {
+        if (currentAvailable) buttons[i].textContent = '立即更新';
+      }
     }
-    const action = $('about-update-action');
-    if (action) action.hidden = !current.available;
-    const button = $('about-update-now');
-    if (button && current.available) button.textContent = '立即更新';
+    for (let i = 0; i < statuses.length; i++) {
+      const status = statuses[i];
+      status.classList.remove('error', 'success');
+      status.textContent = text;
+      if (stateClass) status.classList.add(stateClass);
+    }
   }
 
   function checkForUpdates(manual) {
@@ -1460,10 +1901,13 @@
     }
     if (state.updateChecking) return;
     state.updateChecking = true;
-    const button = $('about-check-update');
-    if (button) { button.disabled = true; button.textContent = '检查中…'; }
-    const status = $('about-update-status');
-    if (status) { status.textContent = '正在检查更新…'; status.classList.remove('error', 'success'); }
+    const buttons = document.querySelectorAll('.about-check-update');
+    for (let i = 0; i < buttons.length; i++) { buttons[i].disabled = true; buttons[i].textContent = '检查中…'; }
+    const statuses = document.querySelectorAll('.about-update-status');
+    for (let i = 0; i < statuses.length; i++) {
+      statuses[i].textContent = '正在检查更新…';
+      statuses[i].classList.remove('error', 'success');
+    }
     state.updateService.check({ manual: !!manual }).then(function (result) {
       state.updateAvailable = !!result.available;
       refreshAboutStatus(result, null, result.throttled);
@@ -1472,8 +1916,8 @@
       refreshAboutStatus(null, error);
     }).finally(function () {
       state.updateChecking = false;
-      const current = $('about-check-update');
-      if (current) { current.disabled = false; current.textContent = '检查更新'; }
+      const current = document.querySelectorAll('.about-check-update');
+      for (let i = 0; i < current.length; i++) { current[i].disabled = false; current[i].textContent = '检查更新'; }
     });
   }
 
@@ -1585,7 +2029,7 @@
     const action = el('div', 'about-update-action');
     action.id = 'about-update-action';
     action.hidden = true;
-    const updateNow = el('button', 'btn primary', '立即更新');
+    const updateNow = el('button', 'btn primary about-update-now', '立即更新');
     updateNow.type = 'button';
     updateNow.id = 'about-update-now';
     updateNow.addEventListener('click', requestUpdate);
@@ -1593,7 +2037,7 @@
     body.appendChild(action);
 
     const controls = el('div', 'modal-actions');
-    const check = el('button', 'btn', '检查更新');
+    const check = el('button', 'btn about-check-update', '检查更新');
     check.type = 'button';
     check.id = 'about-check-update';
     check.addEventListener('click', function () { checkForUpdates(true); });
@@ -1706,253 +2150,320 @@
     });
   }
 
-  function openSettings() {
-    if (state.modal && state.modal.kind === 'settings') return;
-    closePopover();
-    const dialog = el('section', 'aurora-modal settings-modal');
-    dialog.setAttribute('role', 'dialog');
-    dialog.setAttribute('aria-modal', 'true');
-    dialog.tabIndex = -1;
+  function openSettings(section) {
+    openSettingsPage(section || 'appearance');
+  }
 
-    const header = el('div', 'modal-head');
-    const titleWrap = el('div');
-    titleWrap.appendChild(el('h2', 'modal-title', '设置'));
-    titleWrap.appendChild(el('div', 'modal-subtitle', '外观、搜索、天气与隐私'));
-    header.appendChild(titleWrap);
-    header.appendChild(modalCloseButton('关闭设置'));
-    dialog.appendChild(header);
-
-    const body = el('div', 'settings-body');
-
-    const appearance = settingsSection('外观', '液态玻璃、极光与系统跟随');
-    const themeGrid = el('div', 'theme-grid');
-    Object.keys(THEMES).forEach(function (key) {
-      const card = el('button', 'theme-card' + (themePref === key ? ' active' : ''));
-      card.type = 'button';
-      card.setAttribute('data-theme-key', key);
-      card.appendChild(el('span', 'theme-preview theme-preview-' + key));
-      card.appendChild(el('span', 'theme-card-label', THEMES[key]));
-      card.addEventListener('click', function () {
-        setThemePref(key, true);
-        const cards = themeGrid.querySelectorAll('.theme-card');
-        for (let i = 0; i < cards.length; i++) {
-          cards[i].classList.toggle('active', cards[i].getAttribute('data-theme-key') === key);
-        }
-        toast('主题已切换为 ' + THEMES[key]);
-      });
-      themeGrid.appendChild(card);
-    });
-    appearance.appendChild(themeGrid);
-    body.appendChild(appearance);
-
-    const search = settingsSection('搜索', '起始页搜索使用');
-    const searchRow = settingsRow('搜索引擎', '');
-    const searchSel = el('select', 'sel');
-    Object.keys(SEARCH_ENGINES).forEach(function (key) {
-      const opt = el('option', null, SEARCH_ENGINES[key].name);
-      opt.value = key;
-      if (state.settings.searchEngine === key) opt.selected = true;
-      searchSel.appendChild(opt);
-    });
-    searchSel.addEventListener('change', function () {
-      state.settings.searchEngine = this.value;
-      STORAGE.set('aurora3.settings', state.settings);
-      toast('搜索引擎已切换为 ' + SEARCH_ENGINES[this.value].name);
-    });
-    searchRow.appendChild(searchSel);
-    search.appendChild(searchRow);
-    body.appendChild(search);
-
-    const privacy = settingsSection('隐私', '广告拦截与密码都只在本机处理');
-    const adRow = settingsRow('网页广告拦截', '隐藏常见广告位');
-    const adSwitch = el('button', 'switch' + (state.settings.adblock ? ' on' : ''));
-    adSwitch.type = 'button';
-    adSwitch.addEventListener('click', function () {
-      toggleAdblock();
-      adSwitch.classList.toggle('on', !!state.settings.adblock);
-    });
-    adRow.appendChild(adSwitch);
-    privacy.appendChild(adRow);
-
-    const pwRow = settingsRow('密码库', '加密保存账号；内置内核页面支持自动填充');
-    const pwButton = el('button', 'btn');
-    pwButton.type = 'button';
-    const pwVault = global.AuroraPasswords && global.AuroraPasswords.vault;
-    pwButton.textContent = pwVault && pwVault.isUnlocked() ? '打开' : (pwVault && pwVault.hasVault() ? '解锁' : '创建');
-    pwButton.addEventListener('click', function () {
-      closeModal();
-      if (global.AuroraPasswords) {
-        global.AuroraPasswords.openManager(state.mode === 'page' ? currentEngine().url : '');
-      }
-    });
-    pwRow.appendChild(pwButton);
-    privacy.appendChild(pwRow);
-    body.appendChild(privacy);
-
-    const weather = settingsSection('天气', '起始页天气使用');
-    const geoRow = settingsRow('定位方式', '');
-    const geoSel = el('select', 'sel');
-    [['auto', '自动（GPS 优先）'], ['ip', 'IP 定位'], ['city', '自定义城市']].forEach(function (pair) {
-      const opt = el('option', null, pair[1]);
-      opt.value = pair[0];
-      if ((state.settings.geoMode || 'auto') === pair[0]) opt.selected = true;
-      geoSel.appendChild(opt);
-    });
-    geoRow.appendChild(geoSel);
-    weather.appendChild(geoRow);
-
-    const cityWrap = el('div', 'settings-city');
-    function renderCityRow() {
-      cityWrap.innerHTML = '';
-      if (state.settings.geoMode !== 'city') return;
-      const row = settingsRow('城市', '');
-      const input = el('input', 'txt');
-      input.type = 'text';
-      input.placeholder = (state.settings.geoCity && state.settings.geoCity.name) || '城市名，如 杭州';
-      const apply = el('button', 'btn', '应用');
-      apply.type = 'button';
-      apply.addEventListener('click', function () {
-        const name = input.value.trim();
-        if (!name) { toast('请输入城市名'); return; }
-        fetchJSON('https://geocoding-api.open-meteo.com/v1/search?name=' +
-          encodeURIComponent(name) + '&language=zh&count=1', 5000).then(function (j) {
-          const first = j && j.results && j.results[0];
-          if (!first) { toast('未找到城市：' + name); return; }
-          state.settings.geoCity = { name: first.name, lat: first.latitude, lon: first.longitude };
-          STORAGE.set('aurora3.settings', state.settings);
-          STORAGE.set('aurora3.geo', null);
-          toast('天气城市已设为 ' + first.name);
-          refreshWeather();
-        }, function () { toast('城市查询失败，请检查网络'); });
-      });
-      row.appendChild(input);
-      row.appendChild(apply);
-      cityWrap.appendChild(row);
-    }
-    renderCityRow();
-    geoSel.addEventListener('change', function () {
-      state.settings.geoMode = this.value;
-      STORAGE.set('aurora3.settings', state.settings);
-      STORAGE.set('aurora3.geo', null);
-      renderCityRow();
-      refreshWeather();
-    });
-    weather.appendChild(cityWrap);
-    body.appendChild(weather);
-
-    const icons = settingsSection('地址栏图标', '下载、设置与我的不可隐藏');
-    ICON_ROWS.forEach(function (row) {
-      const name = row[0], label = row[1], locked = row[2];
-      const item = settingsRow(label, locked ? '常驻' : '');
-      if (!locked) {
-        const visible = state.settings.hiddenIcons.indexOf(name) < 0;
-        const sw = el('button', 'switch' + (visible ? ' on' : ''));
-        sw.type = 'button';
-        sw.addEventListener('click', function () {
-          const hidden = state.settings.hiddenIcons;
-          const idx = hidden.indexOf(name);
-          if (idx >= 0) hidden.splice(idx, 1); else hidden.push(name);
-          STORAGE.set('aurora3.settings', state.settings);
-          applyToolVisibility();
-          sw.classList.toggle('on', hidden.indexOf(name) < 0);
+  /* 设置页需要的全部外壳能力都通过 ctx 注入，设置模块本身不直接读 state */
+  function initSettingsPage() {
+    if (!global.Aurora || !global.Aurora.SettingsPage) return;
+    global.Aurora.SettingsPage.init({
+      el: el,
+      toast: toast,
+      settings: function () { return state.settings; },
+      saveSettings: function () { STORAGE.set('aurora3.settings', state.settings); },
+      themeGet: function () { return themePref; },
+      themeSet: function (key) { setThemePref(key, true); },
+      themeOptions: function () { return global.AuroraTheme.options(); },
+      updateGreeting: updateGreeting,
+      applyBookmarkBar: renderBookmarks,
+      applyToolVisibility: applyToolVisibility,
+      toggleAdblock: function (next) { toggleAdblock(next); },
+      favicon: function (url, name) { return faviconFor(url, name); },
+      hostOf: hostOf,
+      getBookmarks: function () { return state.bookmarks.slice(); },
+      renameBookmark: function (url, name) {
+        const mark = state.bookmarks.find(function (item) { return item.url === url; });
+        if (!mark) return;
+        mark.name = name;
+        STORAGE.set('aurora3.bookmarks', state.bookmarks);
+        renderBookmarks();
+        updateStarState();
+      },
+      removeBookmark: function (url) { removeBookmark(url); },
+      getShortcuts: function () { return state.shortcuts.slice(); },
+      removeShortcutAt: function (index) { removeShortcutAt(index); },
+      addShortcut: function (name, url) { return addShortcut(name, url); },
+      getRecents: function () { return state.recents.slice(); },
+      removeRecent: function (url) {
+        state.recents = state.recents.filter(function (item) { return item.url !== url; });
+        STORAGE.set('aurora3.recent', state.recents);
+        renderRecent();
+      },
+      clearRecents: function () {
+        state.recents = [];
+        STORAGE.set('aurora3.recent', state.recents);
+        renderRecent();
+        renderBell();
+      },
+      getFullHistory: function (cb) { fullHistory(cb); },
+      getDownloads: function () { return state.downloads.slice(); },
+      clearDownloads: function () { state.downloads = []; },
+      fetchJSON: fetchJSON,
+      invalidateGeo: function () { STORAGE.set('aurora3.geo', null); },
+      refreshWeather: function () { refreshWeather(true); },
+      reloadRemoteBits: loadRemoteBits,
+      getDesiredWidth: function () { return state.desiredWidth; },
+      setDesiredWidth: function (width) {
+        state.desiredWidth = Number(width) || 0;
+        state.settings.pageWidth = state.desiredWidth;
+        STORAGE.set('aurora3.settings', state.settings);
+        applyViewport();
+      },
+      getPerfTier: function () { return state.settings.perfTier || ''; },
+      setPerfTier: function (tier) { applyPerfTier(tier); },
+      devToolsOn: function () { return !$('devtools').classList.contains('hidden'); },
+      toggleDevTools: function (on) { toggleDevTools(on); },
+      getToolbarIcons: function () {
+        return ICON_ROWS.map(function (row) {
+          return {
+            name: row[0],
+            label: row[1],
+            locked: row[2],
+            visible: state.settings.hiddenIcons.indexOf(row[0]) < 0,
+            desc: row[2] ? '常驻图标，不可隐藏' : '在地址栏右侧显示'
+          };
         });
-        item.appendChild(sw);
+      },
+      setToolbarIcon: function (name, visible) {
+        const hidden = state.settings.hiddenIcons;
+        const index = hidden.indexOf(name);
+        if (visible && index >= 0) hidden.splice(index, 1);
+        else if (!visible && index < 0) hidden.push(name);
+        STORAGE.set('aurora3.settings', state.settings);
+        applyToolVisibility();
+      },
+      appVersionText: appVersionText,
+      cachedUpdateResult: cachedUpdateResult,
+      checkForUpdates: function (manual) { checkForUpdates(manual); },
+      requestUpdate: requestUpdate,
+      openAbout: openAbout,
+      openExternal: function (url) {
+        openExternalUrl(url).then(function (result) {
+          if (!result || result.ok === false) toast('无法打开链接');
+        }, function () { toast('无法打开链接'); });
+      },
+      navigate: navigate,
+      openSection: openSettingsSection,
+      rerenderSettings: function () {
+        const tab = activeTab();
+        if (state.mode === 'settings' && tab) {
+          showSettings(tab, global.Aurora.SettingsPage.section(), true);
+        }
+      },
+      kernelMode: function () { return !!global.__auroraKernelMode; },
+      vault: function () { return global.AuroraPasswords; },
+      accentGet: function () { return state.settings.accent || 'aurora'; },
+      accentSet: function (key) { applyAccent(key, true); },
+      reduceMotion: function () { return !!state.settings.reduceMotion; },
+      setReduceMotion: function (on) {
+        state.settings.reduceMotion = !!on;
+        applyAccessibility(true);
+      },
+      highContrast: function () { return !!state.settings.highContrast; },
+      setHighContrast: function (on) {
+        state.settings.highContrast = !!on;
+        applyAccessibility(true);
+      },
+      autoSavePasswords: function () { return state.settings.autoSavePasswords !== false; },
+      setAutoSavePasswords: function (on) {
+        state.settings.autoSavePasswords = !!on;
+        STORAGE.set('aurora3.settings', state.settings);
+      },
+      memorySaver: function () { return !!state.settings.memorySaver; },
+      setMemorySaver: function (on) {
+        state.settings.memorySaver = !!on;
+        STORAGE.set('aurora3.settings', state.settings);
+        applyMemorySaver();
+      },
+      releaseBackgroundMemory: releaseBackgroundMemory,
+      getSitePermissions: getSitePermissions,
+      setSitePermission: setSitePermission,
+      addSitePermission: addSitePermission,
+      removeSitePermission: removeSitePermission,
+      currentSiteOrigin: currentSiteOrigin,
+      clearBrowsingData: clearBrowsingData,
+      clearSiteDataOnStart: function () { return !!state.settings.clearSiteDataOnStart; },
+      setClearSiteDataOnStart: function (on) {
+        state.settings.clearSiteDataOnStart = !!on;
+        STORAGE.set('aurora3.settings', state.settings);
+      },
+      stripTracking: function () { return !!state.settings.stripTracking; },
+      setStripTracking: function (on) {
+        state.settings.stripTracking = !!on;
+        STORAGE.set('aurora3.settings', state.settings);
+      },
+      getDownloadPrefs: function () {
+        return {
+          ask: state.settings.downloadAsk !== false,
+          showAfter: state.settings.downloadShowAfter !== false,
+          dir: state.settings.downloadDir || ''
+        };
+      },
+      setDownloadPref: function (key, value) {
+        if (key === 'downloadAsk' || key === 'downloadShowAfter') {
+          state.settings[key] = !!value;
+        } else if (key === 'downloadDir') {
+          state.settings.downloadDir = String(value || '').trim();
+        } else {
+          return;
+        }
+        STORAGE.set('aurora3.settings', state.settings);
+      },
+      resetSettings: resetSettings,
+      aiProviders: function () { return global.AuroraAI ? global.AuroraAI.providers() : []; },
+      aiActiveProvider: function () { return global.AuroraAI ? global.AuroraAI.activeProvider().id : ''; },
+      aiSetActive: function (id) { if (global.AuroraAI) global.AuroraAI.setActive(id); },
+      aiConfig: function (id) { return global.AuroraAI ? global.AuroraAI.configFor(id) : {}; },
+      aiSaveConfig: function (id, patch) { if (global.AuroraAI) global.AuroraAI.saveConfig(id, patch); },
+      aiTest: function () {
+        return global.AuroraAI ? global.AuroraAI.testConnection()
+          : Promise.resolve({ ok: false, error: 'AI 模块未加载' });
+      },
+      aiAddCustom: function (data) { return global.AuroraAI ? global.AuroraAI.addCustom(data) : ''; },
+      aiRemoveCustom: function (id) { if (global.AuroraAI) global.AuroraAI.removeCustom(id); },
+      aiOpenPanel: function () { toggleAIPanel(true); },
+      aiTranslateMode: function () { return state.settings.aiTranslateMode || 'replace'; },
+      aiSetTranslateMode: function (mode) {
+        state.settings.aiTranslateMode = mode === 'bilingual' ? 'bilingual' : 'replace';
+        STORAGE.set('aurora3.settings', state.settings);
+      },
+      aiTranslatePrompt: function () { return state.settings.aiTranslatePrompt !== false; },
+      aiSetTranslatePrompt: function (on) {
+        state.settings.aiTranslatePrompt = !!on;
+        STORAGE.set('aurora3.settings', state.settings);
+        notifyAISurface();
+      },
+      aiTranslateNow: function (mode) {
+        if (global.AuroraAI) global.AuroraAI.translatePage(mode || state.settings.aiTranslateMode || 'replace');
+      },
+      aiRestoreTranslation: function () { if (global.AuroraAI) global.AuroraAI.restoreTranslation(); },
+      aiHasTranslation: function () { return !!(global.AuroraAI && global.AuroraAI.hasTranslation()); },
+      aiSurfaceLanguage: function () {
+        return global.AuroraAI ? global.AuroraAI.surfaceLanguage() : { code: 'und', label: '未知' };
       }
-      icons.appendChild(item);
     });
-    body.appendChild(icons);
+  }
 
-    const about = settingsSection('关于', '版本与更新');
-    const versionRow = settingsRow('当前版本', '');
-    versionRow.appendChild(el('code', 'settings-version', appVersionText()));
-    about.appendChild(versionRow);
-    const aboutRow = settingsRow('Aurora', '查看版本详情与检查更新');
-    const aboutButton = el('button', 'btn', '打开');
-    aboutButton.type = 'button';
-    aboutButton.addEventListener('click', function () {
-      closeModal();
-      openAbout();
+  /** AI 面板与页面上下文：AI 模块通过 ctx 读取当前界面，不直接依赖外壳状态 */
+  function initAIPanel() {
+    if (!global.AuroraAI) return;
+    global.AuroraAI.init({
+      getSettings: function () { return state.settings; },
+      saveSettings: function () { STORAGE.set('aurora3.settings', state.settings); },
+      toast: toast,
+      openSettings: function (section) { openSettings(section || 'ai'); },
+      openPanel: function () { toggleAIPanel(true); },
+      onPanelToggle: function (open) {
+        document.body.classList.toggle('ai-panel-open', !!open);
+        setTimeout(applyViewport, 300);
+      },
+      surface: currentSurface,
+      refreshSurface: refreshSurface
     });
-    aboutRow.appendChild(aboutButton);
-    about.appendChild(aboutRow);
-    body.appendChild(about);
-
-    dialog.appendChild(body);
-
-    const footer = el('div', 'settings-footer');
-    const done = el('button', 'btn primary', '完成');
-    done.type = 'button';
-    done.addEventListener('click', function () { closeModal(); });
-    footer.appendChild(done);
-    dialog.appendChild(footer);
-
-    openModal('settings', dialog, dialog, null);
   }
 
-  function settingsSection(title, desc) {
-    const section = el('section', 'settings-section');
-    const head = el('div', 'settings-section-head');
-    head.appendChild(el('h3', 'settings-section-title', title));
-    if (desc) head.appendChild(el('div', 'settings-section-desc', desc));
-    section.appendChild(head);
-    return section;
+  function currentSurface() {
+    if (state.mode === 'page' && state.engine && state.engine.doc) {
+      return {
+        kind: 'page',
+        doc: state.engine.doc,
+        engine: state.engine,
+        title: state.engine.title || '',
+        url: state.engine.url || ''
+      };
+    }
+    if (state.mode === 'settings') {
+      const tab = activeTab();
+      return {
+        kind: 'settings',
+        root: $('settings-page'),
+        title: '设置',
+        url: tab ? tab.url : 'aurora://settings'
+      };
+    }
+    return { kind: 'home', root: $('home'), title: '起始页', url: 'about:start' };
   }
 
-  function settingsRow(label, desc) {
-    const row = el('div', 'settings-row');
-    const info = el('div', 'settings-row-info');
-    info.appendChild(el('div', 'settings-row-label', label));
-    if (desc) info.appendChild(el('div', 'settings-row-desc', desc));
-    row.appendChild(info);
-    return row;
+  function refreshSurface(surface) {
+    if (surface && surface.engine && surface.engine.refresh) surface.engine.refresh();
   }
 
-  function openAI(anchor) {
-    togglePopover(anchor, 'ai', function (pop) {
-      pop.appendChild(el('div', 'pop-title', 'AI 聊天'));
-      const log = el('div', 'chat-log');
-      log.id = 'ai-log';
-      pop.appendChild(log);
-      if (!state.chat.length) {
-        state.chat.push({ role: 'ai', text: '你好，我是 Aurora 的 AI 助手。当前为本地演示模式，接入模型后即可对话。' });
+  function notifyAISurface() {
+    if (global.AuroraAI) global.AuroraAI.onSurfaceChange();
+  }
+
+  function toggleAIPanel(force) {
+    const panel = $('ai-panel');
+    if (!panel || !global.AuroraAI) return;
+    const show = force === undefined ? panel.classList.contains('hidden') : !!force;
+    closePopover();
+    global.AuroraAI.setOpen(show);
+    setTimeout(applyViewport, 300);
+  }
+
+  /** 更新档位：立即作用到已打开的引擎，新引擎在构造时读取全局档位 */
+  function applyPerfTier(tier) {
+    const valid = tier && global.Aurora && global.Aurora.Perf && global.Aurora.Perf.tiers[tier] ? tier : '';
+    state.settings.perfTier = valid;
+    global.__auroraPerfTier = valid || undefined;
+    STORAGE.set('aurora3.settings', state.settings);
+    state.tabs.forEach(function (tab) {
+      const engine = tab.engine;
+      if (!engine || !engine.perf) return;
+      if (valid) {
+        engine.perf.tier = valid;
+        engine.perf.manual = true;
+      } else {
+        engine.perf.manual = false;
       }
-      state.chat.forEach(function (msg) {
-        log.appendChild(el('div', 'msg ' + (msg.role === 'me' ? 'me' : 'ai'), msg.text));
+      if (engine.refresh) engine.refresh();
+    });
+  }
+
+  /** 历史记录：外壳历史为只读的权威来源，本地记录可删除 */
+  function fullHistory(cb) {
+    const local = (state.recents || []).map(function (item) {
+      return { url: item.url, title: item.title || '', visits: item.visits || 1, time: item.time || 0, shell: false };
+    });
+    if (!global.AuroraShell || typeof global.AuroraShell.history !== 'function') {
+      cb(local.sort(function (a, b) { return (b.time || 0) - (a.time || 0); }));
+      return;
+    }
+    try {
+      global.AuroraShell.history(function (list) {
+        const shell = (Array.isArray(list) ? list : []).map(function (item) {
+          return { url: item.url, title: item.title || '', visits: item.visits || 1, time: item.time || 0, shell: true };
+        });
+        const extra = local.filter(function (item) {
+          return !shell.some(function (s) { return s.url === item.url; });
+        });
+        cb(shell.concat(extra).sort(function (a, b) { return (b.time || 0) - (a.time || 0); }));
       });
-      log.scrollTop = log.scrollHeight;
+    } catch (e) {
+      cb(local.sort(function (a, b) { return (b.time || 0) - (a.time || 0); }));
+    }
+  }
 
-      const row = el('div', 'chat-input');
-      const input = el('input', 'txt');
-      input.placeholder = '输入消息…';
-      const send = el('button', 'btn primary', '发送');
-      send.type = 'button';
-      send.style.flex = 'none';
-      send.style.padding = '0 14px';
-      function submit() {
-        const text = input.value.trim();
-        if (!text) return;
-        state.chat.push({ role: 'me', text: text });
-        log.appendChild(el('div', 'msg me', text));
-        input.value = '';
-        log.scrollTop = log.scrollHeight;
-        setTimeout(function () {
-          const reply = '本地演示模式：已收到「' + text + '」。接入 fw.iikjz.com 的模型服务后，我会在这里回答。';
-          state.chat.push({ role: 'ai', text: reply });
-          if ($('ai-log')) {
-            $('ai-log').appendChild(el('div', 'msg ai', reply));
-            $('ai-log').scrollTop = $('ai-log').scrollHeight;
-          }
-        }, 320);
-      }
-      send.addEventListener('click', submit);
-      input.addEventListener('keydown', function (e) {
-        if (e.key === 'Enter') { e.preventDefault(); submit(); }
-      });
-      row.appendChild(input);
-      row.appendChild(send);
-      pop.appendChild(row);
-      setTimeout(function () { input.focus(); }, 30);
-    });
+  function openExternalUrl(url) {
+    if (!/^https?:\/\//i.test(url)) return Promise.resolve({ ok: false, error: 'invalid url' });
+    if (global.AuroraPlatform && typeof global.AuroraPlatform.openExternal === 'function') {
+      return Promise.resolve().then(function () {
+        return global.AuroraPlatform.openExternal(url);
+      }).then(function (result) { return result || { ok: true }; });
+    }
+    try {
+      const link = document.createElement('a');
+      link.href = url;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      return Promise.resolve({ ok: true });
+    } catch (e) {
+      return Promise.resolve({ ok: false, error: String(e.message || e) });
+    }
   }
 
   function openProfile(anchor) {
@@ -1968,16 +2479,12 @@
       pop.appendChild(el('div', 'pop-sep'));
 
       const items = [
-        ['历史记录', function () { toast('已访问 ' + state.recents.length + ' 个页面'); closePopover(); }],
-        ['书签', function () { openBookmarks(anchor); }],
-        ['密码', function () {
-          closePopover();
-          if (global.AuroraPasswords) {
-            global.AuroraPasswords.openManager(state.mode === 'page' ? currentEngine().url : '');
-          }
-        }],
-        ['设置', function () { closePopover(); openSettings(); }],
-        ['关于 Aurora', function () { closePopover(); openAbout(); }]
+        ['账户设置', function () { closePopover(); openSettings('account'); }],
+        ['历史记录', function () { closePopover(); openSettings('history'); }],
+        ['书签', function () { closePopover(); openSettings('bookmarks'); }],
+        ['密码', function () { closePopover(); openSettings('passwords'); }],
+        ['设置', function () { closePopover(); openSettings('appearance'); }],
+        ['关于 Aurora', function () { closePopover(); openSettings('about'); }]
       ];
       items.forEach(function (item) {
         const btn = el('button', 'pop-item', item[0]);
@@ -2040,7 +2547,7 @@
         }
       });
       pop.appendChild(input);
-      const hint = el('div', 'sub', '使用 ' + (SEARCH_ENGINES[state.settings.searchEngine] || SEARCH_ENGINES.baidu).name + ' 搜索');
+      const hint = el('div', 'sub', '使用 ' + currentSearchEngine().name + ' 搜索');
       hint.style.marginTop = '8px';
       pop.appendChild(hint);
       setTimeout(function () { input.focus(); }, 30);
@@ -2063,6 +2570,8 @@
       });
       widthSel.addEventListener('change', function () {
         state.desiredWidth = parseInt(this.value, 10) || 0;
+        state.settings.pageWidth = state.desiredWidth;
+        STORAGE.set('aurora3.settings', state.settings);
         applyViewport();
       });
       wRow.appendChild(widthSel);
@@ -2148,12 +2657,18 @@
   function updateAddress(engine) {
     const input = $('url');
     if (!input) return;
+    const lock = $('scheme-badge');
+    lock.classList.remove('insecure');
+    if (state.mode === 'settings') {
+      const tab = activeTab();
+      if (document.activeElement !== input) input.value = tab ? tab.url : 'aurora://settings';
+      lock.title = '内置页面';
+      return;
+    }
     const isHome = state.mode === 'home' || engine.url === 'about:start';
     if (document.activeElement !== input) {
       input.value = isHome ? '' : engine.url;
     }
-    const lock = $('scheme-badge');
-    lock.classList.remove('insecure');
     if (/^https:/i.test(engine.url)) lock.title = '安全连接';
     else if (/^http:/i.test(engine.url)) { lock.classList.add('insecure'); lock.title = '不安全连接'; }
     else lock.title = '本地页面';
@@ -2163,6 +2678,12 @@
     const back = $('btn-back');
     const forward = $('btn-forward');
     if (!back || !forward) return;
+    if (state.mode === 'settings') {
+      const tab = activeTab();
+      back.disabled = !tab || !tab.settingsHistory || tab.settingsIndex <= 0;
+      forward.disabled = !tab || !tab.settingsHistory || tab.settingsIndex >= tab.settingsHistory.length - 1;
+      return;
+    }
     back.disabled = state.mode === 'home' || !engine.canGoBack();
     forward.disabled = state.mode === 'home' || !engine.canGoForward();
   }
@@ -2231,6 +2752,7 @@
       (engine.logs || []).forEach(renderLogLine);
       updateStylePanel(engine);
       evaluateFallbackBanner(engine);
+      notifyAISurface();
     }
 
     updateInfo(engine);
@@ -2297,15 +2819,20 @@
     } else if (key === 't') {
       e.preventDefault();
       createTab(true);
+    } else if (key === ',') {
+      e.preventDefault();
+      openSettings('appearance');
     } else if (key === 'w') {
       e.preventDefault();
       if (state.activeTabId) closeTab(state.activeTabId);
     } else if (e.key === '[') {
       e.preventDefault();
-      currentEngine().goBack();
+      if (state.mode === 'settings') settingsBack();
+      else currentEngine().goBack();
     } else if (e.key === ']') {
       e.preventDefault();
-      currentEngine().goForward();
+      if (state.mode === 'settings') settingsForward();
+      else currentEngine().goForward();
     }
   }
 
@@ -2794,7 +3321,8 @@
     openModal: openModal,
     closeModal: closeModal,
     el: el,
-    toast: toast
+    toast: toast,
+    autoSavePasswords: function () { return state.settings.autoSavePasswords !== false; }
   };
 
   if (document.readyState === 'loading') {

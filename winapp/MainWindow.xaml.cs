@@ -604,6 +604,26 @@ public partial class MainWindow : Window
         await CreateTabAsync(new Uri("aurora://kernel?page=typeset"));
     }
 
+    /// <summary>右侧 AI 助手：网页外壳内切换面板；真实站点由内核页承载，同样可用。</summary>
+    private async void AI_Click(object sender, RoutedEventArgs e)
+    {
+        if (activeTab?.WebView?.CoreWebView2 is null)
+            return;
+        await activeTab.WebView.CoreWebView2.ExecuteScriptAsync(
+            "window.AuroraAI && window.AuroraAI.toggle();");
+    }
+
+    /// <summary>打开内置设置页；起始页原地加载，其他页面新建标签，避免关闭当前网页。</summary>
+    private void Settings_Click(object sender, RoutedEventArgs e)
+    {
+        var uri = new Uri("aurora://settings");
+        if (activeTab is { IsStartPage: true } tab)
+            tab.Navigate(uri);
+        else
+            _ = CreateTabAsync(uri);
+        FocusContent();
+    }
+
     private void Downloads_Click(object sender, RoutedEventArgs e)
     {
         Directory.CreateDirectory(DownloadManager.DownloadsDirectory);
