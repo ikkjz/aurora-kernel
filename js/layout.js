@@ -112,7 +112,10 @@
     const tag = el.tagName;
     if (tag === 'img' || tag === 'svg' || tag === 'video' || tag === 'audio') type = 'image';
     else if (tag === 'br') type = 'br';
-    else if (tag === 'input' || tag === 'textarea' || tag === 'select' || tag === 'button') type = 'control';
+    else if (tag === 'input' || tag === 'textarea' || tag === 'select') type = 'control';
+    // 含元素子节点的 <button> 按普通容器布局，否则内部的 svg/img 图标会被丢弃；
+    // 纯文本按钮仍走控件路径，保持既有外观。
+    else if (tag === 'button' && !(el.children && el.children.some(function (c) { return c.nodeType === 1; }))) type = 'control';
     else {
       const d = style.display;
       if (d === 'inline') type = 'inline';
@@ -150,6 +153,23 @@
     };
     box.style = clone;
     return box;
+  }
+
+  // 文本盒只承载文字，不参与盒模型：若沿用父级 style，父级的 margin/padding 会被
+  // marginX() 当成文本的固有宽度再计一次（典型如 .mnav 的 margin-right），
+  // 造成 flex 项恒宽、容器被撑宽、最后一项换行。
+  function textOnlyStyle(base) {
+    if (!base) return base;
+    const clone = Object.create(base);
+    clone.margin = { top: 0, right: 0, bottom: 0, left: 0 };
+    clone.padding = { top: 0, right: 0, bottom: 0, left: 0 };
+    clone.border = {
+      top: { width: 0, style: 'none', color: 'transparent' },
+      right: { width: 0, style: 'none', color: 'transparent' },
+      bottom: { width: 0, style: 'none', color: 'transparent' },
+      left: { width: 0, style: 'none', color: 'transparent' }
+    };
+    return clone;
   }
 
   /* ---------------- 伪元素内容 ---------------- */
@@ -238,7 +258,7 @@
         if (!node.data) return;
         // flex 容器中纯空白文本不生成 flex 项
         if (box.type === 'flex' && !/\S/.test(node.data)) return;
-        const textBox = newBox('text', null, node._style || box.style, box);
+        const textBox = newBox('text', null, textOnlyStyle(node._style || box.style), box);
         textBox.text = node.data;
         textBox.node = node;
         if (wrap) {
@@ -294,7 +314,7 @@
         child = newBox('image', syntheticImage(content.image), pseudoStyle, box);
       } else {
         child = newBox(pseudoBoxType(pseudoStyle.display), null, pseudoStyle, box);
-        const textBox = newBox('text', null, pseudoStyle, child);
+        const textBox = newBox('text', null, textOnlyStyle(pseudoStyle), child);
         textBox.text = content.text;
         child.children.push(textBox);
       }
@@ -615,6 +635,16 @@
       return (e.m.left.auto ? 0 : e.m.left.px) + (e.m.right.auto ? 0 : e.m.right.px);
     }
     let width;
+    // 定宽 grid（如 .icon-btn）的最大内容宽度应取自身宽度，而不是内部图标的固有宽。
+    if (box.type === 'grid' && !forceAuto && s.width && s.width !== 'auto') {
+      const gw = len(s.width, pctBase, s, ctx);
+      if (gw != null) {
+        width = s.boxSizing === 'border-box' ? gw : gw + padH;
+        box._maxWBase = pctBase;
+        box._maxW = Math.max(0, width);
+        return Math.max(0, width);
+      }
+    }
 
     if (box.type === 'text') {
       width = maxLineWidth(box.text, box.style, ctx.mctx);
@@ -676,11 +706,15 @@
         const dir = s.flexDirection || 'row';
         if (dir.indexOf('row') === 0) {
           content = 0;
+          let count = 0;
           for (let i = 0; i < box.children.length; i++) {
             const child = box.children[i];
             if (isOutOfFlowChild(child)) continue;
             content += maxContentWidth(child, ctx, childBase) + marginX(child);
+            count++;
           }
+          // 行方向 flex 的固有宽度必须包含列间距，否则定宽图标按钮会被压缩。
+          if (count > 1) content += gapValue(s, true, ctx) * (count - 1);
         }
       }
       width = content + padH;
@@ -1090,6 +1124,13 @@
     }
     if (definiteH) contentH = constrainHeight(contentH);
     box._definiteH = definiteH;
+    // row flex 在 height:auto 但有确定 min-height 时，仍需用该最小高度做交叉轴对齐；
+    // 这里只记录内容区下限，最终高度仍由布局后的内容与 min/max 共同决定。
+    box._minContentH = null;
+    if (!definiteH && box.type === 'flex' && style.minHeight) {
+      const v = len(style.minHeight, cbH, style, ctx);
+      if (v != null) box._minContentH = Math.max(0, bs ? v - padV - borV : v);
+    }
     box.contentH = definiteH ? contentH : 0;
     box.h = (definiteH ? contentH : 0) + padV + borV;
 
@@ -2405,6 +2446,22 @@
       if (p._measure > sum) rowHeights[p.row + p.rowSpan - 1] += p._measure - sum;
     }
 
+    // 容器有确定高度时，自动行按 align-content:stretch 吸收剩余空间；
+    // 否则单行图标（如 .icon-btn 内的 svg）会贴在容器顶部而不是居中。
+    const totalRows = rowHeights.reduce(function (a, b) { return a + b; }, 0) + rowGap * Math.max(0, rowCount - 1);
+    const alignContent = style.alignContent || 'normal';
+    if ((alignContent === 'normal' || alignContent === 'stretch') && box.contentH > totalRows + 0.5) {
+      const autoRows = [];
+      for (let r = 0; r < rowCount; r++) {
+        const t = String(rowTracks[r] || '').trim().toLowerCase();
+        if (!t || t === 'auto' || /^(min-content|max-content)$/.test(t)) autoRows.push(r);
+      }
+      if (autoRows.length) {
+        const add = (box.contentH - totalRows) / autoRows.length;
+        for (const r of autoRows) rowHeights[r] += add;
+      }
+    }
+
     const rowY = [];
     let cursorY = contentY;
     for (let r = 0; r < rowCount; r++) {
@@ -2484,9 +2541,12 @@
   function minLineWidth(text, style, mctx) {
     const ws = style.whiteSpace;
     const t = transformText(text, style);
-    if (ws === 'pre' || ws === 'pre-wrap') {
+    // nowrap 不允许任何断行，min-content 即整行宽度；否则会被按字符拆开算得过小。
+    if (ws === 'pre' || ws === 'pre-wrap' || ws === 'nowrap') {
       let max = 0;
-      for (const line of t.split('\n')) max = Math.max(max, measureText(line, style, mctx));
+      for (const line of (ws === 'nowrap' ? [t.replace(/[\t\n\f\r ]+/g, ' ').replace(/^ | $/g, '')] : t.split('\n'))) {
+        max = Math.max(max, measureText(line, style, mctx));
+      }
       return max;
     }
     const collapsed = t.replace(/[\t\n\f\r ]+/g, ' ').replace(/^ | $/g, '');
@@ -2519,7 +2579,12 @@
       const nat = el && el.tagName === 'svg' ? svgSize(el, null, null, ctx) :
         el && (el.tagName === 'video' || el.tagName === 'audio') ? mediaSize(el) :
         ctx.engine.getImageSize(ctx.engine.imageSourceOf(el), el);
-      return (nat ? nat.w : 0) + padH;
+      // 定高 + width:auto 的图片，min-content 宽度由高度与固有比例决定；
+      // 直接取自然宽会让 flex 自动最小尺寸把 Logo 撑成原始像素宽。
+      const natRatio = nat && nat.w > 0 && nat.h > 0 ? nat.w / nat.h : 0;
+      const fixedH = s.height && s.height !== 'auto' && s.height !== 'none' ?
+        len(s.height, null, s, ctx) : null;
+      return (fixedH != null && natRatio ? fixedH * natRatio : (nat ? nat.w : 0)) + padH;
     }
     if (box.type === 'control') return intrinsicControlWidth(box, ctx) + padH;
     let max = 0, sum = 0;
@@ -2546,10 +2611,9 @@
       const wp = len(s.width, cbW, s, ctx);
       if (wp != null) specified = Math.max(0, s.boxSizing === 'border-box' ? wp - padH : wp);
     }
-    if (specified == null && s.flexBasis && s.flexBasis !== 'auto' && s.flexBasis !== 'content') {
-      const bp = len(s.flexBasis, cbW, s, ctx);
-      if (bp != null) specified = Math.max(0, bp);
-    }
+    // 规范 §4.5：自动最小尺寸只受"尺寸建议"= width（或 aspect-ratio 换算尺寸）约束，
+    // flex-basis 不参与。此前把 flex-basis:0%（flex:1 之类的常见写法）当作尺寸建议，
+    // 会把内容最小宽直接夹成 0，使 min-width:auto 的项塌缩（如百度提示胶囊宽度为 0）。
     // 显式 min-width 优先于自动最小尺寸
     if (s.minWidth && s.minWidth !== 'auto') return null;
     // 滚动容器不参与 content-based 最小尺寸
@@ -2576,7 +2640,9 @@
     const contentX = box.contentX;
     const contentY = box.contentY;
     const contentW = box.contentW;
-    const definiteH = box._definiteH;
+    const minCrossH = isRow && !box._definiteH && box._minContentH != null ? box._minContentH : 0;
+    const definiteH = box._definiteH || minCrossH > 0;
+    const definiteContentH = box._definiteH ? box.contentH : minCrossH;
     const items = box.children.filter(function (c) {
       return c.style.position !== 'absolute' && c.style.position !== 'fixed';
     });
@@ -2663,20 +2729,35 @@
           if (!changed) break;
         }
 
+        // 主轴 auto 外边距：按规范吸收单行剩余空间；两端 auto 时即居中。
+        // 旧实现只在布局后把项推到最右，会把后续项挤出容器。
+        let autoCount = 0;
+        for (let k = 0; k < group.length; k++) {
+          const ms = items[group[k]].style.margin || {};
+          if (ms.left === 'auto') autoCount++;
+          if (ms.right === 'auto') autoCount++;
+        }
+        let autoExtra = 0;
+        if (autoCount > 0) {
+          let outer = gap * Math.max(0, group.length - 1);
+          for (let k = 0; k < group.length; k++) {
+            outer += widths[k] + bases[group[k]].padH + bases[group[k]].ml + bases[group[k]].mr;
+          }
+          autoExtra = Math.max(0, contentW - outer) / autoCount;
+        }
+
         // 先按宽度布局
         let cursor = contentX;
         const laid = [];
         for (let k = 0; k < group.length; k++) {
           const i = group[k];
           const item = items[i];
-          layoutBox(item, { x: cursor, y: y, w: contentW, h: definiteH ? box.contentH : undefined }, ctx,
+          const ms = item.style.margin || {};
+          if (ms.left === 'auto') cursor += autoExtra;
+          layoutBox(item, { x: cursor, y: y, w: contentW, h: definiteH ? definiteContentH : undefined }, ctx,
             { forcedContentWidth: widths[k], flexItem: true });
-          if (item.style.margin.left === 'auto') {
-            const targetX = contentX + contentW - item.w - item.margin.right;
-            if (targetX > item.x) shiftBox(item, targetX - item.x, 0);
-          }
           laid.push(item);
-          cursor = item.x + item.w + item.margin.right + gap;
+          cursor = item.x + item.w + (ms.right === 'auto' ? autoExtra : item.margin.right) + gap;
         }
 
         let crossH = 0;
@@ -2685,7 +2766,7 @@
           crossH = Math.max(crossH, item.h + item.margin.top + item.margin.bottom);
         }
         // 单行时交叉轴尺寸取容器尺寸；多行时每行保持自身高度，由 align-content 分配剩余空间。
-        if (definiteH && groups.length === 1) crossH = Math.max(crossH, box.contentH);
+        if (definiteH && groups.length === 1) crossH = Math.max(crossH, definiteContentH);
 
         // 拉伸
         for (let k = 0; k < laid.length; k++) {
@@ -2699,15 +2780,15 @@
             let targetCH = Math.max(0, targetH - padV);
             // stretch 同样受 min/max-height 约束
             if (item.style.maxHeight && item.style.maxHeight !== 'none') {
-              const v = len(item.style.maxHeight, box.contentH, item.style, ctx);
+              const v = len(item.style.maxHeight, definiteContentH, item.style, ctx);
               if (v != null) targetCH = Math.min(targetCH, bsItem ? v - padV : v);
             }
             if (item.style.minHeight) {
-              const v = len(item.style.minHeight, box.contentH, item.style, ctx);
+              const v = len(item.style.minHeight, definiteContentH, item.style, ctx);
               if (v != null) targetCH = Math.max(targetCH, bsItem ? v - padV : v);
             }
             // stretch 后的高度是后代百分比高度的基准，需要重新布局子树。
-            layoutBox(item, { x: item.x, y: item.y, w: contentW, h: definiteH ? box.contentH : undefined }, ctx, {
+            layoutBox(item, { x: item.x, y: item.y, w: contentW, h: definiteH ? definiteContentH : undefined }, ctx, {
               originX: item.x, originY: item.y, forcedContentWidth: item.contentW,
               forcedContentHeight: Math.max(0, targetCH), flexItem: true
             });
@@ -2736,7 +2817,7 @@
         const freeMain = contentW - totalWidth;
         let offset = 0;
         let between = gap;
-        if (freeMain > 0) {
+        if (freeMain > 0 && autoCount === 0) {
           if (justify === 'center') offset = freeMain / 2;
           else if (justify === 'flex-end' || justify === 'end') offset = freeMain;
           else if (justify === 'space-between' && laid.length > 1) between = gap + freeMain / (laid.length - 1);
@@ -2779,7 +2860,7 @@
       if (lines.length) {
         const n = lines.length;
         const total = lines.reduce(function (s, l) { return s + l.crossH; }, 0) + gap * (n - 1);
-        const free = definiteH ? Math.max(0, box.contentH - total) : 0;
+        const free = definiteH ? Math.max(0, definiteContentH - total) : 0;
         let offset = 0;
         let between = gap;
         const ac = style.alignContent || 'stretch';
@@ -2797,7 +2878,7 @@
             between = gap + u;
           }
         }
-        const containerCross = definiteH ? box.contentH : total;
+        const containerCross = definiteH ? definiteContentH : total;
         const reverseWrap = wrap && style.flexWrap === 'wrap-reverse';
         let cursor = offset;
         for (let li = 0; li < n; li++) {
@@ -2826,7 +2907,7 @@
       const laid = [];
       for (let i = 0; i < items.length; i++) {
         const item = items[i];
-        layoutBox(item, { x: contentX, y: y, w: contentW, h: definiteH ? box.contentH : undefined }, ctx, { flexItem: true });
+        layoutBox(item, { x: contentX, y: y, w: contentW, h: definiteH ? definiteContentH : undefined }, ctx, { flexItem: true });
         laid.push(item);
         y = item.y + item.h + item.margin.bottom + gap;
       }

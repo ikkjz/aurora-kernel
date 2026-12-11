@@ -189,6 +189,8 @@
     handleStartTag(tag, attrs, selfClosing) {
       if (tag === 'html') {
         Object.assign(this.htmlEl.attributes, attrs);
+        if (attrs.class != null) this.htmlEl.classes = String(attrs.class).split(/\s+/).filter(Boolean);
+        if (attrs.id != null) this.htmlEl.id = attrs.id;
         return;
       }
       if (tag === 'head') {
@@ -200,6 +202,8 @@
       if (tag === 'body') {
         this.phase = 'body';
         Object.assign(this.bodyEl.attributes, attrs);
+        if (attrs.class != null) this.bodyEl.classes = String(attrs.class).split(/\s+/).filter(Boolean);
+        if (attrs.id != null) this.bodyEl.id = attrs.id;
         this.stack = [this.htmlEl, this.bodyEl];
         return;
       }

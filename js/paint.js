@@ -157,6 +157,91 @@
 
   /* ---------------- 背景与边框 ---------------- */
 
+  /* ---------------- mask-image（渐变遮罩）---------------- */
+
+  function hasVisibleBorder(style) {
+    const b = style && style.border;
+    if (!b) return false;
+    return (b.top.width > 0 && b.top.style !== 'none') ||
+      (b.right.width > 0 && b.right.style !== 'none') ||
+      (b.bottom.width > 0 && b.bottom.style !== 'none') ||
+      (b.left.width > 0 && b.left.style !== 'none');
+  }
+
+  // 解析线性渐变遮罩的 alpha 曲线；只支持垂直方向（站点渐隐/压暗层最常用）。
+  // 返回 stops：[{ pos: 0~1（从元素顶部算起）, alpha: 0~1 }]
+  function parseMaskLinear(value) {
+    const m = String(value).match(/linear-gradient\((.*)\)/i);
+    if (!m) return null;
+    const parts = CSS.splitTopLevel(m[1], ',').map(function (s) { return s.trim(); }).filter(Boolean);
+    if (parts.length < 2) return null;
+    let reversed = false;
+    let start = 0;
+    const head = parts[0].toLowerCase();
+    if (/^[+-]?[\d.]+deg$/.test(head)) {
+      const deg = ((parseFloat(head) % 360) + 360) % 360;
+      // 只接受近似垂直的渐变，斜向遮罩按未支持处理
+      if (deg !== 0 && deg !== 180) return null;
+      reversed = deg === 0;
+      start = 1;
+    } else if (head === 'to top') { reversed = true; start = 1; }
+    else if (head === 'to bottom') { start = 1; }
+    else if (/^(to\s|circle|ellipse|closest|farthest|at\s)/i.test(head)) return null;
+
+    const stops = [];
+    for (let i = start; i < parts.length; i++) {
+      const seg = parts[i];
+      const pm = seg.match(/^(.*?)(?:\s+([\d.]+)%)?$/);
+      const color = Style.normalizeColor((pm[1] || '').trim());
+      if (!color) continue;
+      const am = String(color).match(/rgba?\([^)]*,\s*([\d.]+)\s*\)/i);
+      const alpha = am ? Math.max(0, Math.min(1, parseFloat(am[1]))) : 1;
+      stops.push({ pos: pm[2] != null ? parseFloat(pm[2]) / 100 : null, alpha: alpha });
+    }
+    if (stops.length < 2) return null;
+    if (stops[0].pos == null) stops[0].pos = 0;
+    if (stops[stops.length - 1].pos == null) stops[stops.length - 1].pos = 1;
+    for (let i = 0; i < stops.length; i++) {
+      if (stops[i].pos == null) stops[i].pos = i / (stops.length - 1);
+      if (reversed) stops[i].pos = 1 - stops[i].pos;
+    }
+    stops.sort(function (a, b) { return a.pos - b.pos; });
+    return stops;
+  }
+
+  function maskAlphaAt(stops, t) {
+    if (t <= stops[0].pos) return stops[0].alpha;
+    const last = stops[stops.length - 1];
+    if (t >= last.pos) return last.alpha;
+    for (let i = 1; i < stops.length; i++) {
+      if (t <= stops[i].pos) {
+        const a = stops[i - 1], b = stops[i];
+        const span = b.pos - a.pos;
+        if (span <= 0) return b.alpha;
+        return a.alpha + (b.alpha - a.alpha) * ((t - a.pos) / span);
+      }
+    }
+    return last.alpha;
+  }
+
+  // 纯色装饰层 + 渐变遮罩：按横向条带逐段施加 alpha，
+  // 近似浏览器「把元素绘制结果当遮罩 alpha」的效果（避免整块不透明图层盖住内容）
+  function paintMaskedFlatBackground(ctx, box, x, y, color, stops) {
+    const bands = 48;
+    const baseAlpha = ctx.globalAlpha;
+    ctx.save();
+    ctx.fillStyle = color;
+    for (let i = 0; i < bands; i++) {
+      const a = maskAlphaAt(stops, (i + 0.5) / bands);
+      if (a <= 0.004) continue;
+      ctx.globalAlpha = baseAlpha * a;
+      const y0 = y + box.h * i / bands;
+      const y1 = y + box.h * (i + 1) / bands;
+      ctx.fillRect(x, y0, box.w, y1 - y0 + 0.5);
+    }
+    ctx.restore();
+  }
+
   function paintBackgroundAndBorder(ctx, box, x, y, engine) {
     const style = box.style;
     if (box.type === 'inline') return;
@@ -165,6 +250,17 @@
     const hasRadius = radii.tl || radii.tr || radii.br || radii.bl;
     const bgColor = style.backgroundColor && style.backgroundColor !== 'transparent' ? style.backgroundColor : null;
     const bgImage = style.backgroundImage;
+
+    // 渐变遮罩：仅处理「纯色背景、无子内容、无圆角/边框」的装饰层（如渐隐压暗条），
+    // 其余情况仍按普通元素绘制，避免近似绘制造成更明显的偏差
+    if (bgColor && !bgImage && style.maskImage && !hasRadius &&
+        !(box.children && box.children.length) && !box.lines && !hasVisibleBorder(style)) {
+      const stops = parseMaskLinear(style.maskImage);
+      if (stops) {
+        paintMaskedFlatBackground(ctx, box, x, y, bgColor, stops);
+        return;
+      }
+    }
 
     // background-clip：padding-box / content-box 时背景不覆盖边框区域，
     // 这样「透明边框 + 背后渐变层」的描边方案才能正确显示

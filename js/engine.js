@@ -930,6 +930,12 @@
       // 文档代次：渐进渲染时旧文档迟到的样式回调不应写入新文档
       this._docGen = (this._docGen || 0) + 1;
       this.docGen = this._docGen;
+      // 新文档重新调度自己的 @font-face：旧文档（含静态首屏）迟到的字体加载会被
+      // registerFontFaces 里的 generation 守卫丢弃。若不重置 _fontKeys，终态文档的
+      // registerFontFaces 会因 key 已存在而跳过调度 → 字体永不注册、测量缓存不刷新、
+      // 重绘不触发 → 图标/角标持续显示豆腐块。慢字体（多标签争抢）下必现。
+      this._fontKeys = new Set();
+      this._fonts = new Set();
       // M3：非渐进首屏的文档才创建页面脚本 runtime，避免静态首屏与终态各建一个
       if (this._pageScriptEnabled && !opts.light) this._pageScriptOnDocument(this.url);
       this.cancelProgressivePaint();
@@ -1202,6 +1208,8 @@
         } catch (e) { /* ignore */ }
 
         const prepared = self.prepareSandboxHTML(html, url, storageSeed);
+        // 沙箱网络在途计数（由注入的 net 垫片维护），供沙箱稳定性判断读取
+        window.__auroraNetInflight = 0;
         try {
           doc.open();
           doc.write(prepared);
@@ -1231,6 +1239,20 @@
         }
 
         let lastTick = performance.now();
+        // 站点脚本常先清空 SSR 内容再重新挂载（hydrate 失败/懒加载分片），
+        // 这段"空壳窗口"内 DOM 是静默的，若照静默判定定稿，序列化出的页面会整页空白。
+        // 用轻量结构计数识别这种空壳：原始 HTML 主体足够大、当前 body 却几乎没有节点/文字。
+        const rawHTML = String(html || '');
+        const bodyIndex = rawHTML.search(/<body[^>]*>/i);
+        const bodyChars = bodyIndex >= 0 ? rawHTML.length - bodyIndex : rawHTML.length;
+        const expectContent = bodyChars > 8000;
+        function looksEmptyShell(d) {
+          const b = d && d.body;
+          if (!b) return true;
+          if (b.getElementsByTagName('*').length >= 8) return false;
+          if (String(b.textContent || '').length >= 120) return false;
+          return String(b.innerHTML || '').length < 3000;
+        }
         function poll() {
           if (finished) return;
           const d = iframe.contentDocument;
@@ -1243,9 +1265,20 @@
           lastTick = now;
           if (gap > 400) lastMutation = now;
           // 静默 500ms 即视为稳定；带轮播/定时刷新的页面永远不会静默，
-          // 因此再加一个 2.2s 上限（首屏内容通常早已就绪，剩余多是无意义的动画重绘）
-          if ((now - lastMutation > 500 && now - started > 1000) || now - started > 2200) {
-            return done(true);
+          // 因此再加一个 2.2s 上限（首屏内容通常早已就绪，剩余多是无意义的动画重绘）。
+          // 两种"假稳定"必须排除：
+          // 1) readyState 仍是 loading——同步外链脚本阻塞了 HTML 解析器，
+          //    此时 body 只有解析到一半的节点，按静默定稿会得到残缺页面；
+          // 2) body 几乎为空壳——站点脚本清空 SSR 内容后尚未重建。
+          // 两者最多再等到 6.5s，避免个别挂起资源把首屏无限拖长。
+          const settled = (now - lastMutation > 500 && now - started > 1000) || now - started > 2200;
+          if (settled) {
+            const parsing = d.readyState === 'loading';
+            const emptyShell = expectContent && looksEmptyShell(d);
+            // 首页的动态区域（登录态、推荐流…）要等站点自己的请求回来才渲染，
+            // 网络未静默时再等一等，避免序列化出"半截页面"
+            const inflight = window.__auroraNetInflight || 0;
+            if ((!parsing && !emptyShell && inflight <= 0) || now - started > 6500) return done(true);
           }
           pollTimer = setTimeout(poll, 150);
         }
@@ -1266,10 +1299,7 @@
       // 写操作通过 postMessage 回传宿主存储，避免所有站点在 srcdoc 沙箱里共用同一份存储
       const origin = this.storageOrigin(url);
       const shim = this.sandboxStorageShim(storageSeed || this.readOriginStore(origin), origin);
-      const patch = '<script>(function(){var base=document.baseURI||' + JSON.stringify(url) + ';' +
-        'window.fetch=function(i,n){var u=typeof i==="string"?i:(i&&i.url)||String(i);' +
-        'try{u=new URL(u,base).href;}catch(e){}return parent.__auroraProxyFetch(u,n);};' +
-        '})();<\/script>';
+      const patch = this.sandboxNetShim(url);
 
       if (/<head[^>]*>/i.test(out)) {
         out = out.replace(/<head[^>]*>/i, function (m) { return m + baseTag + shim + patch; });
@@ -1279,6 +1309,148 @@
         out = baseTag + shim + patch + out;
       }
       return out;
+    }
+
+    /**
+     * 沙箱网络垫片：把 fetch 与 XMLHttpRequest 都转给宿主的原生网络栈。
+     * 沙箱是 about:srcdoc 的同源隔离文档，直接发 XHR/fetch 会被 CORS 拦掉，
+     * 站点用 XHR（axios 等）取数据的部分（登录区、推荐流…）就会停在加载态。
+     * 宿主桥只接受 method/headers/body/signal，这里把 credentials、mode 等
+     * 无法转发的字段剥掉，避免整条请求被拒绝。
+     */
+    sandboxNetShim(baseURL) {
+      const source = `(function(){
+  var pageURL = ${JSON.stringify(String(baseURL || ''))};
+  // srcdoc 文档在 <base> 生效前，baseURI 是宿主页的 aurora:// 地址，
+  // 协议相对地址（//api.example.com/x）会被拼成 aurora://api.example.com/x 而失败
+  var base = pageURL;
+  try { if (/^https?:/i.test(document.baseURI)) base = document.baseURI; } catch (e) {}
+  var proxy = parent && parent.__auroraProxyFetch;
+  if (typeof proxy !== 'function') return;
+  function clean(init) {
+    init = init || {};
+    var method = String(init.method || 'GET').toUpperCase();
+    var out = {};
+    if (init.method) out.method = method;
+    if (init.headers) out.headers = init.headers;
+    var body = init.body;
+    if (body instanceof URLSearchParams) body = body.toString();
+    // 宿主桥拒绝"GET 带 body"，而 axios 等库对 GET 也可能传空串，这里按规范丢弃
+    if (body != null && typeof body === 'string' && method !== 'GET' && method !== 'HEAD') out.body = body;
+    if (init.signal) out.signal = init.signal;
+    return out;
+  }
+  // 站点常用 location.href 解析协议相对地址；沙箱文档的 URL 是 aurora://kernel…，
+  // 会被拼成 aurora://api.example.com/x。这里把它还原成页面本身的协议与主机。
+  var pageScheme = pageURL.indexOf(':') > 0 ? pageURL.slice(0, pageURL.indexOf(':')) : 'https';
+  function absolute(u) {
+    try {
+      var url = new URL(u, base);
+      if (url.protocol === 'aurora:' && url.hostname && url.hostname !== 'kernel' && url.hostname !== 'start') {
+        return pageScheme + '://' + url.host + url.pathname + url.search + url.hash;
+      }
+      return url.href;
+    } catch (e) { return String(u); }
+  }
+  // 一次请求 = 一个在途计数：宿主据此把"网络未静默"也算进沙箱稳定性判断
+  function net(u, init) {
+    var host = parent;
+    if (host) host.__auroraNetInflight = (host.__auroraNetInflight || 0) + 1;
+    function settle() { if (host) host.__auroraNetInflight = Math.max(0, (host.__auroraNetInflight || 1) - 1); }
+    return proxy(u, init).then(function (r) { settle(); return r; },
+      function (e) { settle(); throw e; });
+  }
+  window.fetch = function (input, init) {
+    var u = absolute(typeof input === 'string' ? input : (input && input.url) || String(input));
+    return net(u, clean(init));
+  };
+  if (window.XMLHttpRequest && !window.XMLHttpRequest.__auroraShim) {
+    function XHR() {
+      this.readyState = 0; this.status = 0; this.statusText = '';
+      this.responseText = ''; this.response = null; this.responseType = '';
+      this.withCredentials = false; this.timeout = 0;
+      this._h = {}; this._l = {}; this._rh = {}; this._abort = false;
+    }
+    XHR.prototype.open = function (method, url) {
+      this._m = String(method || 'GET').toUpperCase();
+      this._u = absolute(url);
+      this.readyState = 1;
+      this._fire('readystatechange');
+    };
+    XHR.prototype.setRequestHeader = function (k, v) { this._h[k] = v; };
+    XHR.prototype.getResponseHeader = function (k) {
+      var key = String(k).toLowerCase(), h = this._rh;
+      for (var n in h) if (n.toLowerCase() === key) return h[n];
+      return null;
+    };
+    XHR.prototype.getAllResponseHeaders = function () {
+      var h = this._rh, out = '';
+      for (var n in h) out += n.toLowerCase() + ': ' + h[n] + '\\r\\n';
+      return out;
+    };
+    XHR.prototype.abort = function () { this._abort = true; if (this._c) this._c.abort(); };
+    XHR.prototype.addEventListener = function (t, f) { (this._l[t] = this._l[t] || []).push(f); };
+    XHR.prototype.removeEventListener = function (t, f) {
+      var l = this._l[t]; if (!l) return;
+      var i = l.indexOf(f); if (i >= 0) l.splice(i, 1);
+    };
+    XHR.prototype._fire = function (t) {
+      var ev = { type: t, target: this, currentTarget: this };
+      var h = this['on' + t];
+      if (typeof h === 'function') { try { h.call(this, ev); } catch (e) {} }
+      var l = this._l[t];
+      if (l) for (var i = 0; i < l.length; i++) { try { l[i].call(this, ev); } catch (e2) {} }
+    };
+    XHR.prototype.send = function (body) {
+      var self = this;
+      if (this._abort) return;
+      var init = { method: this._m, headers: this._h };
+      if (body != null && this._m !== 'GET' && this._m !== 'HEAD') {
+        init.body = typeof body === 'string' ? body : String(body);
+      }
+      if (typeof AbortController !== 'undefined') {
+        this._c = new AbortController();
+        init.signal = this._c.signal;
+      }
+      net(this._u, init).then(function (res) {
+        if (self._abort) return;
+        self.status = res.status;
+        self.statusText = res.statusText || '';
+        try { res.headers.forEach(function (v, k) { self._rh[k] = v; }); } catch (e) {}
+        self.readyState = 2; self._fire('readystatechange');
+        self.readyState = 3; self._fire('readystatechange');
+        return res.text().then(function (text) {
+          if (self._abort) return;
+          self.responseText = text;
+          if (self.responseType === 'json') {
+            try { self.response = JSON.parse(text); } catch (e3) { self.response = null; }
+          } else if (self.responseType === 'arraybuffer' || self.responseType === 'blob') {
+            self.response = null;
+          } else {
+            self.response = text;
+          }
+          self.readyState = 4;
+          self._fire('readystatechange');
+          self._fire('load');
+          self._fire('loadend');
+        });
+      }).catch(function () {
+        if (self._abort) {
+          self.readyState = 4; self._fire('readystatechange');
+          self._fire('abort'); self._fire('loadend');
+          return;
+        }
+        self.readyState = 4; self.status = 0;
+        self._fire('readystatechange');
+        self._fire('error');
+        self._fire('loadend');
+      });
+    };
+    XHR.__auroraShim = 1;
+    window.XMLHttpRequest = XHR;
+  }
+})();`;
+      return '<script>' + source + '<\/script>';
     }
 
     /* ---------------- 沙箱按 origin 隔离的存储 ---------------- */
@@ -1758,8 +1930,15 @@
     getImage(src) {
       if (!src) return null;
       const abs = this.resolveURL(src);
-      if (this.images.has(abs)) return this.images.get(abs);
+      const cached = this.images.get(abs);
+      if (cached) {
+        // 解码失败或被新文档中断的 Image 会以 complete && naturalWidth===0 留在缓存里；
+        // 直接复用会让该图永久不显示（例如首屏广告图高度一直为 0）。这里允许有限次重试。
+        if (!(cached.complete && !cached.naturalWidth) || (cached._auroraRetry || 0) >= 2) return cached;
+        this.images.delete(abs);
+      }
       const img = new Image();
+      img._auroraRetry = cached ? (cached._auroraRetry || 0) + 1 : 0;
       const self = this;
       const generation = this.docGen;
       // 原生绘制按原始地址取图（blob URL 加载后即被释放，且不对原生侧开放）

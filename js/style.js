@@ -555,12 +555,19 @@
     }
     if (p === 'background') {
       const bg = parseBackground(value);
-      if (bg.color) raw['background-color'] = bg.color;
-      if (bg.image) raw['background-image'] = bg.image;
-      if (bg.size) raw['background-size'] = bg.size;
-      if (bg.position) raw['background-position'] = bg.position;
-      if (bg.repeat) raw['background-repeat'] = bg.repeat;
-      if (bg.clip && bg.clip !== 'text') raw['background-clip'] = bg.clip;
+      // 简写必须同时重置所有长写属性，否则 UA 的 button 背景色等会残留。
+      raw['background-color'] = bg.color || 'transparent';
+      raw['background-image'] = bg.image || 'none';
+      raw['background-size'] = bg.size || 'auto';
+      raw['background-position'] = bg.position || '0% 0%';
+      raw['background-repeat'] = bg.repeat || 'repeat';
+      raw['background-clip'] = bg.clip && bg.clip !== 'text' ? bg.clip : 'border-box';
+      return;
+    }
+    if (p === 'place-items') {
+      const parts = splitValues(value);
+      raw['align-items'] = parts[0];
+      raw['justify-items'] = parts[1] || parts[0];
       return;
     }
     if (p === 'font') {
@@ -703,6 +710,7 @@
       borderRadius: { tl: '0px', tr: '0px', br: '0px', bl: '0px' },
       backgroundColor: 'transparent',
       backgroundImage: null,
+      maskImage: null,
       backgroundSize: 'auto',
       backgroundPosition: '0% 0%',
       backgroundRepeat: 'repeat',
@@ -822,6 +830,7 @@
                 important: decl.important,
                 spec: sels[k].specificity,
                 order: rule._order,
+                ua: rule._ua === true,
                 inline: false
               });
             }
@@ -848,6 +857,9 @@
     if (declared.length > 1) {
       declared.sort(function (a, b) {
         if (a.important !== b.important) return a.important ? 1 : -1;
+        // 同一重要级内先按来源排序：普通声明作者样式覆盖 UA；!important 则 UA 优先。
+        // 只按 specificity 会让 UA 的 body/h1 标签规则错误压过作者的 * reset。
+        if (!!a.ua !== !!b.ua) return a.important ? (a.ua ? 1 : -1) : (a.ua ? -1 : 1);
         if (a.inline !== b.inline) return a.inline ? 1 : -1;
         if (a.spec[0] !== b.spec[0]) return a.spec[0] - b.spec[0];
         if (a.spec[1] !== b.spec[1]) return a.spec[1] - b.spec[1];
@@ -1083,6 +1095,10 @@
     if (raw['background-size']) style.backgroundSize = raw['background-size'];
     if (raw['background-position']) style.backgroundPosition = raw['background-position'];
     if (raw['background-repeat']) style.backgroundRepeat = raw['background-repeat'];
+    // mask-image：只记录渐变类遮罩（站点常用它做渐隐/压暗层），位图遮罩暂不支持
+    const maskValue = raw['mask-image'] || raw['-webkit-mask-image'] ||
+      (raw['mask'] && /gradient\(/i.test(raw['mask']) ? raw['mask'] : null);
+    if (maskValue && maskValue !== 'none') style.maskImage = maskValue;
     const bgClip = raw['background-clip'] || raw['-webkit-background-clip'];
     if (bgClip) {
       const clipValue = String(bgClip).toLowerCase().trim();
@@ -1434,7 +1450,7 @@
 
     const uaRules = flattenRules(getUARules(), viewport, []);
     let order = uaRules.length;
-    uaRules.forEach(function (r) { r._order = order++; });
+    uaRules.forEach(function (r) { r._ua = true; r._order = order++; });
 
     const authorRules = [];
     for (let i = 0; i < sheets.length; i++) {
