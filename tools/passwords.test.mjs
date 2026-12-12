@@ -26,6 +26,34 @@ test('generatePassword keeps the requested length and charset', () => {
   assert.notEqual(passwords.generatePassword(24), generated);
 });
 
+test('device vault auto-creates a local key and auto-unlocks', async () => {
+  const vault = passwords.vault;
+  assert.equal(vault.hasVault(), false);
+  await vault.createDevice();
+  assert.equal(vault.isUnlocked(), true);
+  assert.equal(vault.isDeviceVault(), true);
+
+  await vault.add({
+    name: 'Device',
+    origin: 'https://device.example/login',
+    username: 'local-user',
+    password: 'device-secret'
+  });
+  const stored = store.get('aurora3.vault');
+  assert.match(stored, /"mode":"device"/);
+  assert.ok(!stored.includes('device-secret'));
+
+  vault.lock();
+  assert.equal(vault.isUnlocked(), false);
+  assert.equal(await passwords.ensureUnlocked(), true);
+  assert.equal(vault.entriesFor('https://device.example')[0].password, 'device-secret');
+
+  vault.lock();
+  store.delete('aurora3.vault');
+  globalThis.__AURORA_VAULT_PAYLOAD__ = null;
+  assert.equal(vault.hasVault(), false);
+});
+
 test('vault encrypts, locks, unlocks and persists entries', async () => {
   const vault = passwords.vault;
   assert.equal(vault.hasVault(), false);

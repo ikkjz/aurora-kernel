@@ -76,6 +76,27 @@ public static class UrlResolver
     {
         if (!uri.Scheme.Equals("aurora", StringComparison.OrdinalIgnoreCase))
             return uri;
+        // 内置设置页：aurora://settings[/section] → index.html?auroraSettings=section
+        if (uri.Host.Equals("settings", StringComparison.OrdinalIgnoreCase))
+        {
+            var section = uri.AbsolutePath.Trim('/');
+            if (string.IsNullOrEmpty(section))
+            {
+                // 兼容 aurora://settings?section=passwords 写法
+                foreach (var part in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    var pair = part.Split('=', 2);
+                    if (pair.Length == 2 && pair[0].Equals("section", StringComparison.OrdinalIgnoreCase))
+                    {
+                        section = Uri.UnescapeDataString(pair[1]).Trim('/');
+                        break;
+                    }
+                }
+            }
+            if (string.IsNullOrEmpty(section))
+                section = "appearance";
+            return new Uri("https://aurora.local/index.html?auroraSettings=" + Uri.EscapeDataString(section));
+        }
         if (!uri.Host.Equals("kernel", StringComparison.OrdinalIgnoreCase))
             return new Uri("https://aurora.local/index.html");
 

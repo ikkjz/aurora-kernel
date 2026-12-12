@@ -11,34 +11,39 @@
 
   const BASE_CSS = [
     '* { box-sizing: border-box; }',
-    'html { background: #f5f5f7; }',
-    'body { margin: 0; padding: 0; background: #f5f5f7; color: #1d1d1f;',
+    'html { background: #f4f6fa; }',
+    'body { margin: 0; padding: 0; background: linear-gradient(180deg, #f8f9fd 0, #f3f5fa 300px, #f4f6fa 100%); color: #1d1d1f;',
     '  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", Arial, sans-serif; }',
     'a { color: inherit; text-decoration: none; }',
-    '.wrap { max-width: 1040px; margin: 0 auto; padding: 0 40px; }',
-    '.topbar { display: flex; align-items: center; gap: 16px; padding: 20px 0; }',
-    '.brand { display: flex; align-items: center; gap: 10px; font-size: 14px; font-weight: 700; }',
-    '.logo { width: 24px; height: 24px; border-radius: 7px; display: inline-block;',
-    '  background: linear-gradient(135deg, #5b8cff, #2f6fed 55%, #8a5cff); box-shadow: 0 6px 16px rgba(47,111,237,0.3); }',
-    '.topnav { margin-left: auto; display: flex; gap: 4px; }',
-    '.topnav a { padding: 7px 11px; border-radius: 8px; font-size: 12.5px; color: #6e6e73; }',
+    '.wrap { width: 1000px; max-width: 100%; margin: 0 auto; padding: 0 40px; }',
+    '.topbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 18px 0; flex-wrap: nowrap; }',
+    '.brand { display: flex; align-items: center; gap: 10px; font-size: 14px; font-weight: 700; letter-spacing: -0.01em; white-space: nowrap; flex: none; }',
+    '.logo { width: 26px; height: 26px; border-radius: 8px; display: inline-block; flex: none;',
+    '  background: linear-gradient(135deg, #5b8cff, #2f6fed 55%, #8a5cff); box-shadow: 0 6px 16px rgba(47,111,237,0.32); }',
+    '.topnav { display: flex; gap: 2px; padding: 3px; border-radius: 12px; flex-wrap: nowrap;',
+    '  background: rgba(255,255,255,0.78); border: 1px solid rgba(0,0,0,0.05); box-shadow: 0 6px 18px rgba(24,33,52,0.05); }',
+    '.topnav a { padding: 6px 11px; border-radius: 9px; font-size: 12.5px; color: #6e6e73; white-space: nowrap; flex: none; }',
     '.topnav a:hover { background: rgba(0,0,0,0.05); color: #1d1d1f; }',
-    '.pagehead { padding: 34px 0 10px; }',
-    '.pagehead h1 { font-size: 38px; line-height: 1.2; letter-spacing: -0.02em; margin: 0 0 10px; }',
-    '.pagehead p { color: #6e6e73; font-size: 15px; line-height: 1.7; margin: 0; max-width: 640px; }',
+    '.topnav a.on { background: rgba(47,111,237,0.10); color: #2f6fed; font-weight: 600; }',
+    '.pagehead { padding: 32px 0 8px; }',
+    '.pagehead h1 { font-size: 40px; line-height: 1.15; letter-spacing: -0.03em; margin: 14px 0 12px; }',
+    '.pagehead p { color: #6e6e73; font-size: 15px; line-height: 1.75; margin: 0; max-width: 700px; }',
     '.section { padding: 22px 0; }',
-    '.section h2 { font-size: 20px; letter-spacing: -0.01em; margin: 0 0 14px; }',
-    '.panel { background: #fff; border-radius: 16px; padding: 22px 24px; box-shadow: 0 10px 30px rgba(24,33,52,0.06); border: 1px solid rgba(255,255,255,0.8); }',
+    '.section h2 { font-size: 20px; letter-spacing: -0.015em; margin: 0 0 14px; }',
+    '.panel { background: #fff; border-radius: 18px; padding: 22px 24px; box-shadow: 0 14px 36px rgba(24,33,52,0.07); border: 1px solid rgba(0,0,0,0.05); }',
     '.muted { color: #6e6e73; }',
-    '.tag { display: inline-block; padding: 4px 10px; border-radius: 999px; background: rgba(47,111,237,0.09); color: #2f6fed; font-size: 12px; font-weight: 600; }',
-    '.foot { padding: 30px 0 50px; color: #9aa1ad; font-size: 12px; }',
-    '.divider { height: 1px; background: rgba(0,0,0,0.07); margin: 10px 0 0; }'
+    '.tag { display: inline-block; padding: 5px 11px; border-radius: 999px; background: rgba(47,111,237,0.09); color: #2f6fed; font-size: 12px; font-weight: 600; letter-spacing: 0.02em; }',
+    '.foot { padding: 30px 0 54px; color: #9aa1ad; font-size: 12px; }',
+    '.divider { height: 1px; background: rgba(0,0,0,0.07); margin: 10px 0 0; }',
+    '.chip-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }',
+    '.chip { padding: 5px 11px; border-radius: 999px; background: rgba(47,111,237,0.08); color: #2f6fed; font-size: 11.5px; font-weight: 600; }',
+    '@media (max-width: 820px) { .wrap { padding: 0 24px; } .topnav { display: none; } .pagehead h1 { font-size: 32px; } }'
   ].join('\n');
 
   function nav(active) {
     const items = [
       ['start', '概览'],
-      ['typeset', '排版'],
+      ['typeset', 'Markdown'],
       ['flex', '弹性布局'],
       ['forms', '表单'],
       ['table', '表格'],
@@ -46,7 +51,7 @@
     ];
     let html = '<div class="topbar"><a class="brand" href="aurora://start"><i class="logo"></i>Aurora 内核</a><div class="topnav">';
     for (let i = 0; i < items.length; i++) {
-      const cls = items[i][0] === active ? ' style="background:rgba(0,0,0,0.06);color:#1d1d1f;"' : '';
+      const cls = items[i][0] === active ? ' class="on"' : '';
       html += '<a href="aurora://' + items[i][0] + '"' + cls + '>' + items[i][1] + '</a>';
     }
     html += '</div></div>';
@@ -56,50 +61,55 @@
   /* ---------------- 起始页 ---------------- */
 
   const START_CSS = BASE_CSS + '\n' + [
-    '.hero { padding: 42px 0 10px; }',
+    '.hero { position: relative; padding: 54px 0 12px; }',
+    '.hero-orb { position: absolute; pointer-events: none; }',
+    '.orb-a { right: 10px; top: 70px; width: 230px; height: 230px; border-radius: 115px;',
+    '  background: radial-gradient(circle at 35% 30%, #c3d4ff, #6f8dff 42%, #2f6fed 74%, #6a4bff);',
+    '  opacity: 0.55; box-shadow: 0 34px 90px rgba(47,111,237,0.38); }',
+    '.orb-b { right: 190px; top: 250px; width: 96px; height: 96px; border-radius: 48px;',
+    '  background: radial-gradient(circle at 40% 35%, #e6f7ff, #7ad9ff 55%, #4c8dff);',
+    '  opacity: 0.42; }',
     '.pill { display: inline-block; padding: 5px 12px; border-radius: 999px; background: rgba(47,111,237,0.1);',
     '  color: #2f6fed; font-size: 12px; font-weight: 700; letter-spacing: 0.02em; }',
-    'h1.hero-title { font-size: 60px; line-height: 1.05; letter-spacing: -0.035em; margin: 20px 0 18px; }',
+    'h1.hero-title { font-size: 58px; line-height: 1.06; letter-spacing: -0.04em; margin: 20px 0 18px; max-width: 760px; }',
     'h1.hero-title em { font-style: normal; color: #2f6fed; }',
-    '.lede { font-size: 17.5px; line-height: 1.75; color: #6e6e73; max-width: 660px; margin: 0 0 26px; }',
+    '.lede { font-size: 17.5px; line-height: 1.75; color: #6e6e73; max-width: 620px; margin: 0 0 26px; }',
     '.cta { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }',
     '.btn { display: inline-block; padding: 11px 20px; border-radius: 11px; font-size: 14px; font-weight: 600; }',
     '.btn.primary { color: #fff; background: linear-gradient(135deg, #2f6fed, #7a5cff); box-shadow: 0 12px 26px rgba(47,111,237,0.3); }',
-    '.btn.primary:hover { opacity: 0.9; }',
+    '.btn.primary:hover { opacity: 0.92; }',
     '.btn.ghost { color: #1d1d1f; background: rgba(0,0,0,0.055); }',
     '.btn.ghost:hover { background: rgba(0,0,0,0.1); }',
-    '.metrics { display: flex; gap: 14px; margin: 40px 0 0; flex-wrap: wrap; }',
-    '.metric { flex: 1 1 180px; background: #fff; border-radius: 14px; padding: 16px 18px;',
-    '  box-shadow: 0 8px 24px rgba(24,33,52,0.05); border: 1px solid rgba(255,255,255,0.9); }',
+    '.metrics { display: flex; gap: 12px; margin: 42px 0 0; flex-wrap: wrap; }',
+    '.metric { flex: 1 1 190px; background: #fff; border-radius: 15px; padding: 16px 18px;',
+    '  box-shadow: 0 10px 28px rgba(24,33,52,0.06); border: 1px solid rgba(0,0,0,0.05); }',
     '.metric b { display: block; font-size: 23px; letter-spacing: -0.02em; }',
     '.metric span { font-size: 12px; color: #6e6e73; }',
     '.pipeline { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 6px; }',
-    '.step { flex: 1 1 170px; background: #fff; border-radius: 12px; padding: 16px; border: 1px solid rgba(0,0,0,0.05); }',
-    '.step i { display: block; width: 26px; height: 26px; border-radius: 8px; background: rgba(47,111,237,0.1);',
-    '  color: #2f6fed; font-style: normal; font-size: 12px; font-weight: 700; text-align: center; line-height: 26px; margin-bottom: 10px; }',
+    '.step { flex: 1 1 160px; background: #fff; border-radius: 13px; padding: 16px; border: 1px solid rgba(0,0,0,0.05); }',
+    '.step i { display: block; width: 27px; height: 27px; border-radius: 9px;',
+    '  background: linear-gradient(135deg, rgba(47,111,237,0.14), rgba(122,92,255,0.14));',
+    '  color: #2f6fed; font-style: normal; font-size: 11.5px; font-weight: 700; text-align: center; line-height: 27px; margin-bottom: 10px; }',
     '.step b { display: block; font-size: 13.5px; margin-bottom: 4px; }',
     '.step span { font-size: 12px; color: #6e6e73; line-height: 1.6; }',
     '.cards { display: flex; gap: 14px; flex-wrap: wrap; }',
-    '.card { flex: 1 1 300px; background: #fff; border-radius: 16px; padding: 22px;',
-    '  border: 1px solid rgba(0,0,0,0.05); box-shadow: 0 10px 26px rgba(24,33,52,0.05); }',
+    '.card { flex: 1 1 300px; background: #fff; border-radius: 17px; padding: 22px;',
+    '  border: 1px solid rgba(0,0,0,0.05); box-shadow: 0 12px 30px rgba(24,33,52,0.06); }',
     '.card h3 { font-size: 16px; margin: 0 0 8px; letter-spacing: -0.01em; }',
     '.card p { font-size: 13px; line-height: 1.7; color: #6e6e73; margin: 0 0 14px; }',
     '.card a { font-size: 13px; color: #2f6fed; font-weight: 600; }',
-    '.hero-orb { position: absolute; right: 60px; top: 120px; width: 180px; height: 180px; border-radius: 90px;',
-    '  background: radial-gradient(circle at 35% 30%, #b9ccff, #6f8dff 40%, #2f6fed 75%, #6a4bff);',
-    '  opacity: 0.55; box-shadow: 0 30px 80px rgba(47,111,237,0.35); }',
+    '.card a:hover { text-decoration: underline; }',
     '.footer-note { margin-top: 8px; font-size: 12px; color: #9aa1ad; }'
   ].join('\n');
 
-  const START_BODY = nav('start') +
-    '<div class="hero-orb"></div>' +
-    '<div class="wrap">' +
+  const START_BODY = '<div class="wrap">' + nav('start') +
       '<section class="hero">' +
+        '<i class="hero-orb orb-a"></i><i class="hero-orb orb-b"></i>' +
         '<span class="pill">自研内核 · 纯手写实现</span>' +
         '<h1 class="hero-title">把网页拆开，<br>再用代码<em>拼回去</em>。</h1>' +
         '<p class="lede">Aurora 是一个从零实现的浏览器内核：自己完成 HTML 词法与树构建、CSS 选择器与层叠、盒模型与行内排版、弹性布局、绘制与交互。没有借助任何渲染框架。</p>' +
         '<div class="cta">' +
-          '<a class="btn primary" href="aurora://typeset">查看渲染效果</a>' +
+          '<a class="btn primary" href="aurora://typeset">看 Markdown 渲染</a>' +
           '<a class="btn ghost" href="aurora://lab">打开特性实验室</a>' +
         '</div>' +
         '<div class="metrics">' +
@@ -115,7 +125,7 @@
           '<div class="step"><i>01</i><b>词法分析</b><span>扫描标签、属性、实体与注释，生成标记流。</span></div>' +
           '<div class="step"><i>02</i><b>树构建</b><span>处理隐式闭合、表格结构与自动补全，得到 DOM。</span></div>' +
           '<div class="step"><i>03</i><b>样式计算</b><span>选择器匹配、层叠排序、继承与单位换算。</span></div>' +
-          '<div class="step"><i>04</i><b>布局</b><span>块盒、行内行盒、Flex、定位与滚动区域。</span></div>' +
+          '<div class="step"><i>04</i><b>布局</b><span>块盒、行内行盒、Flex、Grid、定位与滚动区域。</span></div>' +
           '<div class="step"><i>05</i><b>绘制</b><span>背景、渐变、圆角、阴影、文字与控件。</span></div>' +
           '<div class="step"><i>06</i><b>交互</b><span>命中测试、链接跳转、输入焦点与滚轮滚动。</span></div>' +
         '</div>' +
@@ -123,83 +133,194 @@
       '<section class="section">' +
         '<h2>内置示例</h2>' +
         '<div class="cards">' +
-          '<div class="card"><h3>排版与文本</h3><p>标题层级、段落行高、引用、列表、行内样式与表格基础排版。</p><a href="aurora://typeset">打开 →</a></div>' +
+          '<div class="card"><h3>Markdown 渲染</h3><p>左侧 Markdown 源码，右侧内核渲染结果：标题、引用、代码块、任务列表与表格。</p><a href="aurora://typeset">打开 →</a></div>' +
           '<div class="card"><h3>弹性布局</h3><p>flex 主轴与交叉轴、换行、对齐、增长收缩以及嵌套弹性容器。</p><a href="aurora://flex">打开 →</a></div>' +
           '<div class="card"><h3>表单控件</h3><p>文本框、密码框、复选、单选、下拉与按钮，均可点击和输入。</p><a href="aurora://forms">打开 →</a></div>' +
           '<div class="card"><h3>表格</h3><p>表格列宽计算、单元格背景与边框，以及隔行变色。</p><a href="aurora://table">打开 →</a></div>' +
           '<div class="card"><h3>特性实验室</h3><p>渐变、阴影、圆角、滚动容器、绝对定位、媒体查询与 CSS 变量。</p><a href="aurora://lab">打开 →</a></div>' +
-          '<div class="card"><h3>关于限制</h3><p>本内核暂不执行 JavaScript，也不支持网格布局与伪元素。其余能力持续补齐。</p><a href="aurora://lab">查看说明 →</a></div>' +
+          '<div class="card"><h3>能力边界</h3><p>脚本在隐藏沙箱中执行；视频、音频与 Canvas 走原生层。无法完整渲染的页面会显示回退提示。</p><a href="aurora://lab">查看说明 →</a></div>' +
         '</div>' +
       '</section>' +
       '<div class="divider"></div>' +
       '<div class="foot">Aurora Engine · 由 HTML / CSS / Canvas 手写实现，运行在你的浏览器里。</div>' +
     '</div>';
 
-  /* ---------------- 排版页 ---------------- */
+  /* ---------------- Markdown 渲染页 ---------------- */
 
   const TYPESET_CSS = BASE_CSS + '\n' + [
-    '.article { max-width: 720px; }',
-    '.article p { font-size: 15.5px; line-height: 1.85; color: #3a3a3c; margin: 0 0 16px; }',
-    '.article h2 { font-size: 24px; margin: 28px 0 12px; letter-spacing: -0.02em; }',
-    '.article h3 { font-size: 18px; margin: 22px 0 10px; }',
-    'blockquote { margin: 18px 0; padding: 14px 18px; border-left: 3px solid #2f6fed;',
-    '  background: rgba(47,111,237,0.06); border-radius: 0 10px 10px 0; color: #3a3a3c; font-size: 14.5px; line-height: 1.8; }',
-    'code { font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace; font-size: 13px;',
-    '  background: rgba(0,0,0,0.06); padding: 2px 5px; border-radius: 5px; }',
-    'pre { background: #1d1f27; color: #e6e8f0; padding: 16px 18px; border-radius: 12px; overflow: auto;',
-    '  font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace; font-size: 12.5px; line-height: 1.7; }',
-    'pre code { background: transparent; padding: 0; color: inherit; font-size: 12.5px; }',
-    'ul, ol { padding-left: 24px; margin: 0 0 16px; }',
-    'li { font-size: 15px; line-height: 1.9; color: #3a3a3c; }',
-    '.inline-demo { background: #fff; border-radius: 14px; padding: 18px 20px; box-shadow: 0 8px 24px rgba(24,33,52,0.05); }',
-    '.inline-demo p { margin: 0 0 10px; font-size: 14px; line-height: 1.8; }',
-    '.inline-demo p:last-child { margin-bottom: 0; }',
-    'mark { background: #fff3b0; padding: 1px 4px; border-radius: 3px; }',
-    '.lead { font-size: 18px; line-height: 1.8; color: #6e6e73; }'
+    '.md-intro { display: flex; align-items: center; gap: 10px; margin: 20px 0 0; flex-wrap: wrap; }',
+    '.md-intro .legend { font-size: 12.5px; color: #6e6e73; }',
+    '.md-split { display: flex; gap: 16px; align-items: flex-start; margin-top: 14px; }',
+    '.md-pane { flex: 1 1 0; min-width: 0; border-radius: 18px; overflow: hidden;',
+    '  border: 1px solid rgba(0,0,0,0.07); box-shadow: 0 20px 48px rgba(24,33,52,0.09); }',
+    '.md-source-pane { background: #12151d; border-color: rgba(255,255,255,0.08); }',
+    '.md-render-pane { background: #fff; }',
+    '.pane-head { display: flex; align-items: center; gap: 7px; padding: 12px 16px;',
+    '  border-bottom: 1px solid rgba(0,0,0,0.06); }',
+    '.md-source-pane .pane-head { border-bottom-color: rgba(255,255,255,0.08); }',
+    '.pane-dot { width: 9px; height: 9px; border-radius: 5px; background: #ff5f57; }',
+    '.pane-dot.y { background: #febc2e; } .pane-dot.g { background: #28c840; }',
+    '.pane-name { margin-left: 7px; font-size: 11px; color: #8a8f98; letter-spacing: 0.03em;',
+    '  font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace; }',
+    '.pane-tag { margin-left: auto; font-size: 10.5px; color: #8a8f98; background: rgba(0,0,0,0.05);',
+    '  padding: 3px 8px; border-radius: 999px; }',
+    '.md-render-pane .pane-tag { color: #2f6fed; background: rgba(47,111,237,0.08); }',
+    '.md-source { margin: 0; padding: 18px 20px 26px; color: #c7d0e2; font-size: 12px; line-height: 1.85;',
+    '  font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace; white-space: pre; overflow: auto; max-height: 900px; }',
+    '.src-head { color: #8ab4ff; font-weight: 600; }',
+    '.src-mark { color: #d8b4fe; }',
+    '.src-code { color: #9ae6b4; }',
+    '.src-quote { color: #7f8ea8; }',
+    '.src-comment { color: #6b7a99; }',
+    '.md-body { padding: 26px 30px 34px; color: #24292f; font-size: 14.5px; line-height: 1.78; overflow: auto; }',
+    '.md-body h1 { font-size: 30px; line-height: 1.2; letter-spacing: -0.03em; margin: 0 0 10px; }',
+    '.md-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; color: #6e6e73; font-size: 12px; margin: 0 0 20px; }',
+    '.md-avatar { width: 22px; height: 22px; border-radius: 11px; background: linear-gradient(135deg, #5b8cff, #8a5cff); display: inline-block; }',
+    '.md-body h2 { font-size: 20px; letter-spacing: -0.015em; margin: 28px 0 10px; padding-bottom: 7px;',
+    '  border-bottom: 1px solid rgba(0,0,0,0.07); }',
+    '.md-body p { margin: 0 0 14px; color: #3a3f47; }',
+    '.md-body blockquote { margin: 0 0 18px; padding: 12px 16px; border-left: 3px solid #2f6fed;',
+    '  background: rgba(47,111,237,0.06); border-radius: 0 10px 10px 0; color: #3a3f47; }',
+    '.md-body strong { color: #1d1d1f; }',
+    '.md-body a { color: #2f6fed; text-decoration: none; border-bottom: 1px solid rgba(47,111,237,0.3); }',
+    '.md-body code { font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace; font-size: 12.5px; white-space: nowrap;',
+    '  background: rgba(0,0,0,0.06); padding: 2px 5px; border-radius: 5px; color: #b3379c; }',
+    '.md-body mark { background: #fff3b0; padding: 1px 4px; border-radius: 3px; }',
+    '.md-body pre { margin: 0 0 16px; padding: 15px 17px; border-radius: 12px; background: #12151d;',
+    '  color: #d9e0f0; font-size: 12.5px; line-height: 1.75; overflow: auto;',
+    '  font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace; }',
+    '.md-body pre code { background: transparent; padding: 0; color: inherit; font-size: 12.5px; }',
+    '.tok-key { color: #c792ea; } .tok-fn { color: #82aaff; } .tok-str { color: #c3e88d; } .tok-com { color: #8b9ab8; }',
+    '.md-body ul, .md-body ol { padding-left: 22px; margin: 0 0 14px; }',
+    '.md-body li { margin: 4px 0; color: #3a3f47; }',
+    '.md-task { display: flex; align-items: center; gap: 9px; padding: 3px 0; color: #3a3f47; }',
+    '.md-task.done { color: #8a8f98; }',
+    '.md-body table { width: 100%; border-collapse: collapse; font-size: 13px; margin: 4px 0 16px; }',
+    '.md-body th { text-align: left; font-size: 11.5px; letter-spacing: 0.05em; text-transform: uppercase;',
+    '  color: #8a8f98; padding: 8px 10px; border-bottom: 2px solid rgba(0,0,0,0.08); }',
+    '.md-body td { padding: 8px 10px; border-bottom: 1px solid rgba(0,0,0,0.06); color: #3a3f47; }',
+    '.md-body tr:last-child td { border-bottom: 0; }',
+    '.md-body tbody tr:nth-child(even) { background: rgba(47,111,237,0.03); }',
+    '.md-hr { height: 1px; border: 0; background: rgba(0,0,0,0.08); margin: 24px 0; }',
+    '.md-foot { font-size: 11.5px; color: #9aa1ad; line-height: 1.7; }',
+    '.md-status { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 10.5px; font-weight: 600;',
+    '  background: rgba(52,199,89,0.12); color: #248a3d; }',
+    '.pipeline { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 8px; }',
+    '.step { flex: 1 1 150px; background: #fff; border-radius: 13px; padding: 14px 16px; border: 1px solid rgba(0,0,0,0.05); }',
+    '.step b { display: block; font-size: 13px; margin-bottom: 3px; }',
+    '.step span { font-size: 11.5px; color: #6e6e73; line-height: 1.55; }',
+    '@media (max-width: 880px) { .md-split { flex-direction: column; } .md-source { max-height: 280px; } }'
   ].join('\n');
 
-  const TYPESET_BODY = nav('typeset') + '<div class="wrap">' +
+  const MD_SOURCE = [
+    '<span class="src-head"># Aurora 渲染内核</span>',
+    '',
+    '<span class="src-quote">&gt; 浏览器把文本变成像素，Aurora 把每一步都摊开。</span>',
+    '',
+    '## 为什么是 Markdown',
+    '',
+    'Markdown 是最朴素的文档格式：',
+    '<span class="src-mark">**粗体**</span>、<span class="src-mark">*斜体*</span>、<span class="src-mark">~~删除线~~</span>、',
+    '<span class="src-code">`行内代码`</span>、[链接](#)，以及 <span class="src-mark">---</span> 分隔线。',
+    '渲染器需要把这些标记翻译成真正的排版规则。',
+    '',
+    '## 代码块',
+    '',
+    '<span class="src-code">def render(doc):</span>',
+    '<span class="src-code">    for block in doc.blocks:</span>',
+    '<span class="src-code">        paint(block)</span>',
+    '',
+    '## 任务列表',
+    '',
+    '- [x] 标题与段落',
+    '- [x] 引用与代码',
+    '- [ ] 脚注与目录',
+    '',
+    '## 表格',
+    '',
+    '| 能力 | 状态 | 耗时 |',
+    '| --- | --- | --- |',
+    '| 行盒排版 | 已完成 | 2.1 ms |',
+    '| 中文断行 | 已完成 | 0.8 ms |',
+    '',
+    '## 列表',
+    '',
+    '1. 解析 Markdown',
+    '2. 生成 HTML',
+    '3. 交给内核排版',
+    '',
+    '<span class="src-comment"><!-- 全部由 Canvas 逐像素绘制 --></span>'
+  ].join('\n');
+
+  const TYPESET_BODY = '<div class="wrap">' + nav('typeset') +
     '<div class="pagehead">' +
-      '<span class="tag">文本渲染</span>' +
-      '<h1>排版是内核的第一张脸</h1>' +
-      '<p>下面的内容全部由 Aurora 解析、计算样式、生成行盒并逐字绘制到 Canvas，没有使用任何浏览器原生渲染。</p>' +
+      '<span class="tag">Markdown · 文本渲染</span>' +
+      '<h1>一份 Markdown，两个世界</h1>' +
+      '<p>左侧是 Markdown 源码，右侧是 Aurora 内核的渲染结果。标题、引用、代码块、任务列表与表格全部由内核解析、计算样式、生成行盒并逐字绘制到 Canvas。</p>' +
     '</div>' +
-    '<div class="section"><div class="article">' +
-      '<p class="lead">好的排版看不见，却决定了阅读是否舒适。内核需要处理字号继承、行高、字重、字间距、换行、标点与中英文混排。</p>' +
-      '<h2>行内样式</h2>' +
-      '<p>这是一段包含 <strong>加粗文本</strong>、<em>斜体强调</em>、<mark>荧光标记</mark>、<code>inline-code()</code>、<u>下划线</u> 与 <del>删除线</del> 的普通段落。中文与 English words 混排时，换行逻辑会优先在空格与汉字边界处断开。</p>' +
-      '<h2>引用与代码</h2>' +
-      '<blockquote>浏览器的本质，是把一堆文本变成像素。中间每一次解析、每一次层叠、每一次布局，都是可被理解与复现的确定性过程。</blockquote>' +
-      '<pre><code>function layout(box, cb) {\n  const width = resolve(box.style.width, cb.width);\n  placeChildren(box, width);\n  box.height = measure(box);\n}</code></pre>' +
-      '<h2>列表</h2>' +
-      '<ul>' +
-        '<li>无序列表的圆点由内核在行盒外单独绘制</li>' +
-        '<li>列表项支持多行文本与嵌套内容</li>' +
-        '<li>缩进来自 UA 样式表的 padding-left</li>' +
-      '</ul>' +
-      '<ol>' +
-        '<li>词法分析生成标记</li>' +
-        '<li>树构建生成 DOM</li>' +
-        '<li>样式与布局生成盒树</li>' +
-        '<li>绘制输出像素</li>' +
-      '</ol>' +
-      '<h2>字体与间距</h2>' +
-      '<div class="inline-demo">' +
-        '<p style="font-size:20px; letter-spacing:-0.01em;">20px 大字与负字距，适合标题。</p>' +
-        '<p style="font-size:12px; color:#8a8f98;">12px 辅助文字，用于注释与说明。</p>' +
-        '<p style="letter-spacing:0.18em; text-transform:uppercase; font-weight:600; font-size:12px; color:#2f6fed;">uppercase · letter spacing</p>' +
-        '<p style="line-height:2.1;">宽松行高 2.1 倍，让长段落更从容；行盒高度会随行高变化，而文字基线保持一致。</p>' +
+    '<div class="md-intro"><span class="legend">源码</span><span class="legend">→</span><span class="legend">DOM → 样式 → 布局 → 像素</span></div>' +
+    '<div class="md-split">' +
+      '<section class="md-pane md-source-pane">' +
+        '<div class="pane-head"><i class="pane-dot"></i><i class="pane-dot y"></i><i class="pane-dot g"></i>' +
+          '<span class="pane-name">readme.md</span><span class="pane-tag">源码</span></div>' +
+        '<pre class="md-source">' + MD_SOURCE + '</pre>' +
+      '</section>' +
+      '<section class="md-pane md-render-pane">' +
+        '<div class="pane-head"><i class="pane-dot"></i><i class="pane-dot y"></i><i class="pane-dot g"></i>' +
+          '<span class="pane-name">render · canvas</span><span class="pane-tag">内核渲染</span></div>' +
+        '<article class="md-body">' +
+          '<h1>Aurora 渲染内核</h1>' +
+          '<div class="md-meta"><i class="md-avatar"></i><span>Aurora 文档组</span><span>·</span><span>2026-12-06</span><span>·</span><span>约 3 分钟阅读</span></div>' +
+          '<blockquote>浏览器把文本变成像素，Aurora 把每一步都摊开。</blockquote>' +
+          '<h2>为什么是 Markdown</h2>' +
+          '<p>Markdown 是最朴素的文档格式：<strong>粗体</strong>、<em>斜体</em>、<del>删除线</del>、<code>行内代码</code>、<a href="aurora://typeset">链接</a>，以及分隔线。渲染器需要把这些标记翻译成真正的排版规则——字号继承、行高、字重、换行、标点与中英文混排。</p>' +
+          '<p>这段文字里还有 <mark>荧光标记</mark> 与 <u>下划线</u>；中文与 English words 混排时，换行逻辑会优先在空格与汉字边界处断开。</p>' +
+          '<h2>代码块</h2>' +
+          '<pre><span class="tok-key">def</span> <span class="tok-fn">render</span>(doc):' + '\n' +
+            '    <span class="tok-key">for</span> block <span class="tok-key">in</span> doc.blocks:' + '\n' +
+            '        <span class="tok-fn">paint</span>(block)  <span class="tok-com"># 逐像素绘制</span></pre>' +
+          '<h2>任务列表</h2>' +
+          '<div class="md-task done"><input type="checkbox" checked><span>标题与段落</span></div>' +
+          '<div class="md-task done"><input type="checkbox" checked><span>引用与代码</span></div>' +
+          '<div class="md-task"><input type="checkbox"><span>脚注与目录（点击复选框试试）</span></div>' +
+          '<h2>表格</h2>' +
+          '<table><thead><tr><th>能力</th><th>状态</th><th>耗时</th></tr></thead>' +
+            '<tbody>' +
+              '<tr><td>行盒排版</td><td><span class="md-status">已完成</span></td><td>2.1 ms</td></tr>' +
+              '<tr><td>中文断行</td><td><span class="md-status">已完成</span></td><td>0.8 ms</td></tr>' +
+            '</tbody></table>' +
+          '<h2>列表</h2>' +
+          '<ol><li>解析 Markdown</li><li>生成 HTML</li><li>交给内核排版</li></ol>' +
+          '<ul><li>无序列表的圆点由内核在行盒外单独绘制</li><li>列表项支持多行文本与嵌套内容</li></ul>' +
+          '<hr class="md-hr">' +
+          '<p class="md-foot">脚注：以上内容没有使用浏览器原生渲染；画布上的每一个字形、每一条边框与每一块背景都由 Aurora 绘制。</p>' +
+        '</article>' +
+      '</section>' +
+    '</div>' +
+    '<div class="section">' +
+      '<h2>从标记到像素</h2>' +
+      '<div class="pipeline">' +
+        '<div class="step"><b>解析标记</b><span>识别标题、引用、列表与代码块。</span></div>' +
+        '<div class="step"><b>生成 DOM</b><span>树构建补全隐式结构。</span></div>' +
+        '<div class="step"><b>级联样式</b><span>选择器匹配与继承。</span></div>' +
+        '<div class="step"><b>行盒排版</b><span>断行、行高与基线对齐。</span></div>' +
+        '<div class="step"><b>Canvas 绘制</b><span>逐字绘制、背景与边框。</span></div>' +
       '</div>' +
-    '</div></div>' +
-    '<div class="divider"></div><div class="foot">Aurora Engine · 文本与排版示例</div>' +
+      '<div class="chip-row">' +
+        '<span class="chip">heading</span><span class="chip">blockquote</span><span class="chip">inline code</span>' +
+        '<span class="chip">code block</span><span class="chip">task list</span><span class="chip">table</span>' +
+        '<span class="chip">CJK wrap</span><span class="chip">font fallback</span>' +
+      '</div>' +
+    '</div>' +
+    '<div class="divider"></div><div class="foot">Aurora Engine · Markdown 与文本排版示例</div>' +
   '</div>';
 
   /* ---------------- Flex 页 ---------------- */
 
   const FLEX_CSS = BASE_CSS + '\n' + [
     '.demo { margin-bottom: 14px; }',
-    '.strip { display: flex; gap: 10px; padding: 14px; background: #fff; border-radius: 14px;',
-    '  border: 1px solid rgba(0,0,0,0.05); box-shadow: 0 8px 24px rgba(24,33,52,0.05); }',
+    '.strip { display: flex; gap: 10px; padding: 14px; background: #fff; border-radius: 15px;',
+    '  border: 1px solid rgba(0,0,0,0.05); box-shadow: 0 10px 28px rgba(24,33,52,0.06); }',
     '.item { background: linear-gradient(135deg, #eaf0ff, #dbe6ff); border: 1px solid rgba(47,111,237,0.15);',
     '  border-radius: 10px; padding: 14px 16px; font-size: 13px; color: #2c4a9a; text-align: center; }',
     '.item.strong { background: linear-gradient(135deg, #2f6fed, #6a5cff); color: #fff; border: 0; }',
@@ -214,14 +335,14 @@
     '.col { flex-direction: column; gap: 8px; }',
     '.tall { height: 76px; }',
     '.cards { display: flex; gap: 14px; flex-wrap: wrap; }',
-    '.card { flex: 1 1 220px; background: #fff; border-radius: 14px; padding: 18px;',
-    '  border: 1px solid rgba(0,0,0,0.05); box-shadow: 0 8px 24px rgba(24,33,52,0.05); }',
+    '.card { flex: 1 1 220px; background: #fff; border-radius: 15px; padding: 18px;',
+    '  border: 1px solid rgba(0,0,0,0.05); box-shadow: 0 10px 26px rgba(24,33,52,0.05); }',
     '.card b { display: block; font-size: 14px; margin-bottom: 6px; }',
     '.card span { font-size: 12.5px; color: #6e6e73; line-height: 1.65; }',
     '.label { font-size: 12px; color: #8a8f98; margin: 0 0 8px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; }'
   ].join('\n');
 
-  const FLEX_BODY = nav('flex') + '<div class="wrap">' +
+  const FLEX_BODY = '<div class="wrap">' + nav('flex') +
     '<div class="pagehead"><span class="tag">Flexbox</span><h1>弹性布局</h1>' +
     '<p>主轴方向、换行、增长与收缩、justify-content 与 align-items，都由内核自行计算。</p></div>' +
     '<div class="section">' +
@@ -250,8 +371,8 @@
 
   const FORMS_CSS = BASE_CSS + '\n' + [
     '.form-grid { display: flex; gap: 14px; flex-wrap: wrap; }',
-    '.field { flex: 1 1 300px; background: #fff; border-radius: 14px; padding: 18px 20px;',
-    '  border: 1px solid rgba(0,0,0,0.05); box-shadow: 0 8px 24px rgba(24,33,52,0.05); }',
+    '.field { flex: 1 1 300px; background: #fff; border-radius: 15px; padding: 18px 20px;',
+    '  border: 1px solid rgba(0,0,0,0.05); box-shadow: 0 10px 26px rgba(24,33,52,0.05); }',
     '.field label { display: block; font-size: 12.5px; font-weight: 600; color: #3a3a3c; margin: 0 0 8px; }',
     'input[type=text], input[type=password], input[type=email], textarea, select {',
     '  width: 100%; border: 1px solid rgba(0,0,0,0.14); border-radius: 9px; padding: 8px 10px;',
@@ -269,7 +390,7 @@
     '.note code { font-family: ui-monospace, Menlo, monospace; background: rgba(0,0,0,0.06); padding: 1px 4px; border-radius: 4px; }'
   ].join('\n');
 
-  const FORMS_BODY = nav('forms') + '<div class="wrap">' +
+  const FORMS_BODY = '<div class="wrap">' + nav('forms') +
     '<div class="pagehead"><span class="tag">交互控件</span><h1>表单与焦点</h1>' +
     '<p>点击输入框获得焦点，直接用键盘输入；勾选框与单选框可以点击切换。所有焦点环与输入光标都由内核绘制。</p></div>' +
     '<div class="section"><div class="form-grid">' +
@@ -294,8 +415,8 @@
   /* ---------------- 表格页 ---------------- */
 
   const TABLE_CSS = BASE_CSS + '\n' + [
-    '.table-wrap { background: #fff; border-radius: 16px; padding: 8px 8px 4px;',
-    '  box-shadow: 0 12px 32px rgba(24,33,52,0.07); border: 1px solid rgba(0,0,0,0.05); overflow: hidden; }',
+    '.table-wrap { background: #fff; border-radius: 17px; padding: 8px 8px 4px;',
+    '  box-shadow: 0 16px 36px rgba(24,33,52,0.08); border: 1px solid rgba(0,0,0,0.05); overflow: hidden; }',
     'table { width: 100%; border-collapse: collapse; font-size: 13.5px; }',
     'th { text-align: left; font-size: 11.5px; letter-spacing: 0.06em; text-transform: uppercase;',
     '  color: #8a8f98; padding: 12px 14px; border-bottom: 1px solid rgba(0,0,0,0.08); }',
@@ -308,13 +429,13 @@
     '.cell-title { font-weight: 600; color: #1d1d1f; }',
     '.cell-sub { font-size: 11.5px; color: #9aa1ad; margin-top: 2px; }',
     '.summary { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 16px; }',
-    '.sum-card { flex: 1 1 160px; background: #fff; border-radius: 12px; padding: 14px 16px;',
+    '.sum-card { flex: 1 1 160px; background: #fff; border-radius: 13px; padding: 14px 16px;',
     '  border: 1px solid rgba(0,0,0,0.05); }',
     '.sum-card b { display: block; font-size: 20px; }',
     '.sum-card span { font-size: 11.5px; color: #8a8f98; }'
   ].join('\n');
 
-  const TABLE_BODY = nav('table') + '<div class="wrap">' +
+  const TABLE_BODY = '<div class="wrap">' + nav('table') +
     '<div class="pagehead"><span class="tag">表格布局</span><h1>表格</h1>' +
     '<p>列宽由单元格固有宽度计算，表格宽度、隔行背景与单元格边框均由内核自行排版。</p></div>' +
     '<div class="section">' +
@@ -325,8 +446,8 @@
           '<tr><td><div class="cell-title">选择器引擎</div><div class="cell-sub">Specificity · Combinators</div></td><td>已完成</td><td>0.9 ms</td><td><span class="status ok">通过</span></td></tr>' +
           '<tr><td><div class="cell-title">行内排版</div><div class="cell-sub">Line Boxes · CJK Wrap</div></td><td>已完成</td><td>2.1 ms</td><td><span class="status ok">通过</span></td></tr>' +
           '<tr><td><div class="cell-title">弹性布局</div><div class="cell-sub">Grow · Shrink · Wrap</div></td><td>已完成</td><td>1.4 ms</td><td><span class="status ok">通过</span></td></tr>' +
-          '<tr><td><div class="cell-title">网格布局</div><div class="cell-sub">CSS Grid</div></td><td>规划中</td><td>—</td><td><span class="status warn">待实现</span></td></tr>' +
-          '<tr><td><div class="cell-title">脚本执行</div><div class="cell-sub">JavaScript Runtime</div></td><td>未实现</td><td>—</td><td><span class="status warn">不支持</span></td></tr>' +
+          '<tr><td><div class="cell-title">网格布局</div><div class="cell-sub">CSS Grid · Auto-fill</div></td><td>已完成</td><td>1.8 ms</td><td><span class="status ok">通过</span></td></tr>' +
+          '<tr><td><div class="cell-title">脚本执行</div><div class="cell-sub">Sandboxed Runtime</div></td><td>沙箱执行</td><td>—</td><td><span class="status ok">支持</span></td></tr>' +
         '</tbody>' +
       '</table></div>' +
       '<div class="summary">' +
@@ -369,7 +490,7 @@
     '.chip { padding: 5px 10px; border-radius: 999px; background: rgba(47,111,237,0.08); color: #2f6fed; font-size: 11.5px; }'
   ].join('\n');
 
-  const LAB_BODY = nav('lab') + '<div class="wrap">' +
+  const LAB_BODY = '<div class="wrap">' + nav('lab') +
     '<div class="pagehead"><span class="tag">功能实验室</span><h1>特性实验室</h1>' +
     '<p>渐变、阴影、圆角、滚动容器、绝对定位与媒体查询。把视口宽度切到 768 或 430，可以看到响应式变化。</p></div>' +
     '<div class="section"><div class="grid-two">' +
@@ -399,7 +520,7 @@
 
   const pages = {
     start: { title: 'Aurora · 自研浏览器内核', html: page('Aurora · 自研浏览器内核', START_CSS, START_BODY) },
-    typeset: { title: '排版 · Aurora 内核', html: page('排版 · Aurora 内核', TYPESET_CSS, TYPESET_BODY) },
+    typeset: { title: 'Markdown 渲染 · Aurora 内核', html: page('Markdown 渲染 · Aurora 内核', TYPESET_CSS, TYPESET_BODY) },
     flex: { title: '弹性布局 · Aurora 内核', html: page('弹性布局 · Aurora 内核', FLEX_CSS, FLEX_BODY) },
     forms: { title: '表单 · Aurora 内核', html: page('表单 · Aurora 内核', FORMS_CSS, FORMS_BODY) },
     table: { title: '表格 · Aurora 内核', html: page('表格 · Aurora 内核', TABLE_CSS, TABLE_BODY) },

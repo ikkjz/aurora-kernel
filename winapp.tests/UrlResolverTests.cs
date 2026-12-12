@@ -71,4 +71,16 @@ public class UrlResolverTests
     {
         Assert.Equal("https://aurora.local/index.html", UrlResolver.ToWebUri(new Uri("aurora://start/")).AbsoluteUri);
     }
+
+    [Fact]
+    public void SettingsPageMapsToShellQuery()
+    {
+        Assert.Equal(AuroraPageKind.Start, UrlResolver.KindFor(new Uri("aurora://settings/passwords")));
+        Assert.Equal("https://aurora.local/index.html?auroraSettings=passwords",
+            UrlResolver.ToWebUri(new Uri("aurora://settings/passwords")).AbsoluteUri);
+        Assert.Equal("https://aurora.local/index.html?auroraSettings=appearance",
+            UrlResolver.ToWebUri(new Uri("aurora://settings")).AbsoluteUri);
+        Assert.Equal("https://aurora.local/index.html?auroraSettings=passwords",
+            UrlResolver.ToWebUri(new Uri("aurora://settings?section=passwords")).AbsoluteUri);
+    }
 }

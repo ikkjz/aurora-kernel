@@ -1,5 +1,6 @@
 import UIKit
 import WebKit
+import Darwin
 
 /// 弱引用消息代理，避免 WKUserContentController 强持有控制器
 private final class WeakScriptHandler: NSObject, WKScriptMessageHandler {
@@ -13,6 +14,20 @@ private final class WeakScriptHandler: NSObject, WKScriptMessageHandler {
     func userContentController(_ userContentController: WKUserContentController,
                                didReceive message: WKScriptMessage) {
         target?.userContentController(userContentController, didReceive: message)
+    }
+}
+
+/// AI 请求重定向守卫：公网地址 302 到私网/环回地址时直接拒绝
+private final class AIProxyRedirectGuard: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        if let url = request.url, BrowserViewController.isAllowedAIURL(url) {
+            completionHandler(request)
+        } else {
+            completionHandler(nil)
+        }
     }
 }
 
@@ -37,6 +52,8 @@ final class BrowserViewController: UIViewController {
     private let reloadButton = UIButton(type: .system)
     private let homeButton = UIButton(type: .system)
     private let translateButton = UIButton(type: .system)
+    private let aiButton = UIButton(type: .system)
+    private let settingsButton = UIButton(type: .system)
     private let newTabButton = UIButton(type: .system)
     private let tabsButton = UIButton(type: .system)
     private var downloadNames: [ObjectIdentifier: String] = [:]
@@ -93,6 +110,8 @@ final class BrowserViewController: UIViewController {
             makeToolButton(reloadButton, symbol: "arrow.clockwise", action: #selector(reloadPage)),
             makeToolButton(homeButton, symbol: "house", action: #selector(goHome)),
             makeToolButton(translateButton, symbol: "character.book.closed", action: #selector(showTranslationMenu)),
+            makeToolButton(aiButton, symbol: "sparkles", action: #selector(toggleAIAssistant)),
+            makeToolButton(settingsButton, symbol: "gearshape", action: #selector(openSettingsPage)),
             makeToolButton(newTabButton, symbol: "plus", action: #selector(newTab)),
             makeToolButton(tabsButton, symbol: "square.on.square", action: #selector(showTabs))
         ])
@@ -150,6 +169,7 @@ final class BrowserViewController: UIViewController {
             config.preferences.setValue(true, forKey: "allowFileAccessFromFileURLs")
             config.userContentController.add(WeakScriptHandler(self), name: "auroraShell")
             config.userContentController.add(WeakScriptHandler(self), name: "auroraPlatform")
+            config.userContentController.add(WeakScriptHandler(self), name: "auroraAIFetch")
             config.userContentController.addUserScript(
                 WKUserScript(source: IOSScripts.platformBridge, injectionTime: .atDocumentStart, forMainFrameOnly: true)
             )
@@ -265,8 +285,21 @@ final class BrowserViewController: UIViewController {
 
     static func resolveURL(_ text: String) -> URL? {
         let lower = text.lowercased()
-        // 兼容旧地址：aurora://start 指向包内起始页
+        // 兼容旧地址：aurora://start 指向包内起始页；aurora://settings/<section> 还原到设置分类
         if lower.hasPrefix("aurora://") {
+            if let parsed = URL(string: text), parsed.host?.lowercased() == "settings",
+               let base = LocalStartPage.indexURL {
+                var section = parsed.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                if section.isEmpty,
+                   let components = URLComponents(url: parsed, resolvingAgainstBaseURL: false),
+                   let query = components.queryItems?.first(where: { $0.name.lowercased() == "section" })?.value {
+                    section = query.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                }
+                if var target = URLComponents(url: base, resolvingAgainstBaseURL: false) {
+                    target.query = "auroraSettings=" + (section.isEmpty ? "appearance" : section)
+                    if let settingsURL = target.url { return settingsURL }
+                }
+            }
             return LocalStartPage.indexURL
         }
         let explicit = ["http://", "https://", "file://", "about:", "data:"]
@@ -285,6 +318,30 @@ final class BrowserViewController: UIViewController {
     @objc private func goBack() { activeTab?.webView.goBack() }
     @objc private func goForward() { activeTab?.webView.goForward() }
     @objc private func reloadPage() { activeTab?.webView.reload() }
+
+    /// 右侧 AI 助手仅在包内起始页/设置页可用
+    @objc private func toggleAIAssistant() {
+        guard let tab = activeTab, LocalStartPage.isLocal(tab.webView.url) else {
+            let alert = UIAlertController(title: "AI 助手",
+                                          message: "AI 助手目前只在 Aurora 内置页面中可用。",
+                                          preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "知道了", style: .default))
+            present(alert, animated: true)
+            return
+        }
+        tab.webView.evaluateJavaScript("window.AuroraAI && window.AuroraAI.toggle();",
+                                       completionHandler: nil)
+    }
+
+    /// 打开内置设置页；起始页内直接切换，其他页面新建内置标签
+    @objc private func openSettingsPage() {
+        guard let url = Self.resolveURL("aurora://settings") else { return }
+        if let tab = activeTab, LocalStartPage.isLocal(tab.webView.url) {
+            load(url, in: tab)
+        } else {
+            addTab(url: url, activate: true)
+        }
+    }
 
     @objc private func showTranslationMenu() {
         guard let tab = activeTab else { return }
@@ -398,6 +455,9 @@ final class BrowserViewController: UIViewController {
         }
         translateButton.tintColor = tab.translation == nil ? .label : .systemBlue
         translateButton.accessibilityLabel = tab.translation == nil ? "翻译当前网页" : "已翻译，点击可恢复原网页"
+        aiButton.isEnabled = isAurora
+        aiButton.alpha = isAurora ? 1 : 0.35
+        aiButton.accessibilityLabel = "AI 助手"
         backButton.isEnabled = tab.webView.canGoBack
         forwardButton.isEnabled = tab.webView.canGoForward
         tabsButton.accessibilityLabel = "标签页 \(tabs.count)"
@@ -565,6 +625,14 @@ extension BrowserViewController: WKScriptMessageHandler {
             navigate(to: text)
             return
         }
+        if message.name == "auroraAIFetch" {
+            guard isTrustedLocalStartFrame(message), let webView = message.webView,
+                  let id = body?["id"] as? String,
+                  let raw = body?["url"] as? String,
+                  let url = URL(string: raw) else { return }
+            handleAIFetch(webView: webView, id: id, url: url, body: body ?? [:])
+            return
+        }
         guard message.name == "auroraPlatform", isTrustedLocalStartFrame(message),
               let webView = message.webView,
               let id = body?["id"] as? String,
@@ -586,6 +654,190 @@ extension BrowserViewController: WKScriptMessageHandler {
         let escapedID = String(data: (try? JSONSerialization.data(withJSONObject: [id])) ?? Data(), encoding: .utf8) ?? "\"\""
         let script = "window.__auroraOpenExternalResolve && __auroraOpenExternalResolve(\(escapedID), \(json));"
         webView.evaluateJavaScript(script, completionHandler: nil)
+    }
+
+    // MARK: - AI 请求代理（仅内置页面，限制 http(s) 且拒绝本机/私网地址）
+
+    private static let aiProxyAllowedHeaders: Set<String> = [
+        "content-type", "accept", "authorization", "x-api-key", "anthropic-version",
+        "anthropic-dangerous-direct-browser-access"
+    ]
+
+    private func handleAIFetch(webView: WKWebView, id: String, url: URL, body: [String: Any]) {
+        let method = ((body["method"] as? String) ?? "POST").uppercased()
+        guard method == "POST" || method == "GET" else {
+            resolveAIFetch(webView: webView, id: id, payload: ["error": "unsupported method"])
+            return
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.timeoutInterval = 60
+        if let headers = body["headers"] as? [String: Any] {
+            for (key, value) in headers {
+                guard Self.aiProxyAllowedHeaders.contains(key.lowercased()) else { continue }
+                request.setValue(String(describing: value), forHTTPHeaderField: key)
+            }
+        }
+        if let payload = body["body"] as? String, method == "POST" {
+            guard payload.utf8.count <= 1_048_576 else {
+                resolveAIFetch(webView: webView, id: id, payload: ["error": "request body too large"])
+                return
+            }
+            request.httpBody = Data(payload.utf8)
+        }
+        // DNS 解析可能阻塞：把校验与请求放到后台队列；重定向目标会再次校验
+        DispatchQueue.global(qos: .utility).async { [weak self, weak webView] in
+            guard let self, let webView else { return }
+            guard Self.isAllowedAIURL(url) else {
+                DispatchQueue.main.async {
+                    self.resolveAIFetch(webView: webView, id: id, payload: ["error": "blocked URL"])
+                }
+                return
+            }
+            let redirectGuard = AIProxyRedirectGuard()
+            let session = URLSession(configuration: .ephemeral, delegate: redirectGuard, delegateQueue: nil)
+            let task = session.dataTask(with: request) { data, response, error in
+                session.finishTasksAndInvalidate()
+                DispatchQueue.main.async {
+                    if let error {
+                        self.resolveAIFetch(webView: webView, id: id,
+                                            payload: ["error": error.localizedDescription])
+                        return
+                    }
+                    guard let data, data.count <= 4_194_304 else {
+                        self.resolveAIFetch(webView: webView, id: id,
+                                            payload: ["error": "response too large"])
+                        return
+                    }
+                    let http = response as? HTTPURLResponse
+                    let text = String(data: data, encoding: .utf8) ?? ""
+                    self.resolveAIFetch(webView: webView, id: id, payload: [
+                        "status": http?.statusCode ?? 0,
+                        "body": text
+                    ])
+                }
+            }
+            task.resume()
+        }
+    }
+
+    private func resolveAIFetch(webView: WKWebView, id: String, payload: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let json = String(data: data, encoding: .utf8),
+              let idData = try? JSONSerialization.data(withJSONObject: [id]),
+              let idJSON = String(data: idData, encoding: .utf8) else { return }
+        let script = "window.__auroraAIFetchResolve && window.__auroraAIFetchResolve(\(idJSON), \(json));"
+        webView.evaluateJavaScript(script, completionHandler: nil)
+    }
+
+    fileprivate static func isAllowedAIURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              var host = url.host?.lowercased() else { return false }
+        while host.hasSuffix(".") { host.removeLast() }
+        guard !host.isEmpty else { return false }
+        if host == "localhost" || host.hasSuffix(".localhost") ||
+            host.hasSuffix(".local") || host.hasSuffix(".internal") {
+            return false
+        }
+        // 纯数字 / 点 / 十六进制写法必须是标准 IPv4：挡住 127.1、2130706433 等变体
+        if host.range(of: "^[0-9.]+$", options: .regularExpression) != nil ||
+            host.range(of: "^0[xX][0-9a-fA-F.]+$", options: .regularExpression) != nil {
+            var addr = in_addr()
+            guard host.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 else { return false }
+            return !isPrivateIPv4(addr)
+        }
+        if isLiteralIP(host) {
+            return !isPrivateAddress(host)
+        }
+        // 域名必须解析成功，且所有解析结果都是公网地址（阻断 nip.io 之类的 DNS 绕过）
+        return resolvesToPublicAddress(host)
+    }
+
+    fileprivate static func isLiteralIP(_ host: String) -> Bool {
+        var v4 = in_addr()
+        var v6 = in6_addr()
+        return host.withCString { inet_pton(AF_INET, $0, &v4) } == 1 ||
+            host.withCString { inet_pton(AF_INET6, $0, &v6) } == 1
+    }
+
+    fileprivate static func resolvesToPublicAddress(_ host: String) -> Bool {
+        var hints = addrinfo(ai_flags: 0, ai_family: AF_UNSPEC, ai_socktype: SOCK_STREAM,
+                             ai_protocol: 0, ai_addrlen: 0, ai_canonname: nil,
+                             ai_addr: nil, ai_next: nil)
+        var result: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, nil, &hints, &result) == 0, let list = result else { return false }
+        defer { freeaddrinfo(list) }
+        var cursor: UnsafeMutablePointer<addrinfo>? = list
+        var found = false
+        while let info = cursor {
+            var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            if getnameinfo(info.pointee.ai_addr, info.pointee.ai_addrlen, &buffer,
+                           socklen_t(buffer.count), nil, 0, NI_NUMERICHOST) == 0 {
+                var address = String(cString: buffer)
+                if let percent = address.firstIndex(of: "%") {
+                    address = String(address[..<percent])
+                }
+                found = true
+                if isPrivateAddress(address) { return false }
+            }
+            cursor = info.pointee.ai_next
+        }
+        return found
+    }
+
+    fileprivate static func isPrivateAddress(_ host: String) -> Bool {
+        var ipv4 = in_addr()
+        if host.withCString({ inet_pton(AF_INET, $0, &ipv4) }) == 1 {
+            return isPrivateIPv4(ipv4)
+        }
+        var ipv6 = in6_addr()
+        if host.withCString({ inet_pton(AF_INET6, $0, &ipv6) }) == 1 {
+            return isPrivateIPv6(ipv6)
+        }
+        return true
+    }
+
+    fileprivate static func isPrivateIPv4(_ addr: in_addr) -> Bool {
+        let value = UInt32(bigEndian: addr.s_addr)
+        let first = UInt8((value >> 24) & 0xFF)
+        let second = UInt8((value >> 16) & 0xFF)
+        let third = UInt8((value >> 8) & 0xFF)
+        if first == 0 || first == 10 || first == 127 { return true }
+        if first == 100 && (64...127).contains(second) { return true }
+        if first == 169 && second == 254 { return true }
+        if first == 172 && (16...31).contains(second) { return true }
+        if first == 192 && second == 0 { return true }
+        if first == 192 && second == 88 && third == 99 { return true }
+        if first == 192 && second == 168 { return true }
+        if first == 198 && (18...19).contains(second) { return true }
+        if first == 198 && second == 51 && third == 100 { return true }
+        if first == 203 && second == 0 && third == 113 { return true }
+        if first >= 224 { return true }
+        return false
+    }
+
+    fileprivate static func isPrivateIPv6(_ addr: in6_addr) -> Bool {
+        let bytes = withUnsafeBytes(of: addr) { Array($0) }
+        guard bytes.count == 16 else { return true }
+        // :: 与 IPv4-compatible ::a.b.c.d
+        if bytes[0..<12].allSatisfy({ $0 == 0 }) { return true }
+        // IPv4-mapped ::ffff:a.b.c.d
+        if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xFF && bytes[11] == 0xFF {
+            let ipv4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) |
+                (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
+            var mapped = in_addr()
+            mapped.s_addr = in_addr_t(ipv4).bigEndian
+            return isPrivateIPv4(mapped)
+        }
+        if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 { return true } // fe80::/10
+        if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0xC0 { return true } // fec0::/10
+        if (bytes[0] & 0xFE) == 0xFC { return true } // fc00::/7
+        if bytes[0] == 0xFF { return true } // ff00::/8
+        if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0D && bytes[3] == 0xB8 { return true }
+        if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0 && bytes[3] == 0 { return true }
+        if bytes[0] == 0x20 && bytes[1] == 0x02 { return true }
+        if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B { return true }
+        return false
     }
 }
 

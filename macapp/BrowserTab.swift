@@ -844,8 +844,10 @@ extension BrowserTab: WKNavigationDelegate {
             decisionHandler(.allow)
             return
         }
-        guard AuroraKernelBridge.trustedHostURL(url),
-              url.host?.lowercased() == (kind == .kernel ? "kernel" : "start") else {
+        let targetHost = url.host?.lowercased() ?? ""
+        // 起始页标签同时承载 aurora://settings；内核标签只允许 kernel
+        let allowedHosts: Set<String> = kind == .kernel ? ["kernel"] : ["start", "settings"]
+        guard AuroraKernelBridge.trustedHostURL(url), allowedHosts.contains(targetHost) else {
             decisionHandler(.cancel)
             return
         }

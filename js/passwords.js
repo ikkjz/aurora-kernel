@@ -158,6 +158,12 @@
     hasVault() { return !!this.payload; }
     isUnlocked() { return !!this.key; }
 
+    /** 设备密钥模式：密钥由本机自动生成并随载荷一起加密保存，无需牢记主密码。 */
+    isDeviceVault() {
+      const payload = this.payload;
+      return !!payload && payload.mode === 'device' && !!payload.key;
+    }
+
     onChange(listener) { if (this.listeners.indexOf(listener) < 0) this.listeners.push(listener); }
     offChange(listener) { const i = this.listeners.indexOf(listener); if (i >= 0) this.listeners.splice(i, 1); }
     emit() { this.listeners.slice().forEach(function (listener) { try { listener(); } catch (e) { /* ignore */ } }); }
@@ -216,6 +222,66 @@
       this.entries = Array.isArray(decrypted.entries) ? decrypted.entries : [];
       this.touch();
       this.emit();
+    }
+
+    /**
+     * 创建设备密钥密码库：随机生成 256 位密钥，条目用 AES-GCM 加密，
+     * 密钥随载荷保存（Windows 外壳会再用 DPAPI 包一层）。
+     */
+    async createDevice() {
+      if (this.hasVault()) throw new Error('vault-exists');
+      const raw = randomBytes(32);
+      const key = await subtleCrypto().importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
+      const encrypted = await encryptJson(key, { entries: [] });
+      const payload = {
+        version: 2,
+        mode: 'device',
+        algorithm: 'AES-GCM-256',
+        key: toBase64(raw),
+        iv: encrypted.iv,
+        data: encrypted.data,
+        createdAt: Date.now(),
+        updatedAt: Date.now()
+      };
+      savePayload(payload);
+      this.key = key;
+      this.entries = [];
+      this.touch();
+      this.emit();
+    }
+
+    /** 用本机保存的密钥解锁设备密码库；主密码库仍走 unlock(master)。 */
+    async unlockDevice() {
+      const payload = this.payload;
+      if (!payload || payload.mode !== 'device' || !payload.key) throw new Error('vault-missing');
+      let key;
+      try {
+        key = await subtleCrypto().importKey('raw', fromBase64(payload.key), 'AES-GCM', false, ['encrypt', 'decrypt']);
+      } catch (e) {
+        throw new Error('device-key-invalid');
+      }
+      let decrypted;
+      try {
+        decrypted = await decryptJson(key, payload);
+      } catch (e) {
+        throw new Error('device-key-invalid');
+      }
+      this.key = key;
+      this.entries = Array.isArray(decrypted.entries) ? decrypted.entries : [];
+      this.touch();
+      this.emit();
+    }
+
+    /** 启动时静默解锁设备密码库；主密码库仍需要用户输入。 */
+    async ensureUnlocked() {
+      if (this.isUnlocked()) return true;
+      if (!this.isDeviceVault()) return false;
+      try {
+        await this.unlockDevice();
+        return true;
+      } catch (e) {
+        return false;
+      }
     }
 
     async persist() {
@@ -330,7 +396,7 @@
       if (!isUsernameField(control)) continue;
       if (!fallback) fallback = control;
       const name = String((control.attributes && (control.attributes.name || control.attributes.id || control.attributes.autocomplete)) || '');
-      if (/user|email|login|account|phone|mail/i.test(name)) return control;
+      if (/user|email|login|account|phone|mobile|mail|tel/i.test(name)) return control;
     }
     return fallback;
   }
@@ -421,7 +487,23 @@
     const username = usernameControl ? F.textValue(usernameControl) : '';
     const existing = vault.find(origin, username);
     if (existing && existing.password === password) return;
-    setTimeout(function () { showSavePrompt(origin, username, password, existing); }, 0);
+    // 自动保存：登录提交后静默写入密码库；关闭后仍弹出确认框。
+    if (!autoSaveEnabled()) {
+      setTimeout(function () { showSavePrompt(origin, username, password, existing); }, 0);
+      return;
+    }
+    const saved = existing
+      ? vault.update(existing.id, { password: password, username: username })
+      : vault.add({ origin: origin, username: username, password: password, name: originLabel(origin) });
+    saved.then(function () {
+      toast((existing ? '已更新「' : '已保存「') + originLabel(origin) + '」的登录信息');
+    }, function () { /* 静默失败：仍可在设置页手动添加 */ });
+  }
+
+  function autoSaveEnabled() {
+    const api = root.AuroraUI;
+    if (api && typeof api.autoSavePasswords === 'function') return !!api.autoSavePasswords();
+    return true;
   }
 
   /* ---------------- 界面 ---------------- */
@@ -480,29 +562,48 @@
 
   let managerState = { query: '', selectedId: null, editing: null };
 
-  function openManager(defaultOrigin) {
-    const api = ui();
-    if (!api) return;
+  /**
+   * 把密码库界面挂到任意容器：设置页与独立弹窗共用同一套视图。
+   * 返回 dispose()，调用方在容器销毁前移除 vault 变更监听。
+   */
+  function buildPanel(host, options) {
+    const opts = options || {};
     managerState = {
       query: '',
       selectedId: managerState.selectedId,
       editing: null,
-      defaultOrigin: normalizeOrigin(defaultOrigin) || ''
+      createMode: 'device',
+      defaultOrigin: normalizeOrigin(opts.defaultOrigin) || ''
     };
+    const render = function () {
+      host.innerHTML = '';
+      renderPanel(host, render);
+    };
+    vault.onChange(render);
+    render();
+    return function dispose() { vault.offChange(render); };
+  }
+
+  function renderPanel(host, rerender) {
+    if (!vault.hasVault()) {
+      host.appendChild(authView('create', rerender));
+      return;
+    }
+    if (!vault.isUnlocked()) {
+      host.appendChild(authView('unlock', rerender));
+      return;
+    }
+    host.appendChild(managerView(rerender));
+  }
+
+  function openManager(defaultOrigin) {
+    const api = ui();
+    if (!api) return;
     const dialog = make('section', 'aurora-modal password-modal');
     dialog.setAttribute('role', 'dialog');
     dialog.setAttribute('aria-modal', 'true');
     dialog.tabIndex = -1;
-    const render = function () {
-      dialog.innerHTML = '';
-      buildManager(dialog, render);
-    };
-    api.openModal('passwords', dialog, dialog, function () { vault.offChange(render); });
-    vault.onChange(render);
-    render();
-  }
 
-  function buildManager(dialog, rerender) {
     const header = make('div', 'modal-head pw-head');
     const titleWrap = make('div');
     titleWrap.appendChild(make('h2', 'modal-title', '密码'));
@@ -515,19 +616,72 @@
     header.appendChild(close);
     dialog.appendChild(header);
 
-    if (!vault.hasVault()) {
-      dialog.appendChild(authView('create', rerender));
-      return;
-    }
-    if (!vault.isUnlocked()) {
-      dialog.appendChild(authView('unlock', rerender));
-      return;
-    }
-    dialog.appendChild(managerView(rerender));
+    const host = make('div', 'pw-panel-host');
+    dialog.appendChild(host);
+    const dispose = buildPanel(host, { defaultOrigin: defaultOrigin });
+    api.openModal('passwords', dialog, dialog, dispose);
   }
 
   function authView(mode, rerender) {
     const wrap = make('div', 'pw-auth');
+    const device = vault.isDeviceVault();
+    const deviceCreate = mode === 'create' && managerState.createMode !== 'master';
+
+    if (deviceCreate) {
+      wrap.appendChild(make('h3', 'pw-auth-title', '创建密码库'));
+      wrap.appendChild(make('p', 'pw-auth-note',
+        'Aurora 会在本机自动生成一把密钥，用它加密保存登录信息；密钥与密文一起保存在本地，Windows 外壳会再用 DPAPI 保护。无需牢记主密码。'));
+      const error = make('div', 'pw-error');
+      const submit = make('button', 'btn primary', '创建密码库');
+      submit.type = 'button';
+      wrap.appendChild(error);
+      wrap.appendChild(submit);
+      const alt = make('button', 'pw-auth-alt', '改用主密码保护');
+      alt.type = 'button';
+      alt.addEventListener('click', function () {
+        managerState.createMode = 'master';
+        rerender();
+      });
+      wrap.appendChild(alt);
+      submit.addEventListener('click', async function () {
+        error.textContent = '';
+        submit.disabled = true;
+        try {
+          await vault.createDevice();
+          rerender();
+        } catch (e) {
+          error.textContent = e && e.message === 'crypto-unavailable' ? '当前环境不支持加密存储' : '操作失败，请重试';
+        } finally {
+          submit.disabled = false;
+        }
+      });
+      return wrap;
+    }
+
+    if (mode === 'unlock' && device) {
+      wrap.appendChild(make('h3', 'pw-auth-title', '密码库已锁定'));
+      wrap.appendChild(make('p', 'pw-auth-note',
+        '使用保存在本机的密钥解锁。解锁后即可查看、填充和保存密码；5 分钟无操作会自动锁定。'));
+      const error = make('div', 'pw-error');
+      const submit = make('button', 'btn primary', '解锁');
+      submit.type = 'button';
+      wrap.appendChild(error);
+      wrap.appendChild(submit);
+      submit.addEventListener('click', async function () {
+        error.textContent = '';
+        submit.disabled = true;
+        try {
+          await vault.unlockDevice();
+          rerender();
+        } catch (e) {
+          error.textContent = e && e.message === 'device-key-invalid' ? '本地密钥已失效，无法解密密码库' : '解锁失败，请重试';
+        } finally {
+          submit.disabled = false;
+        }
+      });
+      return wrap;
+    }
+
     const title = mode === 'create' ? '创建密码库' : '解锁密码库';
     wrap.appendChild(make('h3', 'pw-auth-title', title));
     wrap.appendChild(make('p', 'pw-auth-note',
@@ -546,6 +700,15 @@
     submit.type = 'button';
     wrap.appendChild(error);
     wrap.appendChild(submit);
+    if (mode === 'create') {
+      const alt = make('button', 'pw-auth-alt', '改用设备密钥（推荐）');
+      alt.type = 'button';
+      alt.addEventListener('click', function () {
+        managerState.createMode = 'device';
+        rerender();
+      });
+      wrap.appendChild(alt);
+    }
     const run = async function () {
       error.textContent = '';
       submit.disabled = true;
@@ -587,6 +750,11 @@
     const add = make('button', 'btn primary pw-add', '添加');
     add.type = 'button';
     toolbar.appendChild(add);
+    const lock = make('button', 'btn pw-lock', '锁定');
+    lock.type = 'button';
+    lock.title = '立即锁定密码库';
+    lock.addEventListener('click', function () { vault.lock(); });
+    toolbar.appendChild(lock);
     wrap.appendChild(toolbar);
 
     const layout = make('div', 'pw-layout');
@@ -854,6 +1022,8 @@
     normalizeEntry: normalizeEntry,
     generatePassword: generatePassword,
     openManager: openManager,
+    buildPanel: buildPanel,
+    ensureUnlocked: function () { return vault.ensureUnlocked(); },
     handleDocumentReady: handleDocumentReady,
     handleFormSubmit: handleFormSubmit,
     MIN_MASTER_LENGTH: MIN_MASTER_LENGTH
