@@ -14,6 +14,8 @@ public sealed class SessionSnapshot
     public int PlacementVersion { get; set; }
     public bool Maximized { get; set; }
     public bool DarkMode { get; set; }
+    /// <summary>设置项：下次启动是否恢复上次的标签页（默认不恢复，只打开起始页）。</summary>
+    public bool RestoreTabs { get; set; }
 }
 
 public static class SessionStore

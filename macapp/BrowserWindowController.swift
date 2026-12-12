@@ -252,17 +252,20 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
         if WebViewFactory.isSelfTest { return }
 
         if let snapshot = SessionStore.load() {
+            // 窗口位置始终恢复；标签页只在「启动时恢复上次的标签页」开启后恢复。
             let frame = NSRect(x: snapshot.frameX, y: snapshot.frameY,
                                width: snapshot.width, height: snapshot.height)
             window?.setFrame(frame, display: false)
-            for (index, text) in snapshot.urls.enumerated() {
-                guard let url = URL(string: text) else { continue }
-                createTab(url: url, activate: index == snapshot.activeIndex)
-            }
-            if !tabs.isEmpty {
-                let index = min(max(0, snapshot.activeIndex), tabs.count - 1)
-                activate(tabs[index])
-                return
+            if SessionStore.restoreTabs {
+                for (index, text) in snapshot.urls.enumerated() {
+                    guard let url = URL(string: text) else { continue }
+                    createTab(url: url, activate: index == snapshot.activeIndex)
+                }
+                if !tabs.isEmpty {
+                    let index = min(max(0, snapshot.activeIndex), tabs.count - 1)
+                    activate(tabs[index])
+                    return
+                }
             }
         }
         createTab()
@@ -473,6 +476,21 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
     func navigate(to input: String) {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, let url = Self.resolveURL(text) else { return }
+        // 内置设置页：独立标签，绝不像普通网址那样替换掉当前网页。
+        if Self.isSettingsURL(url) {
+            openSettingsPage(url: url)
+            return
+        }
+        // 起始页同样不替换正在看的网页：当前已是内置页面就原地返回，否则新开标签。
+        if Self.isStartURL(url) {
+            if let tab = activeTab, tab.kind == .start {
+                tab.load(url)
+            } else {
+                createTab(url: url)
+            }
+            updateChrome()
+            return
+        }
         // 直接输入的下载地址：留在当前标签，交给 WebKit 下载，不新建空白页
         if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
            DownloadManager.isLikelyDownload(url) {
@@ -502,6 +520,18 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
         updateChrome()
     }
 
+    /// aurora://settings[/分类]：内置设置页
+    static func isSettingsURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "aurora", url.host?.lowercased() == "settings" else { return false }
+        return url.user == nil && url.password == nil && url.port == nil
+    }
+
+    /// aurora://start/
+    static func isStartURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "aurora", url.host?.lowercased() == "start" else { return false }
+        return url.user == nil && url.password == nil && url.port == nil
+    }
+
     static func resolveURL(_ text: String) -> URL? {
         let lower = text.lowercased()
         let explicit = ["http://", "https://", "file://", "aurora://", "about:", "data:"]
@@ -512,10 +542,31 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
         let looksLikeHost = hostPart.contains(".") || hostPart.lowercased().hasPrefix("localhost")
             || hostPart.contains(":")
         if looksLikeHost, !text.contains(" ") {
-            return URL(string: "https://" + text)
+            // 内网设备通常只有 HTTP：192.168.1.1 补 https:// 只会拿到证书错误。
+            return URL(string: (isPlainHttpHost(hostPart) ? "http://" : "https://") + text)
         }
         let encoded = text.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? text
         return URL(string: "https://www.baidu.com/s?wd=" + encoded)
+    }
+
+    /// 判定「通常只有 HTTP」的内网主机：IP 字面量（v4/v6）、localhost。
+    /// 与 Windows UrlResolver.IsPlainHttpHost、js/engine.js 的 defaultSchemeForHost 保持一致。
+    static func isPlainHttpHost(_ authority: String) -> Bool {
+        var host = authority
+        if host.hasPrefix("["), let end = host.firstIndex(of: "]") {
+            host = String(host[host.startIndex...end])
+        } else if let colon = host.firstIndex(of: ":") {
+            host = String(host[host.startIndex..<colon])
+        }
+        let name = host.lowercased()
+        if name.isEmpty { return false }
+        if name == "localhost" || name.hasPrefix("localhost.") { return true }
+        if name.hasPrefix("[") || name.contains(":") { return true }
+        let parts = name.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        return parts.allSatisfy { part in
+            !part.isEmpty && part.count <= 3 && part.allSatisfy { $0.isNumber } && (Int(part) ?? 256) <= 255
+        }
     }
 
     @objc func newTab(_ sender: Any? = nil) {
@@ -564,15 +615,34 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
                                                completionHandler: nil)
     }
 
-    /// 打开内置设置页（aurora://settings）；已有起始页标签时复用，否则新建标签避免关闭当前页面
+    /// 打开内置设置页（aurora://settings[/分类]）：已有设置标签就切过去；起始页标签原地加载；
+    /// 其他页面另开标签——设置页是内置页面，不应该把正在看的网页替换掉。
     @objc func openSettingsPage() {
+        if let tab = activeTab, isSettingsTab(tab) {
+            if let webView = tab.webView { window?.makeFirstResponder(webView) }
+            return
+        }
         guard let url = URL(string: "aurora://settings") else { return }
+        openSettingsPage(url: url)
+    }
+
+    func openSettingsPage(url: URL) {
+        if let existing = tabs.first(where: { isSettingsTab($0) }) {
+            if existing !== activeTab { activate(existing) }
+            existing.load(url)
+            updateChrome()
+            return
+        }
         if let tab = activeTab, tab.kind == .start {
             tab.load(url)
             updateChrome()
         } else {
             createTab(url: url)
         }
+    }
+
+    private func isSettingsTab(_ tab: BrowserTab) -> Bool {
+        tab.kind == .start && tab.displayURL.lowercased().hasPrefix("aurora://settings")
     }
 
     /// 菜单/快捷键“用自研内核打开当前页”：仅当活动标签为 http(s) 时新建自研标签
@@ -822,6 +892,13 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
 
     func userContentController(_ userContentController: WKUserContentController,
                                didReceive message: WKScriptMessage) {
+        // 「启动时恢复上次的标签页」开关：只接受 Aurora 自有页面上报，落到 UserDefaults。
+        if message.name == "auroraStartup" {
+            guard AuroraKernelBridge.trusted(message, in: message.webView),
+                  let body = message.body as? [String: Any] else { return }
+            SessionStore.restoreTabs = (body["restore"] as? Bool) ?? false
+            return
+        }
         guard message.name == "auroraShell", let sender = message.webView,
               AuroraKernelBridge.trusted(message, in: sender),
               let tab = tabs.first(where: { $0.webView === sender }),
@@ -849,7 +926,8 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
             handleOpenExternal(url: targetURL, mode: mode, from: message.webView)
         case "navigate":
             guard let text = body["text"] as? String, let target = Self.resolveURL(text),
-                  ResourceLoader.validURL(target) else { return }
+                  Self.isSettingsURL(target) || Self.isStartURL(target)
+                    || ResourceLoader.validURL(target) else { return }
             // Background messages must not navigate whichever tab happens to be active.
             if tab === activeTab { navigate(to: target.absoluteString) }
             else { createTab(url: target, activate: false) }

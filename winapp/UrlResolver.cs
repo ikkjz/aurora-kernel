@@ -21,9 +21,115 @@ public static class UrlResolver
         var looksLikeHost = hostPart.Contains('.') || hostPart.StartsWith("localhost", StringComparison.OrdinalIgnoreCase)
                             || hostPart.Contains(':');
         if (looksLikeHost && !text.Any(char.IsWhiteSpace))
-            return Uri.TryCreate("https://" + text, UriKind.Absolute, out var hostUri) ? hostUri : null;
+        {
+            // 内网地址只提供 HTTP：给 192.168.1.1 补 https:// 只会拿到证书错误。
+            var scheme = IsPlainHttpHost(HostOfAuthority(hostPart)) ? "http://" : "https://";
+            return Uri.TryCreate(scheme + text, UriKind.Absolute, out var hostUri) ? hostUri : null;
+        }
 
         return new Uri("https://www.baidu.com/s?wd=" + Uri.EscapeDataString(text), UriKind.Absolute);
+    }
+
+    /// <summary>从 authority 中去掉端口，IPv6 字面量保留方括号。</summary>
+    private static string HostOfAuthority(string authority)
+    {
+        var text = authority;
+        if (text.StartsWith('['))
+        {
+            var end = text.IndexOf(']');
+            return end > 0 ? text[..(end + 1)] : text;
+        }
+        var colon = text.IndexOf(':');
+        return colon >= 0 ? text[..colon] : text;
+    }
+
+    /// <summary>
+    /// 判定「通常只有 HTTP」的内网主机：IP 字面量（v4/v6）、localhost。
+    /// 与 js/engine.js 的 defaultSchemeForHost、macOS/iOS 的 resolveURL 规则保持一致。
+    /// </summary>
+    public static bool IsPlainHttpHost(string? host)
+    {
+        var name = (host ?? "").Trim().ToLowerInvariant();
+        if (name.Length == 0)
+            return false;
+        if (name is "localhost" || name.StartsWith("localhost.", StringComparison.Ordinal))
+            return true;
+        if (name.StartsWith('[') || name.Contains(':'))
+            return true;
+        var parts = name.Split('.');
+        if (parts.Length != 4)
+            return false;
+        foreach (var part in parts)
+        {
+            if (part.Length is 0 or > 3 || !part.All(char.IsAsciiDigit))
+                return false;
+            if (int.Parse(part, System.Globalization.CultureInfo.InvariantCulture) > 255)
+                return false;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// 把 aurora://start/ 与 aurora://settings[/分类] 归一化成外壳地址；
+    /// 其它地址返回 null。设置页分类缺省或非法时回落到 aurora://settings。
+    /// </summary>
+    public static string? NormalizeShellPage(Uri? uri)
+    {
+        if (uri is null || !uri.Scheme.Equals("aurora", StringComparison.OrdinalIgnoreCase))
+            return null;
+        var host = uri.Host.ToLowerInvariant();
+        if (host is "start")
+            return "aurora://start/";
+        if (host is not "settings")
+            return null;
+        if (!string.IsNullOrEmpty(uri.UserInfo) || !uri.IsDefaultPort || !string.IsNullOrEmpty(uri.Fragment))
+            return null;
+        var section = uri.AbsolutePath.Trim('/');
+        if (section.Length == 0 && uri.Query.Length > 1)
+        {
+            foreach (var part in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var pair = part.Split('=', 2);
+                if (pair.Length == 2 && pair[0].Equals("section", StringComparison.OrdinalIgnoreCase))
+                {
+                    section = Uri.UnescapeDataString(pair[1]).Trim('/');
+                    break;
+                }
+            }
+        }
+        if (!IsSettingsSection(section))
+            return "aurora://settings";
+        return section.Equals("appearance", StringComparison.OrdinalIgnoreCase)
+            ? "aurora://settings"
+            : "aurora://settings/" + section.ToLowerInvariant();
+    }
+
+    /// <summary>地址栏输入的是不是外壳内置页面（起始页 / 设置页）。</summary>
+    public static bool TryGetShellPageUrl(string? input, out Uri uri)
+    {
+        uri = null!;
+        var text = input?.Trim();
+        if (string.IsNullOrEmpty(text))
+            return false;
+        if (!Uri.TryCreate(text, UriKind.Absolute, out var parsed))
+            return false;
+        if (NormalizeShellPage(parsed) is not { } normalized)
+            return false;
+        uri = new Uri(normalized);
+        return true;
+    }
+
+    private static bool IsSettingsSection(string? value)
+    {
+        if (string.IsNullOrEmpty(value) || value.Length > 32)
+            return false;
+        foreach (var c in value)
+        {
+            if (c is >= 'a' and <= 'z' or >= 'A' and <= 'Z' or >= '0' and <= '9' or '-')
+                continue;
+            return false;
+        }
+        return true;
     }
 
     /// <summary>

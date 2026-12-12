@@ -3,6 +3,14 @@ import Cocoa
 /// 会话恢复：保存窗口位置与各标签最后 URL
 enum SessionStore {
     private static let key = "aurora.browser.session"
+    private static let restoreKey = "aurora.browser.restoreTabs"
+
+    /// 设置项：启动时是否恢复上次的标签页。默认关闭——冷启动只显示起始页，
+    /// 只有用户在设置里打开「启动时恢复上次的标签页」后才恢复会话标签。
+    static var restoreTabs: Bool {
+        get { UserDefaults.standard.bool(forKey: restoreKey) }
+        set { UserDefaults.standard.set(newValue, forKey: restoreKey) }
+    }
 
     struct Snapshot: Codable {
         var urls: [String]

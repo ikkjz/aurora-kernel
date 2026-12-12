@@ -34,6 +34,12 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
     private string? kernelTargetUrl;
     private KernelNavigationState? kernelState;
     private bool showingCrashPage;
+    /// <summary>
+    /// 当前标签正在显示的外壳内置页面（aurora://start/ 或 aurora://settings[/分类]）。
+    /// 设置页与起始页在 WebView 里都只是 aurora.local 上的 index.html，地址栏必须显示这个地址，
+    /// 否则会出现“页面已经是设置页、地址栏还停在上一个网站”的错位。
+    /// </summary>
+    private string? shellPageUrl;
 
     /// <summary>标签身份，用于崩溃恢复计数。</summary>
     public string Id { get; } = Guid.NewGuid().ToString("N");
@@ -57,6 +63,13 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
 
     public bool IsStartPage => Kind == AuroraPageKind.Start;
     public bool IsKernelPage => Kind == AuroraPageKind.Kernel;
+
+    /// <summary>当前是否显示内置设置页（aurora://settings…）。</summary>
+    public bool IsSettingsPage => shellPageUrl is not null
+        && shellPageUrl.StartsWith("aurora://settings", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>外壳内置页面的规范化地址；显示真实网页时为 null。</summary>
+    public string? ShellPageUrl => shellPageUrl;
 
     public bool IsActive
     {
@@ -106,8 +119,9 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
     {
         get
         {
-            if (IsStartPage)
-                return "";
+            // 内置页面显示自己的 aurora:// 地址；起始页保持空地址栏（与 Chrome 的新标签页一致）。
+            if (shellPageUrl is { Length: > 0 })
+                return IsSettingsPage ? shellPageUrl! : "";
             // 内核页优先展示真实网址，掩盖底层的 aurora.local 包装地址。
             if (IsKernelPage && !string.IsNullOrEmpty(kernelTargetUrl))
                 return kernelTargetUrl!;
@@ -123,6 +137,8 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
     {
         get
         {
+            if (shellPageUrl is { Length: > 0 })
+                return shellPageUrl;
             if (IsStartPage)
                 return "aurora://start/";
             if (IsKernelPage)
@@ -232,6 +248,7 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
         showingErrorPage = false;
         showingCrashPage = false;
         Favicon = null;
+        shellPageUrl = UrlResolver.NormalizeShellPage(uri);
         if (IsKernelPage)
         {
             // 与 macOS 一致：真实 http(s) 地址统一包装成 aurora://kernel?url=...，
@@ -251,7 +268,7 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
         else
         {
             kernelTargetUrl = null;
-            Title = Kind == AuroraPageKind.Start ? "新标签页" : "加载中…";
+            Title = IsSettingsPage ? "设置" : Kind == AuroraPageKind.Start ? "新标签页" : "加载中…";
         }
         lastRequestedUrl = uri.AbsoluteUri;
         NotifyChanged();
@@ -494,7 +511,9 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
     private void Core_DocumentTitleChanged(object? sender, object e)
     {
         var raw = webView.CoreWebView2.DocumentTitle?.Trim();
-        if (IsStartPage)
+        if (IsSettingsPage)
+            Title = "设置";
+        else if (IsStartPage)
             Title = "新标签页";
         else if (IsKernelPage)
             Title = !string.IsNullOrWhiteSpace(kernelState?.Title)
@@ -638,7 +657,7 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
             }
             if (!IsTrustedAuroraMessage(core, e)) return;
             if (action is not ("navigate" or "fetch" or "font" or "history" or "openExternal" or "theme"
-                or "urlSync" or "historySync" or "fallback" or "vaultSave"))
+                or "urlSync" or "historySync" or "fallback" or "vaultSave" or "startup"))
                 return;
             var id = root.TryGetProperty("id", out var idElement) ? idElement.GetString() : null;
             var url = root.TryGetProperty("url", out var urlElement) ? urlElement.GetString() : null;
@@ -665,9 +684,18 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
                 _ = ReplyHistoryAsync(core);
             else if (action == "urlSync")
             {
-                if (!string.IsNullOrWhiteSpace(url) && Uri.TryCreate(url, UriKind.Absolute, out var syncedUri)
+                // 内置页面（起始页 / 设置页切换分类）上报 aurora:// 地址；内核页上报真实 http(s) 地址。
+                if (UrlResolver.TryGetShellPageUrl(url, out _))
+                {
+                    shellPageUrl = UrlResolver.NormalizeShellPage(new Uri(url!));
+                    kernelTargetUrl = null;
+                    Title = IsSettingsPage ? "设置" : "新标签页";
+                    NotifyChanged();
+                }
+                else if (!string.IsNullOrWhiteSpace(url) && Uri.TryCreate(url, UriKind.Absolute, out var syncedUri)
                     && syncedUri.Scheme is "http" or "https")
                 {
+                    shellPageUrl = null;
                     kernelTargetUrl = syncedUri.AbsoluteUri;
                     NotifyChanged();
                 }
@@ -695,6 +723,13 @@ public sealed class BrowserTab : INotifyPropertyChanged, IDisposable
                 var json = root.TryGetProperty("json", out var jsonElement) ? jsonElement.GetString() : null;
                 if (!string.IsNullOrEmpty(json) && !PasswordVaultStore.SaveJson(json))
                     System.Diagnostics.Debug.WriteLine("[Aurora] vault save failed");
+            }
+            else if (action == "startup")
+            {
+                // 设置里的“启动时恢复上次的标签页”由页面决定，外壳负责持久化并在下次启动时执行。
+                var restore = root.TryGetProperty("restore", out var restoreElement)
+                              && restoreElement.ValueKind == JsonValueKind.True;
+                owner.SetRestoreTabs(restore);
             }
             else if (action == "theme")
             {

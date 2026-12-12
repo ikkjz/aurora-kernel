@@ -308,11 +308,33 @@ final class BrowserViewController: UIViewController {
         }
         let hostPart = text.split(separator: "/").first.map(String.init) ?? text
         let looksLikeHost = hostPart.contains(".") || hostPart.lowercased().hasPrefix("localhost")
+            || hostPart.contains(":")
         if looksLikeHost, !text.contains(" ") {
-            return URL(string: "https://" + text)
+            // 内网设备通常只有 HTTP：给 192.168.1.1 补 https:// 只会拿到证书错误。
+            return URL(string: (isPlainHttpHost(hostPart) ? "http://" : "https://") + text)
         }
         let encoded = text.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? text
         return URL(string: "https://www.baidu.com/s?wd=" + encoded)
+    }
+
+    /// 判定「通常只有 HTTP」的内网主机：IP 字面量（v4/v6）、localhost。
+    /// 与 Windows UrlResolver.IsPlainHttpHost、macOS isPlainHttpHost、js/engine.js 规则一致。
+    static func isPlainHttpHost(_ authority: String) -> Bool {
+        var host = authority
+        if host.hasPrefix("["), let end = host.firstIndex(of: "]") {
+            host = String(host[host.startIndex...end])
+        } else if let colon = host.firstIndex(of: ":") {
+            host = String(host[host.startIndex..<colon])
+        }
+        let name = host.lowercased()
+        if name.isEmpty { return false }
+        if name == "localhost" || name.hasPrefix("localhost.") { return true }
+        if name.hasPrefix("[") || name.contains(":") { return true }
+        let parts = name.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        return parts.allSatisfy { part in
+            !part.isEmpty && part.count <= 3 && part.allSatisfy { $0.isNumber } && (Int(part) ?? 256) <= 255
+        }
     }
 
     @objc private func goBack() { activeTab?.webView.goBack() }
