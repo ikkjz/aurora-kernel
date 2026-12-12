@@ -46,9 +46,10 @@
       </div>
 
       <form class="omnibox" id="address-form" autocomplete="off">
-        <span class="lock" id="scheme-badge" title="安全连接">
-          <svg viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="10" rx="2.4"/><path d="M8.5 10V7.6a3.5 3.5 0 0 1 7 0V10"/></svg>
-        </span>
+        <button class="lock" id="scheme-badge" type="button" title="查看连接信息与网站权限" aria-label="查看连接信息与网站权限">
+          <svg class="lock-closed" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="10" rx="2.4"/><path d="M8.5 10V7.6a3.5 3.5 0 0 1 7 0V10"/></svg>
+          <svg class="lock-open" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="10" rx="2.4"/><path d="M8.5 10V7.6a3.5 3.5 0 0 1 6.7-1.4"/></svg>
+        </button>
         <input id="url" type="text" spellcheck="false" placeholder="输入网址、按 ⌘L 聚焦">
         <button class="find" type="button" id="btn-find" title="搜索网页">
           <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.4"/><path d="M16 16l4.2 4.2"/></svg>
@@ -60,7 +61,7 @@
           <svg viewBox="0 0 24 24"><path d="M12 4v10"/><path d="M8 10.5l4 4 4-4"/><path d="M5 18.5h14"/></svg>
         </button>
         <button class="tool" data-tool="settings" title="设置">
-          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.1"/><path d="M12 3.6v2.2M12 18.2v2.2M4.7 7.9l1.9 1.1M17.4 15l1.9 1.1M4.7 16.1l1.9-1.1M17.4 9l1.9-1.1"/></svg>
+          <svg viewBox="0 0 24 24" data-icon="settings"></svg>
         </button>
         <button class="tool" data-tool="adblock" title="关闭网页广告">
           <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7.4"/><path d="M6.8 17.2 17.2 6.8"/></svg>
@@ -94,6 +95,7 @@
           <form class="home-search" id="home-search" autocomplete="off">
             <input id="home-query" type="text" placeholder="输入内容">
           </form>
+          <button class="daily-quote" id="daily-quote" type="button" title="点击换一句"></button>
 
           <div class="dash">
             <section class="card fav">
@@ -124,7 +126,7 @@
           </div>
         </div>
         <button class="home-settings" id="btn-home-settings" title="首页设置">
-          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.1"/><path d="M12 3.6v2.2M12 18.2v2.2M4.7 7.9l1.9 1.1M17.4 15l1.9 1.1M4.7 16.1l1.9-1.1M17.4 9l1.9-1.1"/></svg>
+          <svg viewBox="0 0 24 24" data-icon="settings"></svg>
         </button>
       </div>
 
@@ -134,7 +136,7 @@
       <section class="settings-page" id="settings-page" hidden aria-label="设置"></section>
     </section>
 
-    <!-- 右侧 AI 助手：聊天、页面理解与翻译 -->
+    <!-- AI 助手浮窗：可拖到左右两侧、可缩放；聊天、页面理解与翻译 -->
     <aside class="ai-panel hidden" id="ai-panel" aria-label="AI 助手"></aside>
 
     <aside class="devtools hidden" id="devtools">

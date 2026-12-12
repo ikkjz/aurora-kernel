@@ -24,6 +24,40 @@
     { id: 'gemini', name: 'Gemini', kind: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', model: 'gemini-1.5-flash', region: 'global' }
   ];
 
+  // 接口格式：自定义服务商从中选择，也可以修改内置服务商使用的格式
+  const API_KINDS = [
+    ['openai', 'OpenAI 兼容（Chat Completions）'],
+    ['openai-responses', 'OpenAI Responses'],
+    ['anthropic', 'Anthropic Messages'],
+    ['gemini', 'Gemini GenerateContent']
+  ];
+
+  // 服务商图标：品牌主色的字母标记，不使用各家商标图形
+  const PROVIDER_MARKS = {
+    deepseek: { text: 'D', from: '#4D6BFE', to: '#8FB0FF' },
+    bigmodel: { text: '智', from: '#3B5BDB', to: '#7F97F3' },
+    qwen: { text: '千', from: '#FF7A1A', to: '#FFB36B' },
+    minimax: { text: 'M', from: '#E0334C', to: '#FF7D8E' },
+    kimi: { text: 'K', from: '#15161B', to: '#43454F' },
+    zcode: { text: 'Z', from: '#5B46C8', to: '#9D8CF2' },
+    openai: { text: 'O', from: '#10A37F', to: '#5FD3B4' },
+    claude: { text: 'C', from: '#C9663F', to: '#EBA283' },
+    gemini: { text: 'G', from: '#3B7DF8', to: '#9B72CB' }
+  };
+  const CUSTOM_MARK = { text: '＋', from: '#7C8594', to: '#A9B1BD' };
+
+  function providerMark(provider) {
+    return PROVIDER_MARKS[provider && provider.id] || CUSTOM_MARK;
+  }
+
+  // 自定义服务商的接口地址只接受 http(s)，避免把 API Key 发往其他协议
+  function validBaseUrl(value) {
+    try {
+      const url = new URL(String(value || '').trim());
+      return (url.protocol === 'http:' || url.protocol === 'https:') && !url.username && !url.password ? url.href : '';
+    } catch (e) { return ''; }
+  }
+
   const CHAT_SYSTEM = [
     '你是 Aurora 浏览器内置的 AI 助手。',
     '回答简洁、直接，使用与用户相同的语言。',
@@ -48,25 +82,117 @@
 
   /* ---------------- 语言识别 ---------------- */
 
-  function detectLanguage(text) {
-    const sample = String(text || '').slice(0, 20000);
-    const counts = { han: 0, kana: 0, hangul: 0, arabic: 0, cyrillic: 0, latin: 0 };
-    for (const ch of sample) {
+  const LANGUAGE_LABELS = { zh: '中文', en: '英语', ja: '日语', ko: '韩语', ar: '阿拉伯语', ru: '俄语' };
+  const HAN_CHAR = /[\u4e00-\u9fff]/;
+  const LATIN_CHAR = /[A-Za-z]/;
+
+  function language(code) {
+    return { code: code, label: LANGUAGE_LABELS[code] || '未知' };
+  }
+
+  /** 统计各书写系统的字母数；标点、数字与空白不计入。 */
+  function countScripts(text, counts) {
+    const out = counts || { han: 0, kana: 0, hangul: 0, arabic: 0, cyrillic: 0, latin: 0 };
+    for (const ch of text) {
       const c = ch.codePointAt(0);
-      if (c >= 0x4e00 && c <= 0x9fff) counts.han++;
-      else if (c >= 0x3040 && c <= 0x30ff) counts.kana++;
-      else if (c >= 0xac00 && c <= 0xd7af) counts.hangul++;
-      else if (c >= 0x0600 && c <= 0x06ff) counts.arabic++;
-      else if (c >= 0x0400 && c <= 0x04ff) counts.cyrillic++;
-      else if ((c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a)) counts.latin++;
+      if (c >= 0x4e00 && c <= 0x9fff) out.han++;
+      else if (c >= 0x3040 && c <= 0x30ff) out.kana++;
+      else if (c >= 0xac00 && c <= 0xd7af) out.hangul++;
+      else if (c >= 0x0600 && c <= 0x06ff) out.arabic++;
+      else if (c >= 0x0400 && c <= 0x04ff) out.cyrillic++;
+      else if ((c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a)) out.latin++;
     }
-    if (counts.kana > 4) return { code: 'ja', label: '日语' };
-    if (counts.hangul > 4) return { code: 'ko', label: '韩语' };
-    if (counts.arabic > 4) return { code: 'ar', label: '阿拉伯语' };
-    if (counts.cyrillic > Math.max(6, counts.latin)) return { code: 'ru', label: '俄语' };
-    if (counts.han > counts.latin) return { code: 'zh', label: '中文' };
-    if (counts.latin > 8) return { code: 'en', label: '英语' };
-    return { code: 'und', label: '未知' };
+    return out;
+  }
+
+  /**
+   * 由字母统计判定界面语言。中文站里品牌名、英文标题、代码片段的拉丁字母很常见，
+   * 按「汉字数 > 拉丁字母数」硬比会把 B 站这类站点判成英语；而英文页面的汉字基本
+   * 只出现在「中文」语言切换入口里。所以汉字占到两成即视为中文，节点数投票做补充。
+   */
+  function classifyLanguage(counts, hanNodes, latinOnlyNodes, useVote) {
+    const cjk = counts.han + counts.kana;
+    // 日文汉字与假名混排：假名占「汉字 + 假名」的一成即为日语；中文页面借用的零星「の」到不了这个比例
+    if (counts.kana >= 6 && counts.kana / Math.max(1, cjk) >= 0.1) return language('ja');
+    if (counts.hangul >= 6 && counts.hangul >= 0.1 * (counts.hangul + counts.latin)) return language('ko');
+    if (counts.arabic >= 6 && counts.arabic >= 0.25 * (counts.arabic + counts.latin)) return language('ar');
+    if (counts.cyrillic >= 6 && counts.cyrillic >= counts.latin) return language('ru');
+    const hanShare = counts.han / Math.max(1, counts.han + counts.latin);
+    const byChars = counts.han > 0 && hanShare >= 0.2;
+    const byNodes = useVote && hanNodes > 0 && hanNodes >= 0.25 * (hanNodes + latinOnlyNodes);
+    if (byChars || byNodes) return language('zh');
+    if (counts.latin > 8) return language('en');
+    return language('und');
+  }
+
+  /** 按文档顺序的可见文本节点判定语言；节点足够多时启用节点投票。 */
+  function detectLanguageFromNodes(nodes) {
+    const counts = { han: 0, kana: 0, hangul: 0, arabic: 0, cyrillic: 0, latin: 0 };
+    let hanNodes = 0;
+    let latinOnlyNodes = 0;
+    for (let i = 0; i < nodes.length; i++) {
+      const text = nodes[i];
+      countScripts(text, counts);
+      if (HAN_CHAR.test(text)) hanNodes++;
+      else if (LATIN_CHAR.test(text)) latinOnlyNodes++;
+    }
+    return classifyLanguage(counts, hanNodes, latinOnlyNodes, nodes.length >= 6);
+  }
+
+  function detectLanguage(text) {
+    return detectLanguageFromNodes([String(text || '').slice(0, 20000)]);
+  }
+
+  /**
+   * 识别用的样本必须是「全部可见文本」。翻译候选（collectTextNodes）只收含拉丁字母的
+   * 节点，拿它来识别，样本里一个汉字都没有，中文站必然被判成英语。
+   */
+  function collectVisibleText(rootNode, limit) {
+    const out = [];
+    if (!rootNode) return out;
+    let size = 0;
+    (function walk(node) {
+      if (!node || out.length >= limit || size >= 20000) return;
+      if (node.nodeType === 3) {
+        const text = String(node.data || '').trim();
+        if (!text) return;
+        out.push(text);
+        size += text.length;
+        return;
+      }
+      if (node.nodeType !== 1 && node.nodeType !== 9) return;
+      const tag = node.tagName ? String(node.tagName).toUpperCase() : '';
+      if (SKIP_TAGS[tag]) return;
+      // 隐藏子树里常放多语言切换面板，不参与识别
+      const style = node._style;
+      if ((style && (style.display === 'none' || style.visibility === 'hidden')) || node.hidden) return;
+      const children = node.children || [];
+      for (let i = 0; i < children.length && out.length < limit; i++) walk(children[i]);
+    })(rootNode);
+    return out;
+  }
+
+  /** <html lang> 只在文本识别不出结果时兜底：不少中文站点的模板默认写 lang="en"。 */
+  function documentLanguage(rootNode) {
+    let root = null;
+    if (rootNode.nodeType === 9) root = rootNode.documentElement;
+    else if (rootNode.tagName && String(rootNode.tagName).toLowerCase() === 'html') root = rootNode;
+    else if (rootNode.ownerDocument) root = rootNode.ownerDocument.documentElement;
+    const attrs = root && root.attributes;
+    const raw = String((attrs && (attrs.lang || attrs['xml:lang'])) || '').trim().toLowerCase();
+    const base = raw.split(/[-_]/)[0];
+    return LANGUAGE_LABELS[base] ? base : '';
+  }
+
+  function detectSurfaceLanguage(surface) {
+    const rootNode = surfaceRoot(surface);
+    if (!surface || !rootNode) return language('und');
+    const result = detectLanguageFromNodes(collectVisibleText(rootNode, 600));
+    if (result.code === 'und') {
+      const hint = documentLanguage(rootNode);
+      if (hint) return language(hint);
+    }
+    return result;
   }
 
   /* ---------------- 文本收集 ---------------- */
@@ -214,14 +340,15 @@
   function addCustom(input) {
     const data = input || {};
     const name = String(data.name || '').trim();
-    if (!name) return '';
+    const baseUrl = validBaseUrl(data.baseUrl);
+    if (!name || !baseUrl) return '';
     const id = 'custom-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
     const list = customProviders().slice();
     list.push({
       id: id,
       name: name,
-      kind: ['openai', 'anthropic', 'gemini'].indexOf(data.kind) >= 0 ? data.kind : 'openai',
-      baseUrl: String(data.baseUrl || '').trim(),
+      kind: API_KINDS.some(function (k) { return k[0] === data.kind; }) ? data.kind : 'openai',
+      baseUrl: baseUrl.replace(/\/+$/, ''),
       model: String(data.model || '').trim(),
       region: 'custom'
     });
@@ -229,6 +356,26 @@
     saveSettings();
     saveConfig(id, { apiKey: String(data.apiKey || '') });
     return id;
+  }
+
+  /** 修改自定义服务商的名称、接口格式与默认地址/模型。 */
+  function updateCustom(id, patch) {
+    const data = patch || {};
+    const list = customProviders();
+    const target = list.find(function (p) { return p.id === id; });
+    if (!target) return false;
+    const name = String(data.name || '').trim();
+    if (name) target.name = name;
+    if (API_KINDS.some(function (k) { return k[0] === data.kind; }) && data.kind) target.kind = data.kind;
+    if (data.baseUrl != null) {
+      const baseUrl = validBaseUrl(data.baseUrl);
+      if (data.baseUrl && !baseUrl) return false;
+      target.baseUrl = baseUrl.replace(/\/+$/, '');
+    }
+    if (data.model != null) target.model = String(data.model).trim();
+    settings().aiCustom = list.slice();
+    saveSettings();
+    return true;
   }
 
   function removeCustom(id) {
@@ -275,8 +422,9 @@
 
   async function chatRaw(messages, options) {
     const opts = options || {};
-    const provider = activeProvider();
-    const cfg = configFor(provider.id);
+    // 设置页的「测试连接」可以指定服务商；其余调用都用当前使用的那个
+    const provider = opts.provider || activeProvider();
+    const cfg = opts.config || configFor(provider.id);
     if (!cfg.apiKey || !cfg.baseUrl || !cfg.model) throw new Error('not-configured');
     const system = opts.system || CHAT_SYSTEM;
     const temperature = opts.temperature == null ? 0.7 : opts.temperature;
@@ -328,6 +476,34 @@
       return parts.map(function (p) { return p.text || ''; }).join('');
     }
 
+    if (kind === 'openai-responses') {
+      let url = cfg.baseUrl.replace(/\/+$/, '');
+      if (!/\/responses$/i.test(url)) url += '/responses';
+      // 系统提示走 instructions；input 里只放用户与助手消息
+      const input = messages.filter(function (m) { return m.role !== 'system'; })
+        .map(function (m) { return { role: m.role, content: m.content }; });
+      const response = await platformFetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + cfg.apiKey },
+        body: JSON.stringify({
+          model: cfg.model,
+          instructions: system,
+          input: input,
+          max_output_tokens: Math.max(16, maxTokens),
+          temperature: temperature
+        })
+      }, opts.timeout);
+      const json = await response.json().catch(function () { return null; });
+      if (!response.ok) throw new Error(errorText(json, response.status));
+      let text = '';
+      ((json && json.output) || []).forEach(function (item) {
+        ((item && item.content) || []).forEach(function (part) {
+          if (part && typeof part.text === 'string') text += part.text;
+        });
+      });
+      return text;
+    }
+
     let url = cfg.baseUrl.replace(/\/+$/, '');
     if (!/\/chat\/completions$/i.test(url)) url += '/chat/completions';
     const body = {
@@ -365,9 +541,12 @@
     }
   }
 
-  async function testConnection() {
+  async function testConnection(id) {
+    const provider = id ? providers().find(function (p) { return p.id === id; }) : null;
     try {
-      const text = await chatRaw([{ role: 'user', content: '请只回复 OK' }], { maxTokens: 16, temperature: 0 });
+      const text = await chatRaw([{ role: 'user', content: '请只回复 OK' }], {
+        maxTokens: 16, temperature: 0, provider: provider || undefined
+      });
       return { ok: true, text: String(text || '').trim() || 'OK' };
     } catch (error) {
       return { ok: false, error: friendlyError(error) };
@@ -485,6 +664,8 @@
     const surface = activeSurface();
     const rootNode = surfaceRoot(surface);
     if (!surface || !rootNode) { hideBar(); return; }
+    // 内置的起始页与设置页本身就是中文界面，不做识别
+    if (surface.kind !== 'page') { hideBar(); return; }
     const key = surfaceKey(surface);
     if (session && session.key !== key) {
       // 页面已切换：丢弃旧的翻译节点，避免“还原”作用到已经离开的文档
@@ -495,9 +676,8 @@
       if (session && session.key === key) return;
       return;
     }
-    const nodes = collectTextNodes(rootNode, 40);
-    if (nodes.length < 2) { hideBar(); return; }
-    const lang = detectLanguage(nodes.map(function (n) { return n.trimmed; }).join(' ').slice(0, 8000));
+    // 样本取整页可见文本；只看页头几十个节点的话，品牌名与英文导航会把中文站带偏
+    const lang = detectLanguageFromNodes(collectVisibleText(rootNode, 600));
     surfaceLang = lang;
     lastOfferedKey = key;
     if (lang.code === 'zh' || lang.code === 'und') { hideBar(); return; }
@@ -535,7 +715,7 @@
     if (!nodes.length) { toast('当前界面没有可翻译的文本'); return; }
 
     busyTranslate = true;
-    const lang = detectLanguage(nodes.map(function (n) { return n.trimmed; }).join(' ').slice(0, 8000));
+    const lang = detectLanguageFromNodes(collectVisibleText(rootNode, 600));
     renderBar('busy', { label: lang.label });
     try {
       let translated = 0;
@@ -588,14 +768,184 @@
   function hasTranslation() { return !!session; }
 
   function surfaceLanguage() {
-    const surface = activeSurface();
-    const rootNode = surfaceRoot(surface);
-    if (!rootNode) return { code: 'und', label: '未知' };
-    const nodes = collectTextNodes(rootNode, 40);
-    return detectLanguage(nodes.map(function (n) { return n.trimmed; }).join(' ').slice(0, 8000));
+    return detectSurfaceLanguage(activeSurface());
   }
 
   /* ---------------- 面板 ---------------- */
+
+  // 面板是浮在内容区上的独立小窗：可拖动、可缩放，停靠在左侧或右侧；
+  // 不再挤压页面宽度，所以打开/关闭都不会触发页面重新排版。
+  const PANEL_MIN = { width: 280, height: 300 };
+  const PANEL_MARGIN = 12;
+  const PANEL_SIZES = [
+    { key: 'compact', label: '小窗', width: 300, ratio: 0.5 },
+    { key: 'default', label: '标准', width: 372, ratio: 0.74 },
+    { key: 'large', label: '大窗', width: 520, ratio: 0.92 }
+  ];
+  const view = { side: 'right', width: 372, height: 0, top: PANEL_MARGIN, size: 'default' };
+
+  function sizePreset(key) {
+    return PANEL_SIZES.find(function (s) { return s.key === key; }) || PANEL_SIZES[1];
+  }
+
+  function loadView() {
+    const saved = settings().aiPanel;
+    const ok = !!saved && typeof saved === 'object';
+    const preset = sizePreset(ok ? saved.size : '');
+    view.side = ok && saved.side === 'left' ? 'left' : 'right';
+    view.size = preset.key;
+    view.width = ok && saved.width >= PANEL_MIN.width ? saved.width : preset.width;
+    // 高度为 0 表示跟随预设比例，随窗口高度变化
+    view.height = ok && saved.height >= PANEL_MIN.height ? saved.height : 0;
+    view.top = ok && saved.top >= 0 ? saved.top : PANEL_MARGIN;
+  }
+
+  function saveView() {
+    settings().aiPanel = { side: view.side, width: view.width, height: view.height, top: view.top, size: view.size };
+    saveSettings();
+  }
+
+  function panelBounds() {
+    const host = panel && panel.offsetParent;
+    const rect = host ? host.getBoundingClientRect() : null;
+    return {
+      width: Math.max(PANEL_MIN.width + PANEL_MARGIN * 2, rect ? rect.width : 1200),
+      height: Math.max(PANEL_MIN.height + PANEL_MARGIN * 2, rect ? rect.height : 800)
+    };
+  }
+
+  function applyView() {
+    if (!panel) return;
+    const bounds = panelBounds();
+    const width = Math.max(PANEL_MIN.width, Math.min(view.width, bounds.width - PANEL_MARGIN * 2));
+    const wanted = view.height || Math.round(bounds.height * sizePreset(view.size).ratio);
+    const height = Math.max(PANEL_MIN.height, Math.min(wanted, bounds.height - PANEL_MARGIN * 2));
+    const top = Math.max(PANEL_MARGIN, Math.min(view.top, bounds.height - PANEL_MARGIN - height));
+    panel.classList.toggle('dock-left', view.side === 'left');
+    panel.classList.toggle('dock-right', view.side !== 'left');
+    panel.style.width = width + 'px';
+    panel.style.height = height + 'px';
+    panel.style.top = top + 'px';
+    panel.style.left = view.side === 'left' ? PANEL_MARGIN + 'px' : '';
+    panel.style.right = view.side === 'left' ? '' : PANEL_MARGIN + 'px';
+    const size = panel.querySelector('[data-ai-action="size"]');
+    if (size) size.title = '窗口大小：' + (sizePreset(view.size).key === view.size ? sizePreset(view.size).label : '自定义') + '（点击切换）';
+  }
+
+  function cycleSize() {
+    const keys = PANEL_SIZES.map(function (s) { return s.key; });
+    const next = PANEL_SIZES[(keys.indexOf(view.size) + 1) % keys.length];
+    view.size = next.key;
+    view.width = next.width;
+    view.height = 0;
+    applyView();
+    saveView();
+  }
+
+  function toggleSide() {
+    view.side = view.side === 'left' ? 'right' : 'left';
+    applyView();
+    saveView();
+  }
+
+  /** 拖动标题栏移动面板；松手后按中心位置停靠到离得近的一侧。 */
+  function startDrag(event) {
+    if (event.button !== 0 || event.target.closest('button')) return;
+    const bounds = panelBounds();
+    const rect = panel.getBoundingClientRect();
+    const originX = event.clientX;
+    const originY = event.clientY;
+    const startX = rect.left - ((panel.offsetParent && panel.offsetParent.getBoundingClientRect().left) || 0);
+    const startY = rect.top - ((panel.offsetParent && panel.offsetParent.getBoundingClientRect().top) || 0);
+    let last = null;
+    try { panel.setPointerCapture(event.pointerId); } catch (e) { /* ignore */ }
+    panel.classList.add('dragging');
+    document.body.classList.add('ai-panel-moving');
+    const onMove = function (e) {
+      const x = startX + (e.clientX - originX);
+      const y = startY + (e.clientY - originY);
+      // 至少留出一角在内容区内，避免面板被拖丢
+      last = {
+        x: Math.max(72 - rect.width, Math.min(x, bounds.width - 72)),
+        y: Math.max(PANEL_MARGIN, Math.min(y, bounds.height - 48))
+      };
+      panel.style.left = last.x + 'px';
+      panel.style.right = 'auto';
+      panel.style.top = last.y + 'px';
+    };
+    const onUp = function () {
+      panel.removeEventListener('pointermove', onMove);
+      panel.removeEventListener('pointerup', onUp);
+      panel.removeEventListener('pointercancel', onUp);
+      try { panel.releasePointerCapture(event.pointerId); } catch (e) { /* ignore */ }
+      panel.classList.remove('dragging');
+      document.body.classList.remove('ai-panel-moving');
+      if (last) {
+        view.side = last.x + rect.width / 2 < bounds.width / 2 ? 'left' : 'right';
+        view.top = last.y;
+        saveView();
+      }
+      applyView();
+    };
+    panel.addEventListener('pointermove', onMove);
+    panel.addEventListener('pointerup', onUp);
+    panel.addEventListener('pointercancel', onUp);
+  }
+
+  /** 拖动内侧下角缩放：停靠右侧时向左下拉放大，停靠左侧时向右下拉放大。 */
+  function startResize(event) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    const handle = event.currentTarget;
+    const rect = panel.getBoundingClientRect();
+    const originX = event.clientX;
+    const originY = event.clientY;
+    try { handle.setPointerCapture(event.pointerId); } catch (e) { /* ignore */ }
+    document.body.classList.add('ai-panel-moving');
+    const onMove = function (e) {
+      const grow = (e.clientX - originX) * (view.side === 'left' ? 1 : -1);
+      view.width = Math.max(PANEL_MIN.width, rect.width + grow);
+      view.height = Math.max(PANEL_MIN.height, rect.height + (e.clientY - originY));
+      view.size = 'custom';
+      applyView();
+    };
+    const onUp = function () {
+      handle.removeEventListener('pointermove', onMove);
+      handle.removeEventListener('pointerup', onUp);
+      handle.removeEventListener('pointercancel', onUp);
+      try { handle.releasePointerCapture(event.pointerId); } catch (e) { /* ignore */ }
+      document.body.classList.remove('ai-panel-moving');
+      saveView();
+    };
+    handle.addEventListener('pointermove', onMove);
+    handle.addEventListener('pointerup', onUp);
+    handle.addEventListener('pointercancel', onUp);
+  }
+
+  function svgIcon(markup) {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.innerHTML = markup;
+    return svg;
+  }
+
+  function iconButton(action, title, markup, handler) {
+    const btn = document.createElement('button');
+    btn.className = 'ai-icon-btn';
+    btn.type = 'button';
+    btn.title = title;
+    btn.setAttribute('aria-label', title);
+    btn.setAttribute('data-ai-action', action);
+    btn.appendChild(svgIcon(markup));
+    btn.addEventListener('click', handler);
+    return btn;
+  }
+
+  function gearMarkup() {
+    const page = root.Aurora && root.Aurora.SettingsPage;
+    return page && page.iconMarkup ? page.iconMarkup('settings') : '<circle cx="12" cy="12" r="3.1"/>';
+  }
 
   function buildPanel() {
     const host = root.document.getElementById('ai-panel');
@@ -605,6 +955,10 @@
 
     const head = document.createElement('div');
     head.className = 'ai-head';
+    const grip = document.createElement('span');
+    grip.className = 'ai-grip';
+    grip.setAttribute('aria-hidden', 'true');
+    head.appendChild(grip);
     const title = document.createElement('div');
     title.className = 'ai-title';
     const spark = document.createElement('span');
@@ -617,20 +971,21 @@
     provider.className = 'ai-provider';
     provider.id = 'ai-provider-chip';
     head.appendChild(provider);
-    const gear = document.createElement('button');
-    gear.className = 'ai-icon-btn';
-    gear.type = 'button';
-    gear.title = 'AI 设置';
-    gear.textContent = '⚙';
-    gear.addEventListener('click', function () { if (ctx.openSettings) ctx.openSettings('ai'); });
-    head.appendChild(gear);
-    const close = document.createElement('button');
-    close.className = 'ai-icon-btn';
-    close.type = 'button';
-    close.title = '关闭';
-    close.textContent = '×';
-    close.addEventListener('click', function () { setOpen(false); });
-    head.appendChild(close);
+    const headTools = document.createElement('div');
+    headTools.className = 'ai-head-tools';
+    const dock = iconButton('dock', '移到另一侧',
+      '<path d="M7 8h13M17 5l3 3-3 3"/><path d="M17 16H4M7 13l-3 3 3 3"/>', toggleSide);
+    headTools.appendChild(dock);
+    headTools.appendChild(iconButton('size', '窗口大小（点击切换）',
+      '<path d="M14 4h6v6M20 4l-7 7M10 20H4v-6M4 20l7-7"/>', cycleSize));
+    headTools.appendChild(iconButton('settings', 'AI 设置', gearMarkup(), function () {
+      if (ctx.openSettings) ctx.openSettings('ai');
+    }));
+    headTools.appendChild(iconButton('close', '关闭', '<path d="M6 6l12 12M18 6L6 18"/>', function () { setOpen(false); }));
+    head.appendChild(headTools);
+    head.addEventListener('pointerdown', startDrag);
+    head.addEventListener('dragstart', function (event) { event.preventDefault(); });
+    head.title = '拖动移动，松手后停靠到左侧或右侧';
     host.appendChild(head);
 
     const actions = document.createElement('div');
@@ -693,6 +1048,12 @@
     panel._attach = attachInput;
     panel._send = send;
     panel._log = log;
+
+    const resize = document.createElement('div');
+    resize.className = 'ai-resize';
+    resize.title = '拖动调整大小';
+    resize.addEventListener('pointerdown', startResize);
+    host.appendChild(resize);
     return host;
   }
 
@@ -829,6 +1190,7 @@
     panelOpen = !!open;
     panel.classList.toggle('hidden', !panelOpen);
     if (panelOpen) {
+      applyView();
       renderLog();
       updateActionState();
       if (panel._input) setTimeout(function () { panel._input.focus(); }, 60);
@@ -848,11 +1210,14 @@
 
   function init(api) {
     ctx = api;
+    loadView();
     buildPanel();
     if (panel) {
       panel.classList.add('hidden');
       panelOpen = false;
     }
+    // 窗口尺寸变化后把面板收回内容区内
+    root.addEventListener('resize', function () { if (panelOpen) applyView(); });
     // 首次进入时如有英文界面，稍后再检测（等待内核完成首帧）
     setTimeout(function () { maybeOfferTranslation(false); }, 600);
   }
@@ -861,10 +1226,14 @@
     init: init,
     providers: providers,
     activeProvider: function () { return activeProvider(); },
+    providerMark: providerMark,
+    apiKinds: function () { return API_KINDS.map(function (k) { return k.slice(); }); },
+    validBaseUrl: validBaseUrl,
     configFor: configFor,
     saveConfig: saveConfig,
     setActive: setActive,
     addCustom: addCustom,
+    updateCustom: updateCustom,
     removeCustom: removeCustom,
     isConfigured: isConfigured,
     testConnection: testConnection,
@@ -877,6 +1246,8 @@
     surfaceLanguage: surfaceLanguage,
     onSurfaceChange: onSurfaceChange,
     detectLanguage: detectLanguage,
+    detectLanguageFromNodes: detectLanguageFromNodes,
+    collectVisibleText: collectVisibleText,
     parseTranslations: parseTranslations,
     collectTextNodes: collectTextNodes
   };

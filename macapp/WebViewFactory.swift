@@ -343,6 +343,8 @@ enum WebViewFactory {
             // 起始页用于把搜索/收藏交给原生导航；内核页用于 urlSync（同步真实 URL）与 fallback（回退 WebKit）
             if let shellHandler = shellHandler {
                 config.userContentController.add(WeakScriptHandler(shellHandler), name: "auroraShell")
+                // 「启动时恢复上次的标签页」开关：页面只上报意愿，持久化与启动决策都在外壳。
+                config.userContentController.add(WeakScriptHandler(shellHandler), name: "auroraStartup")
                 config.userContentController.addUserScript(
                     WKUserScript(source: Scripts.shellBridge, injectionTime: .atDocumentStart, forMainFrameOnly: true)
                 )

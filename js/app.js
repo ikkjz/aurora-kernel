@@ -124,7 +124,9 @@
     aiConfigs: {},
     aiCustom: [],
     aiTranslateMode: 'replace',
-    aiTranslatePrompt: true
+    aiTranslatePrompt: true,
+    restoreTabs: false,
+    aiPanel: null
   };
 
   const SEARCH_ENGINES = {
@@ -154,12 +156,73 @@
   ];
 
   const DEFAULT_SERVICES = [
-    { name: '音乐', glyph: '♪', url: 'https://music.163.com' },
-    { name: '视频', glyph: '▶', url: 'https://www.bilibili.com' },
-    { name: '云盘', glyph: '☁', url: 'https://pan.baidu.com' },
-    { name: '邮件', glyph: '✉', url: 'https://mail.qq.com' },
-    { name: '地图', glyph: '◎', url: 'https://map.baidu.com' },
-    { name: '商店', glyph: '▦', url: 'https://www.microsoft.com/zh-cn/store' }
+    { name: '音乐', url: 'https://music.163.com' },
+    { name: '视频', url: 'https://www.bilibili.com' },
+    { name: '云盘', url: 'https://pan.baidu.com' },
+    { name: '邮件', url: 'https://mail.qq.com' },
+    { name: '地图', url: 'https://map.baidu.com' },
+    { name: '翻译', url: 'https://fanyi.baidu.com' }
+  ];
+
+  // 服务图标：按名称与域名匹配的本地线性图标。远端下发的字符 / 图片图标不再直接使用。
+  const SERVICE_ICONS = {
+    music: '<path d="M9.4 18V6.4l9-2v11.6"/><circle cx="6.9" cy="18" r="2.5"/><circle cx="15.9" cy="16" r="2.5"/>',
+    video: '<rect x="3.5" y="5.8" width="17" height="12.4" rx="3"/><path d="M10.5 9.4v5.2l4.6-2.6z"/>',
+    drive: '<path d="M7.2 18.5h9.6a3.7 3.7 0 0 0 .6-7.4 5.5 5.5 0 0 0-10.4-1.2 4.3 4.3 0 0 0 .2 8.6z"/>',
+    mail: '<rect x="3.5" y="5.4" width="17" height="13.2" rx="2.6"/><path d="M4.6 7.6 12 13l7.4-5.4"/>',
+    map: '<path d="M12 21s6.3-5.5 6.3-10.4a6.3 6.3 0 0 0-12.6 0C5.7 15.5 12 21 12 21z"/><circle cx="12" cy="10.5" r="2.3"/>',
+    translate: '<path d="M3.8 6.2h9M8.3 4v2.2M11.6 6.2c-.7 4.5-3.5 7.8-7.2 9.4M6.2 9.8c1.3 2.4 3.4 4.2 5.8 5.2"/><path d="M12.8 20l4.2-9.6L21.2 20M14.4 16.8h5.2"/>',
+    note: '<path d="M6.4 4h8.2l4 4v12H6.4z"/><path d="M14.4 4v4h4M9.2 12.4h6.4M9.2 16h6.4"/>',
+    calendar: '<rect x="3.8" y="5.4" width="16.4" height="14.6" rx="2.6"/><path d="M3.8 10h16.4M8.4 3.4v3.6M15.6 3.4v3.6"/>',
+    shop: '<path d="M4.6 9.4h14.8l-1.1 10.8H5.7z"/><path d="M8.6 9.4V7.4a3.4 3.4 0 0 1 6.8 0v2"/>',
+    news: '<rect x="3.8" y="5" width="16.4" height="14.4" rx="2.4"/><path d="M7.2 9h6.2M7.2 12.2h6.2M7.2 15.4h9.4M15.8 9h1"/>',
+    chat: '<path d="M5 6.2h14a1.6 1.6 0 0 1 1.6 1.6v7.6a1.6 1.6 0 0 1-1.6 1.6h-7.8l-5.4 3.4v-3.4H5a1.6 1.6 0 0 1-1.6-1.6V7.8A1.6 1.6 0 0 1 5 6.2z"/>',
+    game: '<rect x="3.4" y="7.8" width="17.2" height="9.8" rx="4.9"/><path d="M8.2 10.8v3.8M6.3 12.7h3.8"/><circle cx="15.4" cy="11.6" r="1"/><circle cx="17.8" cy="13.8" r="1"/>',
+    doc: '<path d="M6.4 4h8.2l4 4v12H6.4z"/><path d="M14.4 4v4h4M9.2 12.4h6.4M9.2 16h4.4"/>',
+    site: '<circle cx="12" cy="12" r="8.2"/><path d="M3.8 12h16.4M12 3.8c2.6 2.3 2.6 14.1 0 16.4M12 3.8c-2.6 2.3-2.6 14.1 0 16.4"/>'
+  };
+  const SERVICE_ICON_RULES = [
+    ['music', /音乐|music|spotify|kugou|kuwo|电台/],
+    ['video', /视频|影视|哔哩|bilibili|video|youtube|爱奇艺|iqiyi|优酷|youku|anime/i],
+    ['drive', /云盘|网盘|drive|disk|storage|alist|^pan\b|\bpan\./],
+    ['mail', /邮件|邮箱|mail/],
+    ['map', /地图|map/],
+    ['translate', /翻译|translate|fanyi|dict/],
+    ['note', /笔记|备忘|memo|\bnote/],
+    ['calendar', /日历|calendar/],
+    ['news', /新闻|资讯|头条|news/],
+    ['chat', /微博|社交|社区|论坛|知乎|weibo|tieba|zhihu|chat/],
+    ['game', /游戏|game/],
+    ['shop', /购物|商城|京东|淘宝|shop|mall|store|taobao/],
+    ['doc', /文档|office|\bdoc/]
+  ];
+
+  // 每日一句：按日期轮换，点击换下一句
+  const DAILY_QUOTES = [
+    ['失败是成功之母。', '俗语'],
+    ['路漫漫其修远兮，吾将上下而求索。', '屈原'],
+    ['千里之行，始于足下。', '老子'],
+    ['不积跬步，无以至千里。', '荀子'],
+    ['锲而不舍，金石可镂。', '荀子'],
+    ['宝剑锋从磨砺出，梅花香自苦寒来。', '《警世贤文》'],
+    ['长风破浪会有时，直挂云帆济沧海。', '李白'],
+    ['会当凌绝顶，一览众山小。', '杜甫'],
+    ['天行健，君子以自强不息。', '《周易》'],
+    ['业精于勤，荒于嬉；行成于思，毁于随。', '韩愈'],
+    ['纸上得来终觉浅，绝知此事要躬行。', '陆游'],
+    ['问渠那得清如许？为有源头活水来。', '朱熹'],
+    ['博学之，审问之，慎思之，明辨之，笃行之。', '《礼记·中庸》'],
+    ['少壮不努力，老大徒伤悲。', '《长歌行》'],
+    ['天才是百分之一的灵感加百分之九十九的汗水。', '爱迪生'],
+    ['生活就像骑自行车，想保持平衡就得往前走。', '爱因斯坦'],
+    ['种一棵树最好的时间是十年前，其次是现在。', '谚语'],
+    ['不要等待机会，而要创造机会。', '谚语'],
+    ['每一个不曾起舞的日子，都是对生命的辜负。', '尼采'],
+    ['世界以痛吻我，要我报之以歌。', '泰戈尔'],
+    ['既然选择了远方，便只顾风雨兼程。', '汪国真'],
+    ['凡是过往，皆为序章。', '莎士比亚'],
+    ['万事开头难。', '俗语'],
+    ['星光不问赶路人，时光不负有心人。', '俗语']
   ];
 
   const DEFAULT_QUICK = [
@@ -201,6 +264,7 @@
     services: DEFAULT_SERVICES.slice(),
     quick: DEFAULT_QUICK.slice(),
     metrics: {},
+    quoteOffset: 0,
     docRef: null,
     selectedLine: null,
     logsLen: 0,
@@ -286,8 +350,21 @@
     } catch (e) { return text; }
   }
 
-  /* 网站权限：按站点保存询问/允许/阻止，供原生权限桥与后续能力使用 */
+  /* 网站权限：访问过的站点自动登记，默认全部“询问”；按站点保存询问/允许/阻止 */
   const SITE_PERMISSIONS = ['geolocation', 'camera', 'microphone', 'notifications'];
+  const SITE_PERMISSION_LABELS = { geolocation: '位置', camera: '摄像头', microphone: '麦克风', notifications: '通知' };
+  const SITE_PERMISSION_HINTS = {
+    geolocation: '用于提供与你所在位置相关的内容。',
+    camera: '允许后，此页面可以调用摄像头。请只在你信任这个网站时允许。',
+    microphone: '允许后，此页面可以调用麦克风。请只在你信任这个网站时允许。',
+    notifications: '允许后，此网站可以向你发送通知。'
+  };
+  const SITE_PERMISSION_ICONS = {
+    geolocation: '<path d="M12 21s6.3-5.5 6.3-10.4a6.3 6.3 0 0 0-12.6 0C5.7 15.5 12 21 12 21z"/><circle cx="12" cy="10.5" r="2.3"/>',
+    camera: '<rect x="3.5" y="7" width="17" height="11.6" rx="2.6"/><path d="M8.4 7l1.3-2.4h4.6L15.6 7"/><circle cx="12" cy="12.6" r="3"/>',
+    microphone: '<rect x="9.2" y="3.6" width="5.6" height="10.4" rx="2.8"/><path d="M6.4 11.6a5.6 5.6 0 0 0 11.2 0M12 17.2v3.2M9.2 20.4h5.6"/>',
+    notifications: '<path d="M6.2 10a5.8 5.8 0 0 1 11.6 0c0 3.9 1.3 5.4 1.9 6H4.3c.6-.6 1.9-2.1 1.9-6z"/><path d="M10.2 18.8a1.9 1.9 0 0 0 3.6 0"/>'
+  };
 
   function normalizeSiteOrigin(value) {
     let text = String(value || '').trim();
@@ -310,22 +387,37 @@
     const map = getSitePermissions();
     const key = normalizeSiteOrigin(origin);
     if (!key) return;
-    const entry = map[key] || {};
+    const entry = map[key] || (map[key] = Object.assign(defaultSitePermission(), { visits: 0, time: Date.now() }));
     entry[permission] = value;
     map[key] = entry;
     state.settings.sitePermissions = map;
     STORAGE.set('aurora3.settings', state.settings);
   }
 
+  function defaultSitePermission() {
+    return { geolocation: 'ask', camera: 'ask', microphone: 'ask', notifications: 'ask' };
+  }
+
+  /** 访问过的网站自动登记一条权限记录（默认全部“询问”），返回规范化后的源 */
   function addSitePermission(origin) {
     const key = normalizeSiteOrigin(origin);
     if (!key) return '';
     const map = getSitePermissions();
-    if (!map[key]) {
-      map[key] = { geolocation: 'ask', camera: 'ask', microphone: 'ask', notifications: 'ask' };
-      state.settings.sitePermissions = map;
-      STORAGE.set('aurora3.settings', state.settings);
+    const entry = map[key];
+    if (!entry) {
+      map[key] = Object.assign(defaultSitePermission(), { visits: 1, time: Date.now() });
+    } else {
+      entry.visits = (Number(entry.visits) || 0) + 1;
+      entry.time = Date.now();
     }
+    state.settings.sitePermissions = map;
+    // 只保留最近访问的若干站点，避免设置项无限增长
+    const keys = Object.keys(map);
+    if (keys.length > 300) {
+      keys.sort(function (a, b) { return (map[a].time || 0) - (map[b].time || 0); });
+      for (let i = 0; i < keys.length - 300; i++) delete map[keys[i]];
+    }
+    STORAGE.set('aurora3.settings', state.settings);
     return key;
   }
 
@@ -343,6 +435,78 @@
     if (state.mode !== 'page') return '';
     const url = currentEngine().url;
     return /^https?:/i.test(url) ? normalizeSiteOrigin(url) : '';
+  }
+
+  /* 权限申请：页面请求位置 / 摄像头 / 麦克风 / 通知时，在地址栏的锁图标下方弹窗询问。
+     已保存为“允许 / 阻止”的站点不再打扰；同一时刻只问一个，其余排队。 */
+  let permissionPrompt = null;
+  const permissionQueue = [];
+
+  function resolvePermissionPrompt(allow) {
+    const current = permissionPrompt;
+    if (!current) return;
+    permissionPrompt = null;
+    clearTimeout(current.timer);
+    setSitePermission(current.key, current.kind, allow ? 'allow' : 'block');
+    if (current.node.parentNode) current.node.parentNode.removeChild(current.node);
+    current.resolve(allow);
+    const host = $('stage');
+    if (host && !permissionQueue.length) host.classList.remove('permission-asking');
+    pumpPermissionQueue();
+  }
+
+  function pumpPermissionQueue() {
+    if (permissionPrompt || !permissionQueue.length) return;
+    const request = permissionQueue.shift();
+    const node = el('div', 'perm-prompt');
+    node.setAttribute('role', 'alertdialog');
+    const icon = el('span', 'pp-icon');
+    icon.innerHTML = '<svg viewBox="0 0 24 24">' + (SITE_PERMISSION_ICONS[request.kind] || '') + '</svg>';
+    const body = el('div', 'pp-body');
+    body.appendChild(el('div', 'pp-title', hostOf(request.key) + ' 想要使用你的' + (SITE_PERMISSION_LABELS[request.kind] || '')));
+    body.appendChild(el('div', 'pp-desc', SITE_PERMISSION_HINTS[request.kind] || ''));
+    const actions = el('div', 'pp-actions');
+    const allow = el('button', 'pp-btn primary', '允许');
+    allow.type = 'button';
+    allow.addEventListener('click', function () { resolvePermissionPrompt(true); });
+    const block = el('button', 'pp-btn', '阻止');
+    block.type = 'button';
+    block.addEventListener('click', function () { resolvePermissionPrompt(false); });
+    actions.appendChild(block);
+    actions.appendChild(allow);
+    node.appendChild(icon);
+    node.appendChild(body);
+    node.appendChild(actions);
+    const host = $('stage');
+    if (host) {
+      host.classList.add('permission-asking');
+      // 对齐到地址栏锁图标下方，和 Chrome 的权限气泡位置一致
+      const lock = $('scheme-badge');
+      const anchor = lock ? lock.getBoundingClientRect() : null;
+      if (anchor) {
+        const left = anchor.left - host.getBoundingClientRect().left;
+        node.style.left = Math.max(10, Math.min(left, host.clientWidth - 342)) + 'px';
+      }
+      host.appendChild(node);
+    }
+    // 长时间无人处理按“阻止”收尾，避免页面脚本一直挂着等待
+    const timer = setTimeout(function () { resolvePermissionPrompt(false); }, 90 * 1000);
+    permissionPrompt = { node: node, timer: timer, resolve: request.resolve, key: request.key, kind: request.kind };
+  }
+
+  /** 页面请求某项权限：返回 Promise<boolean>，决定会记入该站点的权限设置 */
+  function requestSitePermission(kind, origin) {
+    const key = normalizeSiteOrigin(origin);
+    if (!key || SITE_PERMISSIONS.indexOf(kind) < 0) return Promise.resolve(false);
+    const entry = getSitePermissions()[key];
+    if (entry) {
+      if (entry[kind] === 'block') return Promise.resolve(false);
+      if (entry[kind] === 'allow') return Promise.resolve(true);
+    }
+    return new Promise(function (resolve) {
+      permissionQueue.push({ kind: kind, key: key, resolve: resolve });
+      pumpPermissionQueue();
+    });
   }
 
   /* 省内存：后台标签进入 dormant（释放画布、图片与布局缓存），切回时恢复 */
@@ -394,6 +558,7 @@
     renderRecent();
     updateGreeting();
     applyViewport();
+    notifyShellStartup();
     toast('设置已重置');
     return true;
   }
@@ -759,6 +924,7 @@
     bindDevTools();
     bindPopoverDismiss();
     applyViewport();
+    applyStaticIcons();
     window.addEventListener('resize', debounce(applyViewport, 120));
 
     createTab(true);
@@ -769,6 +935,7 @@
     loadRemoteBits();
     initWeather();
     initUpdates();
+    notifyShellStartup();
 
     const postRestore = global.__auroraPostRestoreURL || (new URLSearchParams(location.search).get('auroraRestoreMethod') === 'POST' && readInitialExternalURL());
     const externalURL = readInitialExternalURL();
@@ -785,7 +952,8 @@
         });
       }
     } else if (readInitialSettings()) {
-      openSettingsPage(readInitialSettings(), { reuseHome: true });
+      // 这个标签本来就是为设置页打开的，直接在当前页面内渲染
+      openSettingsPage(readInitialSettings(), { reuseHome: true, inline: true });
     } else {
       const page = readInitialPage();
       if (page) {
@@ -849,6 +1017,36 @@
       if (raw && /^https?:\/\//i.test(raw)) return raw;
     } catch (e) { /* ignore */ }
     return '';
+  }
+
+  // 多处复用的图标（设置齿轮等）在 settings-page.js 里只定义一份，这里按 data-icon 填进内联 svg
+  function applyStaticIcons() {
+    const page = global.Aurora && global.Aurora.SettingsPage;
+    if (!page || !page.iconMarkup) return;
+    const nodes = document.querySelectorAll('svg[data-icon]');
+    for (let i = 0; i < nodes.length; i++) {
+      const markup = page.iconMarkup(nodes[i].getAttribute('data-icon'));
+      if (markup) nodes[i].innerHTML = markup;
+    }
+  }
+
+  /** 把「启动时恢复上次的标签页」同步给原生外壳：启动时只有外壳能决定恢复哪些标签 */
+  function notifyShellStartup() {
+    const restore = !!state.settings.restoreTabs;
+    try {
+      if (global.chrome && global.chrome.webview && global.chrome.webview.postMessage) {
+        global.chrome.webview.postMessage({ action: 'startup', restore: restore });
+      }
+      if (global.webkit && global.webkit.messageHandlers && global.webkit.messageHandlers.auroraStartup) {
+        global.webkit.messageHandlers.auroraStartup.postMessage({ restore: restore });
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  function setRestoreTabs(on) {
+    state.settings.restoreTabs = !!on;
+    STORAGE.set('aurora3.settings', state.settings);
+    notifyShellStartup();
   }
 
   /* ---------------- 视口 ---------------- */
@@ -932,7 +1130,9 @@
       },
       onDocumentReady: function (eng) {
         if (global.AuroraPasswords) global.AuroraPasswords.handleDocumentReady(eng);
-      }
+      },
+      // 页面脚本申请位置 / 摄像头 / 麦克风 / 通知：按站点权限设置放行或弹窗询问
+      onPermissionRequest: function (kind, origin) { return requestSitePermission(kind, origin); }
     });
     tab.engine = engine;
     tab.container = page;
@@ -1108,7 +1308,7 @@
 
   /* ---------------- 起始页 ---------------- */
 
-  function showHome() {
+  function showHome(syncShell) {
     state.mode = 'home';
     hideSettings();
     $('home').hidden = false;
@@ -1128,6 +1328,8 @@
     const input = $('url');
     input.value = '';
     document.title = '新标签页 · Aurora 内核';
+    // syncShell：内核标签里回到了起始页，需要让外壳把地址栏与标签名也改回起始页
+    if (syncShell) syncShellSurface('aurora://start/');
     notifyAISurface();
   }
 
@@ -1146,15 +1348,35 @@
     'performance', 'downloads', 'bookmarks', 'history', 'homepage', 'toolbar', 'accessibility',
     'advanced', 'about', 'reset'];
 
+  // 设置分类的常用别名：地址栏输入 aurora://settings/password 同样到达密码管理
+  const SECTION_ALIASES = {
+    password: 'passwords', passwordsmanager: 'passwords', security: 'privacy', safe: 'privacy',
+    home: 'homepage', start: 'homepage', newtab: 'homepage', perf: 'performance',
+    language: 'accessibility', tool: 'toolbar', tools: 'toolbar', resetsettings: 'reset'
+  };
+
   function normalizeSettingsSection(value) {
     const key = String(value || '').trim().toLowerCase().replace(/^\/+|\/+$/g, '');
-    return SETTINGS_SECTIONS.indexOf(key) >= 0 ? key : 'appearance';
+    if (SETTINGS_SECTIONS.indexOf(key) >= 0) return key;
+    return SECTION_ALIASES[key] || 'appearance';
   }
 
   function settingsUrl(section) {
     return section && section !== 'appearance'
       ? 'aurora://settings/' + section
       : 'aurora://settings';
+  }
+
+  /** 原生外壳（Windows / macOS）下，起始页与设置页是独立标签，由外壳负责打开并显示地址 */
+  function shellOwnsSurfaces() {
+    return !!(global.AuroraShell && typeof global.AuroraShell.navigate === 'function');
+  }
+
+  /** 把当前显示的内置页面地址（aurora://start/、aurora://settings/<分类>）同步给外壳的地址栏 */
+  function syncShellSurface(url) {
+    if (global.AuroraShell && typeof global.AuroraShell.urlSync === 'function') {
+      try { global.AuroraShell.urlSync(url); } catch (e) { /* ignore */ }
+    }
   }
 
   /** 解析地址栏输入中的设置页地址；不是设置页时返回 null */
@@ -1169,10 +1391,20 @@
     return normalizeSettingsSection(section);
   }
 
-  /** 打开设置：复用已有的设置标签；启动深链时可复用空白的首页标签 */
+  /**
+   * 打开设置：复用已有的设置标签；启动深链时可复用空白的首页标签。
+   * options.inline 表示本次就在当前页面内渲染（启动深链、纯 Web 外壳）。
+   */
   function openSettingsPage(section, options) {
     closePopover();
     const key = normalizeSettingsSection(section);
+    // 原生外壳：设置页交给外壳作为独立标签打开，地址栏显示 aurora://settings/<分类>。
+    // 如果在当前标签里自行切换到设置页，外壳并不知情——页面已经是设置页，
+    // 地址栏和标签名却还停留在上一个网页（例如 B 站）。
+    if (shellOwnsSurfaces() && !(options && options.inline)) {
+      global.AuroraShell.navigate(settingsUrl(key));
+      return;
+    }
     const existing = state.tabs.filter(function (tab) { return tab.settingsTab; })[0];
     if (existing && existing.engine == null) {
       if (existing.id !== state.activeTabId) activateTab(existing.id);
@@ -1233,6 +1465,8 @@
     updateNav(EMPTY_ENGINE);
     updateStarState();
     document.title = '设置 · Aurora 内核';
+    // 外壳地址栏跟随当前分类：aurora://settings/passwords、aurora://settings/ai …
+    syncShellSurface(tab.url);
     if (key === 'about') refreshAboutStatus(cachedUpdateResult());
     applyViewport();
     notifyAISurface();
@@ -1273,6 +1507,7 @@
 
   function renderHome() {
     updateGreeting();
+    renderQuote();
     renderShortcuts();
     renderBookmarks();
     renderRecent();
@@ -1280,12 +1515,32 @@
     renderQuick();
   }
 
+  // 每日一句：同一天固定同一句（励志 / 名言），点击换下一句
+  function renderQuote() {
+    const node = $('daily-quote');
+    if (!node) return;
+    const now = new Date();
+    const day = Math.floor(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()) / 86400000);
+    const quote = DAILY_QUOTES[(day + state.quoteOffset) % DAILY_QUOTES.length];
+    node.innerHTML = '';
+    node.appendChild(el('span', 'dq-mark', '“'));
+    node.appendChild(el('span', 'dq-text', quote[0] + '”'));
+    node.appendChild(el('span', 'dq-author', '—— ' + quote[1]));
+  }
+
+  // 内网设备（IP 地址、localhost）通常只提供 HTTP：补协议时不要替它们升级成 HTTPS
+  function isPlainHttpHost(host) {
+    const name = String(host || '').toLowerCase();
+    if (name === 'localhost' || name.charAt(0) === '[') return true;
+    return /^\d{1,3}(\.\d{1,3}){3}$/.test(name);
+  }
+
   function normalizeShortcutUrl(value) {
     let raw = String(value || '').trim();
     if (!raw) return '';
     if (!/^https?:\/\//i.test(raw)) {
       if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) return '';
-      raw = 'https://' + raw;
+      raw = (isPlainHttpHost(raw.split(/[/?#]/)[0].split(':')[0]) ? 'http://' : 'https://') + raw;
     }
     try {
       const parsed = new URL(raw);
@@ -1448,15 +1703,32 @@
     });
   }
 
+  function serviceIconKey(svc) {
+    const text = (String(svc.name || '') + ' ' + hostOf(svc.url || '')).toLowerCase();
+    for (let i = 0; i < SERVICE_ICON_RULES.length; i++) {
+      if (SERVICE_ICON_RULES[i][1].test(text)) return SERVICE_ICON_RULES[i][0];
+    }
+    return 'site';
+  }
+
+  // Aurora 没有应用商店：服务列表里不保留商店类入口，也不保留 Minecraft 之类的游戏下载页
+  function isStoreEntry(svc) {
+    return /minecraft|我的世界/i.test(String(svc.url || '') + ' ' + String(svc.name || ''))
+      || /商店|应用市场/.test(String(svc.name || '').trim());
+  }
+
   function renderServices() {
     const grid = $('svc-grid');
     if (!grid) return;
     grid.innerHTML = '';
-    state.services.forEach(function (svc) {
-      const btn = el('button', 'svc');
+    state.services.filter(function (svc) { return svc.name && !isStoreEntry(svc); }).forEach(function (svc) {
+      const key = SERVICE_ICONS[serviceIconKey(svc)] ? serviceIconKey(svc) : 'site';
+      const btn = el('button', 'svc ico-' + key);
       btn.type = 'button';
       btn.title = svc.name;
-      btn.appendChild(el('span', 'svc-ico', svc.glyph || initialOf(svc.name)));
+      const icon = el('span', 'svc-ico');
+      icon.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true">' + SERVICE_ICONS[key] + '</svg>';
+      btn.appendChild(icon);
       btn.appendChild(el('span', 'svc-lbl', svc.name));
       btn.addEventListener('click', function () {
         if (svc.url) navigate(svc.url);
@@ -1525,6 +1797,8 @@
     });
     const homeBtn = $('btn-home-settings');
     if (homeBtn) homeBtn.addEventListener('click', function () { openSettings(); });
+    const quote = $('daily-quote');
+    if (quote) quote.addEventListener('click', function () { state.quoteOffset++; renderQuote(); });
   }
 
   /* 液态玻璃：起始页滚动时加深外壳模糊与阴影，形成动态折射层次 */
@@ -1635,7 +1909,7 @@
     if (/^https?:/i.test(engine.url)) {
       loadIntoEngine(engine.url);
     } else if (engine.url === 'about:start') {
-      showHome();
+      showHome(true);
     } else if (engine.url.indexOf('aurora://') === 0) {
       engine.loadBuiltIn(engine.url.slice('aurora://'.length));
     } else {
@@ -1673,6 +1947,15 @@
     $('btn-find').addEventListener('click', function () {
       openSearchPanel($('btn-find'));
     });
+
+    // 点击锁图标：查看连接是否安全（HTTPS / HTTP）与当前站点的权限
+    const lock = $('scheme-badge');
+    if (lock) {
+      lock.addEventListener('click', function (e) {
+        e.preventDefault();
+        openPageInfo(lock);
+      });
+    }
 
     $('file-input').addEventListener('change', function () {
       const file = this.files && this.files[0];
@@ -2108,6 +2391,14 @@
     const height = pop.offsetHeight;
     let left = rect.right - width;
     left = Math.min(Math.max(8, left), window.innerWidth - width - 8);
+    // 页面信息弹窗与站点权限询问都挂在地址栏锁图标下方：同时出现时错开，避免互相遮挡
+    if (state.pop && state.pop.kind === 'page-info') {
+      const prompt = document.querySelector('.perm-prompt');
+      if (prompt) {
+        const shifted = prompt.getBoundingClientRect().right + 8;
+        if (shifted + width <= window.innerWidth - 8) left = Math.max(left, shifted);
+      }
+    }
     let top = rect.bottom + 8;
     if (top + height > window.innerHeight - 8) top = Math.max(8, rect.top - height - 8);
     pop.style.left = Math.round(left) + 'px';
@@ -2316,12 +2607,19 @@
       aiSetActive: function (id) { if (global.AuroraAI) global.AuroraAI.setActive(id); },
       aiConfig: function (id) { return global.AuroraAI ? global.AuroraAI.configFor(id) : {}; },
       aiSaveConfig: function (id, patch) { if (global.AuroraAI) global.AuroraAI.saveConfig(id, patch); },
-      aiTest: function () {
-        return global.AuroraAI ? global.AuroraAI.testConnection()
+      aiTest: function (id) {
+        return global.AuroraAI ? global.AuroraAI.testConnection(id)
           : Promise.resolve({ ok: false, error: 'AI 模块未加载' });
       },
       aiAddCustom: function (data) { return global.AuroraAI ? global.AuroraAI.addCustom(data) : ''; },
+      aiUpdateCustom: function (id, patch) { return global.AuroraAI ? global.AuroraAI.updateCustom(id, patch) : false; },
       aiRemoveCustom: function (id) { if (global.AuroraAI) global.AuroraAI.removeCustom(id); },
+      aiApiKinds: function () { return global.AuroraAI ? global.AuroraAI.apiKinds() : []; },
+      aiProviderMark: function (id) { return global.AuroraAI ? global.AuroraAI.providerMark({ id: id }) : null; },
+      restoreTabs: function () { return !!state.settings.restoreTabs; },
+      setRestoreTabs: setRestoreTabs,
+      sitePermissionLabels: SITE_PERMISSION_LABELS,
+      sitePermissions: SITE_PERMISSIONS.slice(),
       aiOpenPanel: function () { toggleAIPanel(true); },
       aiTranslateMode: function () { return state.settings.aiTranslateMode || 'replace'; },
       aiSetTranslateMode: function (mode) {
@@ -2356,7 +2654,6 @@
       openPanel: function () { toggleAIPanel(true); },
       onPanelToggle: function (open) {
         document.body.classList.toggle('ai-panel-open', !!open);
-        setTimeout(applyViewport, 300);
       },
       surface: currentSurface,
       refreshSurface: refreshSurface
@@ -2398,8 +2695,8 @@
     if (!panel || !global.AuroraAI) return;
     const show = force === undefined ? panel.classList.contains('hidden') : !!force;
     closePopover();
+    // 面板是浮窗，不改变页面视口，无需重新排版
     global.AuroraAI.setOpen(show);
-    setTimeout(applyViewport, 300);
   }
 
   /** 更新档位：立即作用到已打开的引擎，新引擎在构造时读取全局档位 */
@@ -2658,7 +2955,8 @@
     const input = $('url');
     if (!input) return;
     const lock = $('scheme-badge');
-    lock.classList.remove('insecure');
+    lock.classList.remove('insecure', 'internal');
+    lock.setAttribute('aria-label', '查看连接信息与网站权限');
     if (state.mode === 'settings') {
       const tab = activeTab();
       if (document.activeElement !== input) input.value = tab ? tab.url : 'aurora://settings';
@@ -2669,9 +2967,64 @@
     if (document.activeElement !== input) {
       input.value = isHome ? '' : engine.url;
     }
-    if (/^https:/i.test(engine.url)) lock.title = '安全连接';
-    else if (/^http:/i.test(engine.url)) { lock.classList.add('insecure'); lock.title = '不安全连接'; }
-    else lock.title = '本地页面';
+    // 图标只跟随真实协议：http:// 站点（包括路由器等内网地址）绝不显示为安全连接
+    if (/^https:/i.test(engine.url)) lock.title = '连接是安全的（HTTPS）· 点击查看网站权限';
+    else if (/^http:/i.test(engine.url)) { lock.classList.add('insecure'); lock.title = '连接不安全（HTTP，未加密）· 点击查看网站权限'; }
+    else { lock.classList.add('internal'); lock.title = 'Aurora 内置页面'; }
+  }
+
+  function pageInfo() {
+    const url = state.mode === 'page' ? String(currentEngine().url || '') : '';
+    if (/^https:/i.test(url)) {
+      return { url: url, secure: true, title: '连接是安全的',
+        desc: '此页面通过 HTTPS 加密传输，你与网站之间往来的内容不易被窃取或篡改。' };
+    }
+    if (/^http:/i.test(url)) {
+      return { url: url, secure: false, title: '连接不安全',
+        desc: '此页面使用 HTTP，传输内容没有加密。请不要在此页面输入密码等敏感信息。' };
+    }
+    return { url: '', secure: null, title: 'Aurora 内置页面', desc: '起始页与设置页保存在本机，不经过网络。' };
+  }
+
+  /** 地址栏锁图标弹窗：连接状态 + 当前站点的权限（询问 / 允许 / 阻止） */
+  function openPageInfo(anchor) {
+    togglePopover(anchor, 'page-info', function (pop) {
+      const info = pageInfo();
+      const key = info.url ? normalizeSiteOrigin(info.url) : '';
+      pop.appendChild(el('div', 'pop-title', key ? hostOf(key) : 'Aurora'));
+      const stateLine = el('div', 'pi-state' + (info.secure == null ? '' : info.secure ? ' secure' : ' insecure'));
+      stateLine.appendChild(el('span', 'pi-dot'));
+      stateLine.appendChild(el('span', null, info.title));
+      pop.appendChild(stateLine);
+      pop.appendChild(el('div', 'pi-desc', info.desc));
+      if (!key) return;
+      pop.appendChild(el('div', 'pop-sep'));
+      const entry = getSitePermissions()[key];
+      SITE_PERMISSIONS.forEach(function (permission) {
+        const value = (entry && entry[permission]) || 'ask';
+        const row = el('div', 'pop-row');
+        row.appendChild(el('span', 'k', SITE_PERMISSION_LABELS[permission]));
+        const chip = el('button', 'pi-perm state-' + value,
+          value === 'ask' ? '每次询问' : value === 'allow' ? '已允许' : '已阻止');
+        chip.type = 'button';
+        chip.title = '点击切换：询问 / 允许 / 阻止';
+        chip.addEventListener('click', function () {
+          const order = ['ask', 'allow', 'block'];
+          setSitePermission(key, permission, order[(order.indexOf(value) + 1) % order.length]);
+          closePopover();
+          openPageInfo(anchor);
+        });
+        row.appendChild(chip);
+        pop.appendChild(row);
+      });
+      const all = el('button', 'btn pi-more', '所有网站的权限');
+      all.type = 'button';
+      all.addEventListener('click', function () {
+        closePopover();
+        openSettingsPage('permissions');
+      });
+      pop.appendChild(all);
+    });
   }
 
   function updateNav(engine) {
@@ -2740,7 +3093,14 @@
     updateStarState();
 
     if (engine.url === 'about:start') {
-      showHome();
+      // 内核标签回到了 about:start（内置页里的「Aurora 内核」链接等）。原生外壳下起始页是
+      // 独立标签：交给外壳打开，地址栏与标签名才会跟着回到起始页，而不是停在之前的网站。
+      if (global.__auroraKernelMode && shellOwnsSurfaces()) {
+        showHome(true);
+        global.AuroraShell.navigate('aurora://start/');
+        return;
+      }
+      showHome(true);
     }
 
     if (!light && state.docRef !== engine.doc) {
@@ -2752,6 +3112,8 @@
       (engine.logs || []).forEach(renderLogLine);
       updateStylePanel(engine);
       evaluateFallbackBanner(engine);
+      // 访问过的网站自动登记权限记录（默认“询问”），可在锁图标与设置里查看、修改
+      if (/^https?:/i.test(engine.url)) addSitePermission(engine.url);
       notifyAISurface();
     }
 
@@ -3091,8 +3453,9 @@
 
     fetchJSON('https://fw.iikjz.com/services.json', 2200).then(function (list) {
       if (!Array.isArray(list) || !list.length) return;
+      // 图标一律用本地图标（按名称 / 域名匹配），远端下发的字符图标不再使用
       state.services = list.map(function (item) {
-        return { name: item.name || '服务', glyph: item.glyph || item.icon || initialOf(item.name), url: item.url || '' };
+        return { name: item.name || '服务', url: item.url || '' };
       });
       renderServices();
     }, function () { /* 使用默认服务 */ });

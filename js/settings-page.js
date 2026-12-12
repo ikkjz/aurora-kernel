@@ -31,7 +31,8 @@
     performance: '<path d="M4.5 17a8 8 0 1 1 15 0"/><path d="M12 13l3.4-3.4"/><circle cx="12" cy="13" r="1.3"/>',
     accessibility: '<circle cx="12" cy="5.6" r="1.9"/><path d="M5.5 9.4h13"/><path d="M12 9.4v4.2M12 13.6l-2.4 5M12 13.6l2.4 5"/>',
     reset: '<path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3"/><path d="M4.5 4.5V9H9"/>',
-    ai: '<path d="M12 3.5l1.8 5.2 5.2 1.8-5.2 1.8L12 17.5l-1.8-5.2L5 10.5l5.2-1.8z"/><path d="M18.6 15.2l.7 2 2 .7-2 .7-.7 2-.7-2-2-.7 2-.7z"/>'
+    ai: '<path d="M12 3.5l1.8 5.2 5.2 1.8-5.2 1.8L12 17.5l-1.8-5.2L5 10.5l5.2-1.8z"/><path d="M18.6 15.2l.7 2 2 .7-2 .7-.7 2-.7-2-2-.7 2-.7z"/>',
+    settings: '<path d="M10.29 2.76A9.4 9.4 0 0 1 13.71 2.76L13.66 5.2A7 7 0 0 1 15.64 6.02L17.32 4.25A9.4 9.4 0 0 1 19.75 6.68L17.98 8.36A7 7 0 0 1 18.8 10.34L21.24 10.29A9.4 9.4 0 0 1 21.24 13.71L18.8 13.66A7 7 0 0 1 17.98 15.64L19.75 17.32A9.4 9.4 0 0 1 17.32 19.75L15.64 17.98A7 7 0 0 1 13.66 18.8L13.71 21.24A9.4 9.4 0 0 1 10.29 21.24L10.34 18.8A7 7 0 0 1 8.36 17.98L6.68 19.75A9.4 9.4 0 0 1 4.25 17.32L6.02 15.64A7 7 0 0 1 5.2 13.66L2.76 13.71A9.4 9.4 0 0 1 2.76 10.29L5.2 10.34A7 7 0 0 1 6.02 8.36L4.25 6.68A9.4 9.4 0 0 1 6.68 4.25L8.36 6.02A7 7 0 0 1 10.34 5.2Z"/><circle cx="12" cy="12" r="3.1"/>'
   };
 
   /* 雾化玻璃配色：名字对应玻璃后的环境光与强调色 */
@@ -51,6 +52,11 @@
     svg.setAttribute('aria-hidden', 'true');
     svg.innerHTML = ICONS[name] || ICONS.about;
     return svg;
+  }
+
+  /** 图标的内联 SVG 字符串：工具栏、起始页等设置页之外的地方共用同一套图形 */
+  function iconMarkup(name) {
+    return '<svg viewBox="0 0 24 24" aria-hidden="true">' + (ICONS[name] || ICONS.about) + '</svg>';
   }
 
   const PASSWORD_KEYS = ['密码', '密码库', '密码管理', '主密码', '账号', '自动填充', 'password', 'vault', 'passkey', '登录'];
@@ -279,67 +285,218 @@
     }
   }
 
+  // 设置页里当前选中的服务商（不一定是正在使用的那个），重新渲染时保持选中
+  let aiSelected = null;
+  const AI_ADD = '__add__';
+
   function buildAI(inner) {
     const list = ctx.aiProviders();
     const activeId = ctx.aiActiveProvider();
-    const active = list.find(function (p) { return p.id === activeId; }) || list[0];
-    const cfg = ctx.aiConfig(active.id);
+    if (!list.some(function (p) { return p.id === aiSelected; })) aiSelected = null;
+    if (!aiSelected) {
+      aiSelected = list.some(function (p) { return p.id === activeId; }) ? activeId : (list[0] ? list[0].id : AI_ADD);
+    }
+    const kinds = ctx.aiApiKinds();
+    const defaultKind = kinds.length ? kinds[0][0] : 'openai';
 
     const providerCard = card(inner, '服务商');
-    providerCard.appendChild(row('AI 服务商', '内置国产与海外服务商；API Key 只保存在本机', select(
-      list.map(function (p) { return [p.id, p.name + (p.configured ? ' ✓' : '')]; }),
-      active.id,
-      function (id) {
-        ctx.aiSetActive(id);
-        ctx.rerenderSettings();
-      }
-    )));
-    const providerStatus = el('span', 'sp-status');
-    providerStatus.textContent = cfg.apiKey ? '已配置' : '待配置 API Key';
-    if (cfg.apiKey) providerStatus.classList.add('success');
-    providerCard.appendChild(row('连接状态', active.region === 'global' ? '海外服务商，可能需要可用的网络环境' : active.region === 'custom' ? '自定义服务商' : '国产服务商', providerStatus));
+    providerCard.appendChild(row('AI 服务商', '在左侧列表中选择服务商，右侧填写 API Key 与模型；自定义服务商与内置服务商在同一个列表里管理', null));
+    const layout = el('div', 'sp-ai-layout');
+    const side = el('div', 'sp-ai-side');
+    const pane = el('div', 'sp-ai-pane');
+    layout.appendChild(side);
+    layout.appendChild(pane);
+    // 设置搜索只展示设置行：服务商列表与配置表单不进入搜索结果
+    const host = dataRow('sp-ai-host');
+    host.appendChild(layout);
+    providerCard.appendChild(host);
 
-    const conn = card(inner, '连接配置');
-    const key = textInput(cfg.apiKey, '粘贴 API Key', 'password');
-    const keyWrap = el('div', 'sp-row-control');
-    keyWrap.appendChild(key);
-    const eye = el('button', 'sp-link-btn', '显示');
-    eye.type = 'button';
-    eye.addEventListener('click', function () {
-      const visible = key.type === 'text';
-      key.type = visible ? 'password' : 'text';
-      eye.textContent = visible ? '显示' : '隐藏';
-    });
-    keyWrap.appendChild(eye);
-    conn.appendChild(row('API Key', '只保存在本机设置中，请求直接发送给所选服务商', keyWrap));
-    const baseUrl = textInput(cfg.baseUrl, active.hint || 'https://api.example.com/v1');
-    conn.appendChild(row('Base URL', active.kind === 'anthropic' ? 'Claude 使用 Messages 接口，填到 /v1' : active.kind === 'gemini' ? 'Gemini 填到 /v1beta' : 'OpenAI 兼容接口，通常填到 /v1', baseUrl));
-    const model = textInput(cfg.model, '模型 ID，例如 deepseek-chat');
-    conn.appendChild(row('模型', '填写服务商提供的模型 ID', model));
-    if (active.custom) {
-      conn.appendChild(row('API 格式', '添加自定义服务商时选择', el('span', 'sp-muted',
-        active.kind === 'anthropic' ? 'Anthropic Messages' : active.kind === 'gemini' ? 'Gemini GenerateContent' : 'OpenAI 兼容')));
+    function choose(id) {
+      aiSelected = id;
+      renderSide();
+      renderPane();
     }
-    const saveWrap = el('div', 'sp-row-control');
-    const save = button('保存', 'primary', function () {
-      ctx.aiSaveConfig(active.id, { apiKey: key.value.trim(), baseUrl: baseUrl.value.trim(), model: model.value.trim() });
-      ctx.toast('AI 配置已保存');
-      ctx.rerenderSettings();
-    });
-    const test = button('测试连接', null, function () {
-      ctx.aiSaveConfig(active.id, { apiKey: key.value.trim(), baseUrl: baseUrl.value.trim(), model: model.value.trim() });
-      providerStatus.textContent = '测试中…';
-      providerStatus.classList.remove('success', 'error');
-      ctx.aiTest().then(function (result) {
-        providerStatus.textContent = result.ok ? '连接成功' : (result.error || '连接失败');
-        providerStatus.classList.toggle('success', !!result.ok);
-        providerStatus.classList.toggle('error', !result.ok);
-        ctx.toast(result.ok ? 'AI 连接成功' : (result.error || '连接失败'));
+
+    function kindLabel(kind) {
+      const pair = kinds.find(function (k) { return k[0] === kind; });
+      return pair ? pair[1] : 'OpenAI 兼容（Chat Completions）';
+    }
+
+    function mark(text, style) {
+      const badge = el('span', 'sp-ai-mark');
+      badge.textContent = text;
+      if (style) badge.style.background = 'linear-gradient(135deg, ' + style.from + ', ' + style.to + ')';
+      return badge;
+    }
+
+    function item(p) {
+      const style = ctx.aiProviderMark(p.id) || {};
+      const node = el('button', 'sp-ai-item' + (p.id === aiSelected ? ' active' : ''));
+      node.type = 'button';
+      node.setAttribute('role', 'option');
+      node.setAttribute('aria-selected', p.id === aiSelected ? 'true' : 'false');
+      node.appendChild(mark(style.text || 'AI', style));
+      const info = el('span', 'sp-ai-item-info');
+      info.appendChild(el('span', 'sp-ai-item-name', p.name));
+      info.appendChild(el('span', 'sp-ai-item-sub', p.custom ? kindLabel(p.kind) :
+        (p.region === 'global' ? '海外服务商' : '国产服务商')));
+      node.appendChild(info);
+      if (p.id === activeId) node.appendChild(el('span', 'sp-ai-item-state current', '使用中'));
+      else if (p.configured) node.appendChild(el('span', 'sp-ai-item-state', '已配置'));
+      node.addEventListener('click', function () { if (aiSelected !== p.id) choose(p.id); });
+      return node;
+    }
+
+    function renderSide() {
+      side.innerHTML = '';
+      const builtin = list.filter(function (p) { return !p.custom; });
+      const customs = list.filter(function (p) { return p.custom; });
+      side.appendChild(el('div', 'sp-ai-group', '内置服务商'));
+      builtin.forEach(function (p) { side.appendChild(item(p)); });
+      side.appendChild(el('div', 'sp-ai-group', '自定义服务商'));
+      customs.forEach(function (p) { side.appendChild(item(p)); });
+      const add = el('button', 'sp-ai-item sp-ai-add' + (aiSelected === AI_ADD ? ' active' : ''));
+      add.type = 'button';
+      add.appendChild(mark('＋'));
+      const info = el('span', 'sp-ai-item-info');
+      info.appendChild(el('span', 'sp-ai-item-name', '添加自定义服务商'));
+      info.appendChild(el('span', 'sp-ai-item-sub', '中转网关、私有部署或兼容接口'));
+      add.appendChild(info);
+      add.addEventListener('click', function () { if (aiSelected !== AI_ADD) choose(AI_ADD); });
+      side.appendChild(add);
+    }
+
+    function keyField(value) {
+      const key = textInput(value, '粘贴 API Key', 'password');
+      const wrap = el('div', 'sp-row-control');
+      wrap.appendChild(key);
+      const eye = el('button', 'sp-link-btn', '显示');
+      eye.type = 'button';
+      eye.addEventListener('click', function () {
+        const visible = key.type === 'text';
+        key.type = visible ? 'password' : 'text';
+        eye.textContent = visible ? '显示' : '隐藏';
       });
-    });
-    saveWrap.appendChild(save);
-    saveWrap.appendChild(test);
-    conn.appendChild(row('保存并测试', '保存后会发送一条最小请求验证密钥与地址', saveWrap));
+      wrap.appendChild(eye);
+      return { key: key, wrap: wrap };
+    }
+
+    function addPane() {
+      const box = card(pane, '添加自定义服务商');
+      const name = textInput('', '例如 My Gateway');
+      const kind = select(kinds, defaultKind, null);
+      const base = textInput('', 'https://example.com/v1');
+      const model = textInput('', '模型 ID');
+      const key = textInput('', 'API Key', 'password');
+      box.appendChild(row('名称', '显示在服务商列表中', name));
+      box.appendChild(row('API 格式', '大多数中转服务使用 OpenAI 兼容（Chat Completions）格式', kind));
+      box.appendChild(row('Base URL', '接口根地址，Aurora 会拼接对应路径；只接受 http(s) 地址', base));
+      box.appendChild(row('模型', '服务商提供的模型 ID，也可以添加后再填', model));
+      box.appendChild(row('API Key', '只保存在本机设置中', key));
+      box.appendChild(row('添加', '添加后出现在左侧列表中，可随时设为当前服务商', button('添加', 'primary', function () {
+        if (!name.value.trim()) { ctx.toast('请填写名称'); return; }
+        if (!base.value.trim()) { ctx.toast('请填写 Base URL'); return; }
+        const id = ctx.aiAddCustom({
+          name: name.value.trim(),
+          kind: kind.value,
+          baseUrl: base.value.trim(),
+          model: model.value.trim(),
+          apiKey: key.value.trim()
+        });
+        if (!id) { ctx.toast('Base URL 需为 http(s) 地址，且不能带账号密码'); return; }
+        aiSelected = id;
+        ctx.toast('已添加自定义服务商');
+        ctx.rerenderSettings();
+      })));
+    }
+
+    function configPane(p) {
+      const cfg = ctx.aiConfig(p.id);
+      const box = card(pane, p.name);
+      const secret = keyField(cfg.apiKey);
+      box.appendChild(row('API Key', '只保存在本机设置中，请求直接发送给所选服务商', secret.wrap));
+      const base = textInput(cfg.baseUrl, p.hint || 'https://api.example.com/v1');
+      box.appendChild(row('Base URL', p.kind === 'anthropic' ? 'Claude 使用 Messages 接口，填到 /v1' :
+        p.kind === 'gemini' ? 'Gemini 填到 /v1beta' :
+        p.kind === 'openai-responses' ? 'OpenAI Responses 接口，填到 /v1' :
+        'OpenAI 兼容接口，通常填到 /v1', base));
+      const model = textInput(cfg.model, '模型 ID，例如 deepseek-chat');
+      box.appendChild(row('模型', '填写服务商提供的模型 ID', model));
+      const name = textInput(p.name, '显示名称');
+      const kind = select(kinds, p.kind, null);
+      if (p.custom) {
+        box.appendChild(row('名称', '显示在服务商列表中的名称', name));
+        box.appendChild(row('API 格式', '决定请求体与响应的解析方式', kind));
+      }
+
+      const status = el('span', 'sp-status');
+      status.textContent = p.id === activeId ? '当前使用' : p.configured ? '已配置，未启用' : '待配置 API Key';
+      if (p.id === activeId || p.configured) status.classList.add('success');
+      box.appendChild(row('状态', p.region === 'global' ? '海外服务商，可能需要可用的网络环境' :
+        p.region === 'custom' ? '自定义服务商' : '国产服务商', status));
+
+      const persist = function () {
+        const baseUrl = base.value.trim();
+        if (baseUrl && !/^https?:\/\//i.test(baseUrl)) {
+          ctx.toast('Base URL 需以 http:// 或 https:// 开头');
+          return false;
+        }
+        if (p.custom && !ctx.aiUpdateCustom(p.id, {
+          name: name.value, kind: kind.value, baseUrl: baseUrl, model: model.value.trim()
+        })) {
+          ctx.toast('Base URL 需为 http(s) 地址，且不能带账号密码');
+          return false;
+        }
+        ctx.aiSaveConfig(p.id, { apiKey: secret.key.value.trim(), baseUrl: baseUrl, model: model.value.trim() });
+        return true;
+      };
+
+      const actions = el('div', 'sp-row-control');
+      actions.appendChild(button('保存', 'primary', function () {
+        if (!persist()) return;
+        ctx.toast('AI 配置已保存');
+        ctx.rerenderSettings();
+      }));
+      actions.appendChild(button('测试连接', null, function () {
+        if (!persist()) return;
+        status.textContent = '测试中…';
+        status.classList.remove('success', 'error');
+        ctx.aiTest(p.id).then(function (result) {
+          status.textContent = result.ok ? '连接成功' : (result.error || '连接失败');
+          status.classList.toggle('success', !!result.ok);
+          status.classList.toggle('error', !result.ok);
+          ctx.toast(result.ok ? 'AI 连接成功' : (result.error || '连接失败'));
+        });
+      }));
+      box.appendChild(row('连接', '保存后发送一条最小请求，验证这一项的密钥与地址', actions));
+
+      if (p.id !== activeId) {
+        box.appendChild(row('设为当前服务商', 'AI 助手与界面翻译都使用当前服务商', button('设为当前', 'primary', function () {
+          if (!persist()) return;
+          ctx.aiSetActive(p.id);
+          ctx.toast('已切换为 ' + p.name);
+          ctx.rerenderSettings();
+        })));
+      }
+      if (p.custom) {
+        box.appendChild(row('移除服务商', '删除后其 API Key 一并清除', button('移除', 'danger', function () {
+          ctx.aiRemoveCustom(p.id);
+          aiSelected = null;
+          ctx.toast('已移除 ' + p.name);
+          ctx.rerenderSettings();
+        })));
+      }
+    }
+
+    function renderPane() {
+      pane.innerHTML = '';
+      if (aiSelected === AI_ADD) { addPane(); return; }
+      const target = list.find(function (x) { return x.id === aiSelected; });
+      if (target) configPane(target);
+    }
+
+    renderSide();
+    renderPane();
 
     const translateCard = card(inner, '界面翻译');
     translateCard.appendChild(row('默认翻译方式', '翻译条与「翻译页面」使用的方式', select([
@@ -357,57 +514,8 @@
     transWrap.appendChild(button('还原', null, function () { ctx.aiRestoreTranslation(); }));
     translateCard.appendChild(row('翻译当前界面', '由当前配置的 AI 服务商完成翻译', transWrap));
 
-    const customCard = card(inner, '自定义服务商');
-    const customs = list.filter(function (p) { return p.custom; });
-    customs.forEach(function (p) {
-      const line = dataRow('sp-item-row');
-      const info = el('div', 'sp-item-info');
-      info.appendChild(el('div', 'sp-item-name', p.name));
-      info.appendChild(el('div', 'sp-item-sub', p.baseUrl || '未填写 Base URL'));
-      line.appendChild(info);
-      const remove = el('button', 'sp-link-btn danger', '移除');
-      remove.type = 'button';
-      remove.addEventListener('click', function () {
-        ctx.aiRemoveCustom(p.id);
-        ctx.toast('已移除 ' + p.name);
-        ctx.rerenderSettings();
-      });
-      line.appendChild(remove);
-      customCard.appendChild(line);
-    });
-    if (!customs.length) {
-      customCard.appendChild(row('暂无自定义服务商', '可以在下方添加中转网关、私有部署或兼容接口', null));
-    }
-    const addName = textInput('', '例如 My Gateway');
-    const addKind = select([['openai', 'OpenAI 兼容'], ['anthropic', 'Anthropic'], ['gemini', 'Gemini']], 'openai', null);
-    const addBase = textInput('', 'https://example.com/v1');
-    const addModel = textInput('', '模型 ID');
-    const addKey = textInput('', 'API Key', 'password');
-    customCard.appendChild(row('名称', '显示在服务商列表中', addName));
-    customCard.appendChild(row('API 格式', '大多数中转服务使用 OpenAI 兼容格式', addKind));
-    customCard.appendChild(row('Base URL', '接口根地址，Aurora 会拼接对应路径', addBase));
-    customCard.appendChild(row('模型', '', addModel));
-    customCard.appendChild(row('API Key', '', addKey));
-    customCard.appendChild(row('添加服务商', '添加后可立即切换并测试连接', button('添加', 'primary', function () {
-      if (!addName.value.trim()) { ctx.toast('请填写名称'); return; }
-      if (!addBase.value.trim()) { ctx.toast('请填写 Base URL'); return; }
-      if (!addModel.value.trim()) { ctx.toast('请填写模型'); return; }
-      const id = ctx.aiAddCustom({
-        name: addName.value.trim(),
-        kind: addKind.value,
-        baseUrl: addBase.value.trim(),
-        model: addModel.value.trim(),
-        apiKey: addKey.value.trim()
-      });
-      if (id) {
-        ctx.aiSetActive(id);
-        ctx.toast('已添加自定义服务商');
-        ctx.rerenderSettings();
-      }
-    })));
-
     const openPanel = card(inner);
-    openPanel.appendChild(row('AI 助手面板', '在右侧打开聊天、页面理解与翻译', button('打开', null, function () {
+    openPanel.appendChild(row('AI 助手面板', '浮窗助手：可以拖到窗口左侧或右侧、调整大小，提供聊天、页面理解与翻译', button('打开', null, function () {
       ctx.aiOpenPanel();
     })));
     note(inner, 'API Key 只保存在本机设置中；若服务商不允许浏览器直连（CORS），请使用支持跨域的中转网关。');
@@ -509,63 +617,32 @@
 
   function buildPermissions(inner) {
     const box = card(inner, '网站权限');
-    box.appendChild(row('管理网站权限', '按站点控制位置、摄像头、麦克风与通知；点击状态切换 询问 / 允许 / 阻止', null));
-    const toolbar = el('div', 'sp-toolbar');
-    const search = textInput('', '搜索网站');
-    search.type = 'search';
-    search.className = 'txt sp-toolbar-search';
-    const addCurrent = button('添加当前网站', null, function () {
-      const origin = ctx.currentSiteOrigin();
-      if (!origin) { ctx.toast('当前标签不是 http(s) 页面'); return; }
-      const key = ctx.addSitePermission(origin);
-      if (key) {
-        search.value = '';
-        render();
-        ctx.toast('已添加 ' + key);
-      }
-    });
-    toolbar.appendChild(search);
-    toolbar.appendChild(addCurrent);
-    box.appendChild(toolbar);
-
-    const addRow = el('div', 'sp-add-row');
-    const input = textInput('', 'example.com');
-    const add = button('添加', 'primary', function () {
-      if (!input.value.trim()) { ctx.toast('请输入网站地址'); return; }
-      const key = ctx.addSitePermission(input.value);
-      if (!key) { ctx.toast('请输入有效的 http(s) 网站'); return; }
-      input.value = '';
-      render();
-      ctx.toast('已添加 ' + key);
-    });
-    input.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); add.click(); } });
-    addRow.appendChild(input);
-    addRow.appendChild(add);
-    box.appendChild(addRow);
-
-    const list = el('div', 'sp-list');
+    box.appendChild(row('管理网站权限', '访问过的网站会自动出现在下方，默认全部为「询问」；点击状态可改为 允许 / 阻止', null));
+    const list = el('div', 'sp-list sp-perm-list');
     box.appendChild(list);
 
     function render() {
       list.innerHTML = '';
-      const query = search.value.trim().toLowerCase();
       const map = ctx.getSitePermissions();
-      const origins = Object.keys(map).sort().filter(function (origin) {
-        return !query || origin.toLowerCase().indexOf(query) >= 0;
+      // 最近访问的排在前面
+      const origins = Object.keys(map).sort(function (a, b) {
+        return (map[b].time || 0) - (map[a].time || 0);
       });
       if (!origins.length) {
-        empty(list, query ? '没有匹配的网站' : '还没有保存的网站权限。打开网站后点击「添加当前网站」。');
+        empty(list, '还没有访问记录。打开网站后会自动出现在这里。');
         return;
       }
       origins.forEach(function (origin) {
+        const entry = map[origin] || {};
+        const visits = Number(entry.visits) || 0;
         const line = dataRow('sp-item-row sp-perm-row');
         const info = el('div', 'sp-item-info');
         info.appendChild(el('div', 'sp-item-name', ctx.hostOf(origin)));
-        info.appendChild(el('div', 'sp-item-sub', origin));
+        info.appendChild(el('div', 'sp-item-sub', origin + (visits > 1 ? ' · 访问 ' + visits + ' 次' : '')));
         line.appendChild(info);
         const chips = el('div', 'sp-perm-chips');
         PERMISSION_ROWS.forEach(function (pair) {
-          const state = (map[origin] && map[origin][pair[0]]) || 'ask';
+          const state = entry[pair[0]] || 'ask';
           const chip = el('button', 'sp-perm-chip state-' + state);
           chip.type = 'button';
           chip.title = pair[1] + '：' + PERMISSION_STATES[state];
@@ -591,9 +668,8 @@
         list.appendChild(line);
       });
     }
-    search.addEventListener('input', render);
     render();
-    note(inner, '权限策略保存在本机。自研内核页面当前不会请求摄像头或麦克风；权限桥接接入后这些设置会直接生效。');
+    note(inner, '页面申请位置、摄像头、麦克风或通知时，会先在地址栏锁图标附近弹出询问。点击锁图标可以查看当前连接是安全的 HTTPS 还是不加密的 HTTP，并快速修改这个网站的权限。');
   }
 
   function buildPerformance(inner) {
@@ -889,6 +965,12 @@
   }
 
   function buildHomepage(inner) {
+    const startup = card(inner, '启动');
+    startup.appendChild(row('启动时恢复上次的标签页', '关闭时每次启动都打开起始页；开启后恢复上次关闭时打开的标签页', toggle(!!ctx.restoreTabs(), function (on) {
+      ctx.setRestoreTabs(on);
+      ctx.toast(on ? '启动时将恢复上次的标签页' : '启动时将打开起始页');
+    })));
+
     const shortcuts = card(inner, '快捷方式');
     const title = shortcuts.querySelector('.sp-card-title');
     const list = ctx.getShortcuts();
@@ -1084,7 +1166,7 @@
     { key: 'downloads', label: '下载内容', desc: '下载记录、保存位置与下载行为', icon: 'downloads', keys: ['下载', '文件', '保存位置', '目录'], build: buildDownloads },
     { key: 'bookmarks', label: '书签', desc: '书签栏显示方式与已保存的页面', icon: 'bookmarks', keys: ['书签', '收藏', '书签栏'], build: buildBookmarks },
     { key: 'history', label: '历史记录', desc: '按时间查看、搜索和清理浏览记录', icon: 'history', keys: ['历史', '记录', '浏览记录'], build: buildHistory },
-    { key: 'homepage', label: '起始页', desc: '快捷方式、天气定位与服务卡片', icon: 'homepage', keys: ['起始页', '快捷方式', '天气', '城市', '服务'], build: buildHomepage },
+    { key: 'homepage', label: '起始页', desc: '快捷方式、天气定位、服务卡片与启动行为', icon: 'homepage', keys: ['起始页', '快捷方式', '天气', '城市', '服务', '启动', '恢复', '标签页'], build: buildHomepage },
     { key: 'toolbar', label: '地址栏图标', desc: '自定义地址栏右侧显示的按钮', icon: 'toolbar', keys: ['图标', '地址栏', '工具栏', '按钮'], build: buildToolbar },
     { key: 'accessibility', label: '无障碍', desc: '减少动画、增强对比度与语言提示', icon: 'accessibility', keys: ['无障碍', '动画', '对比度', '翻译', '语言', '可读性'], build: buildAccessibility },
     { key: 'advanced', label: '高级', desc: '页面宽度、开发者工具与内核演示', icon: 'advanced', keys: ['高级', '页面宽度', '开发者工具', '内核'], build: buildAdvanced },
@@ -1127,7 +1209,7 @@
 
     const sidebar = el('aside', 'sp-sidebar');
     const brand = el('div', 'sp-brand');
-    brand.appendChild(icon('appearance'));
+    brand.appendChild(icon('settings'));
     brand.appendChild(el('span', 'sp-brand-title', '设置'));
     sidebar.appendChild(brand);
 
@@ -1318,6 +1400,7 @@
     show: show,
     hide: hide,
     section: currentSection,
+    iconMarkup: iconMarkup,
     sections: SECTIONS.map(function (s) { return { key: s.key, label: s.label }; })
   };
 })(window);

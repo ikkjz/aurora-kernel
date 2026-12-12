@@ -23,7 +23,21 @@ public partial class MainWindow : Window
     private CoreWebView2Environment? environment;
     private BrowserTab? activeTab;
     private bool restoringSession;
+    /// <summary>设置项：启动时是否恢复上次的标签页（由页面上报，持久化到会话文件）。</summary>
+    private bool restoreTabs;
     private int navigationGeneration;
+
+    private static readonly System.Windows.Media.SolidColorBrush SecureIconBrush =
+        new(System.Windows.Media.Color.FromRgb(0x2A, 0x8A, 0x4B));
+    private static readonly System.Windows.Media.SolidColorBrush InsecureIconBrush =
+        new(System.Windows.Media.Color.FromRgb(0xB4, 0x6A, 0x00));
+    private static readonly System.Windows.Media.SolidColorBrush MutedIconBrush =
+        new(System.Windows.Media.Color.FromRgb(0x7C, 0x85, 0x94));
+
+    private static readonly (string Key, string Label)[] PermissionLabels =
+    [
+        ("camera", "摄像头"), ("microphone", "麦克风"), ("geolocation", "定位"), ("notifications", "通知")
+    ];
 
     /// <summary>
     /// 后台标签休眠预算：只保留活动标签与最近使用的若干标签为活动状态，其余挂起以回收内存。
@@ -96,21 +110,27 @@ public partial class MainWindow : Window
             var snapshot = initialSession;
             if (snapshot is not null)
             {
+                // 主题与窗口位置始终恢复；标签页只在用户打开「启动时恢复上次的标签页」后恢复，
+                // 默认冷启动只显示起始页（需求：一打开看到的就是起始页）。
                 ThemeManager.Apply(snapshot.DarkMode);
                 UpdateThemeMenuItem();
-                BrowserTab? restoredActive = null;
-                for (var i = 0; i < snapshot.Urls.Count && i < 50; i++)
+                restoreTabs = snapshot.RestoreTabs;
+                if (snapshot.RestoreTabs)
                 {
-                    var uri = UrlResolver.Resolve(snapshot.Urls[i]);
-                    if (uri is null)
-                        continue;
-                    var isActive = i == snapshot.ActiveIndex;
-                    await CreateTabAsync(uri, isActive);
-                    if (isActive)
-                        restoredActive = tabs[^1];
+                    BrowserTab? restoredActive = null;
+                    for (var i = 0; i < snapshot.Urls.Count && i < 50; i++)
+                    {
+                        var uri = UrlResolver.Resolve(snapshot.Urls[i]);
+                        if (uri is null)
+                            continue;
+                        var isActive = i == snapshot.ActiveIndex;
+                        await CreateTabAsync(uri, isActive);
+                        if (isActive)
+                            restoredActive = tabs[^1];
+                    }
+                    if (restoredActive is null && tabs.Count > 0)
+                        ActivateTab(tabs[Math.Clamp(snapshot.ActiveIndex, 0, tabs.Count - 1)]);
                 }
-                if (restoredActive is null && tabs.Count > 0)
-                    ActivateTab(tabs[Math.Clamp(snapshot.ActiveIndex, 0, tabs.Count - 1)]);
             }
             restoringSession = false;
             if (tabs.Count == 0)
@@ -332,11 +352,7 @@ public partial class MainWindow : Window
         ForwardButton.IsEnabled = activeTab.CanGoForward;
         if (!AddressBox.IsKeyboardFocusWithin)
             AddressBox.Text = activeTab.DisplayUrl;
-        var secure = activeTab.DisplayUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
-        SecurityIcon.Text = secure ? "\uE72E" : "\uE774";
-        SecurityIcon.Foreground = secure
-            ? new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x2A, 0x8A, 0x4B))
-            : new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x7C, 0x85, 0x94));
+        UpdateSecurityIndicator(activeTab);
         Title = string.IsNullOrWhiteSpace(activeTab.Title) ? "Aurora" : activeTab.Title + " - Aurora";
         ProgressTrack.Visibility = activeTab.Progress > 0.001 && activeTab.Progress < 0.999
             ? Visibility.Visible
@@ -347,8 +363,237 @@ public partial class MainWindow : Window
 
     internal void NavigateFromOmnibox(string input) => _ = NavigateFromOmniboxAsync(input);
 
+    /// <summary>地址栏左侧的安全图标：HTTPS 绿锁 / HTTP 琥珀开锁 / 内置页面灰图标。</summary>
+    private void UpdateSecurityIndicator(BrowserTab? tab)
+    {
+        var url = tab?.DisplayUrl ?? "";
+        if (tab is { IsSettingsPage: true })
+        {
+            SecurityIcon.Text = "\uE713";
+            SecurityIcon.Foreground = MutedIconBrush;
+            SecurityButton.ToolTip = "Aurora 设置页（本地页面，不经过网络）";
+            return;
+        }
+        if (string.IsNullOrEmpty(url))
+        {
+            SecurityIcon.Text = "\uE774";
+            SecurityIcon.Foreground = MutedIconBrush;
+            SecurityButton.ToolTip = "Aurora 起始页（本地页面，不经过网络）";
+            return;
+        }
+        if (url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            SecurityIcon.Text = "\uE72E";
+            SecurityIcon.Foreground = SecureIconBrush;
+            SecurityButton.ToolTip = "连接安全（HTTPS，已加密）· 点击查看详情";
+            return;
+        }
+        if (url.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+        {
+            SecurityIcon.Text = "\uE785";
+            SecurityIcon.Foreground = InsecureIconBrush;
+            SecurityButton.ToolTip = "连接不安全（HTTP，未加密）· 点击查看详情";
+            return;
+        }
+        SecurityIcon.Text = "\uE774";
+        SecurityIcon.Foreground = MutedIconBrush;
+        SecurityButton.ToolTip = "此页面没有连接信息";
+    }
+
+    /// <summary>点锁图标：展示当前连接是 HTTPS 还是 HTTP，以及该站点已记录的权限。</summary>
+    private async void Security_Click(object sender, RoutedEventArgs e)
+    {
+        if (PageInfoPopup.IsOpen)
+        {
+            PageInfoPopup.IsOpen = false;
+            return;
+        }
+        await ShowPageInfoAsync();
+    }
+
+    private async Task ShowPageInfoAsync()
+    {
+        var tab = activeTab;
+        if (tab is null)
+        {
+            PageInfoTitle.Text = "没有打开的页面";
+            PageInfoTitle.Foreground = MutedIconBrush;
+            PageInfoOrigin.Text = "";
+            PageInfoPerms.Text = "";
+            PageInfoPermissionsButton.Visibility = Visibility.Collapsed;
+            PageInfoPopup.IsOpen = true;
+            return;
+        }
+        var display = tab.DisplayUrl;
+        if (tab.IsSettingsPage)
+        {
+            PageInfoTitle.Text = "Aurora 设置页";
+            PageInfoTitle.Foreground = MutedIconBrush;
+            PageInfoOrigin.Text = display;
+            PageInfoPerms.Text = "设置页由浏览器本地渲染，不经过网络。";
+            PageInfoPermissionsButton.Visibility = Visibility.Visible;
+            PageInfoPopup.IsOpen = true;
+            return;
+        }
+        if (string.IsNullOrEmpty(display))
+        {
+            PageInfoTitle.Text = "Aurora 起始页";
+            PageInfoTitle.Foreground = MutedIconBrush;
+            PageInfoOrigin.Text = "本地页面";
+            PageInfoPerms.Text = "起始页由浏览器本地渲染，不经过网络。";
+            PageInfoPermissionsButton.Visibility = Visibility.Visible;
+            PageInfoPopup.IsOpen = true;
+            return;
+        }
+        if (!Uri.TryCreate(display, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https"))
+        {
+            PageInfoTitle.Text = "页面信息";
+            PageInfoTitle.Foreground = MutedIconBrush;
+            PageInfoOrigin.Text = display;
+            PageInfoPerms.Text = "";
+            PageInfoPermissionsButton.Visibility = Visibility.Visible;
+            PageInfoPopup.IsOpen = true;
+            return;
+        }
+        var https = uri.Scheme == Uri.UriSchemeHttps;
+        PageInfoTitle.Text = https ? "连接安全" : "连接不安全";
+        PageInfoTitle.Foreground = https ? SecureIconBrush : InsecureIconBrush;
+        PageInfoOrigin.Text = uri.GetLeftPart(UriPartial.Authority);
+        PageInfoPerms.Text = https
+            ? "你与此网站之间传输的数据已加密（HTTPS）。"
+            : "此网站使用未加密的 HTTP 连接，网络中的其他人可能查看或篡改传输内容。内网设备通常只提供 HTTP。";
+        PageInfoPermissionsButton.Visibility = Visibility.Visible;
+        PageInfoPopup.IsOpen = true;
+        var summary = await ReadSitePermissionSummaryAsync(tab, uri.GetLeftPart(UriPartial.Authority));
+        if (!string.IsNullOrEmpty(summary) && PageInfoPopup.IsOpen)
+            PageInfoPerms.Text = PageInfoPerms.Text + "\n" + summary;
+    }
+
+    /// <summary>从页面 localStorage 读取该站点的权限记录，拼成“权限：摄像头：已允许 · 定位：询问”。</summary>
+    private static async Task<string> ReadSitePermissionSummaryAsync(BrowserTab tab, string origin)
+    {
+        if (tab.WebView.CoreWebView2 is not { } core)
+            return "";
+        try
+        {
+            var script =
+                "(function(){try{var s=JSON.parse(localStorage.getItem('aurora3.settings')||'{}');" +
+                "var m=(s&&s.sitePermissions)||{};return JSON.stringify(m[" +
+                System.Text.Json.JsonSerializer.Serialize(origin) + "]||{});}catch(e){return '{}';}})()";
+            var raw = await core.ExecuteScriptAsync(script);
+            var json = System.Text.Json.JsonSerializer.Deserialize<string>(raw) ?? "{}";
+            using var document = System.Text.Json.JsonDocument.Parse(json);
+            var root = document.RootElement;
+            if (root.ValueKind != System.Text.Json.JsonValueKind.Object)
+                return "";
+            var parts = new List<string>();
+            foreach (var (key, label) in PermissionLabels)
+            {
+                if (!root.TryGetProperty(key, out var value)
+                    || value.ValueKind != System.Text.Json.JsonValueKind.String)
+                    continue;
+                parts.Add(label + "：" + (value.GetString() switch
+                {
+                    "allow" => "已允许",
+                    "block" => "已阻止",
+                    _ => "询问"
+                }));
+            }
+            return parts.Count == 0 ? "" : "权限：" + string.Join(" · ", parts);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException
+            or System.Text.Json.JsonException)
+        {
+            return "";
+        }
+    }
+
+    private void PageInfoPermissions_Click(object sender, RoutedEventArgs e)
+    {
+        PageInfoPopup.IsOpen = false;
+        _ = OpenSettingsAsync(new Uri("aurora://settings/permissions"));
+    }
+
+    /// <summary>
+    /// 打开内置设置页：已有设置标签就切过去并定位分类；当前标签本身就是内置页面时原地加载；
+    /// 否则新开一个标签——绝不把当前网页标签替换掉。
+    /// </summary>
+    internal async Task OpenSettingsAsync(Uri uri)
+    {
+        var canonical = UrlResolver.NormalizeShellPage(uri);
+        var target = canonical is null ? uri : new Uri(canonical);
+        var existing = tabs.FirstOrDefault(tab => tab.IsSettingsPage);
+        if (existing is not null)
+        {
+            if (!ReferenceEquals(existing, activeTab))
+                ActivateTab(existing);
+            if (!string.Equals(existing.ShellPageUrl, canonical, StringComparison.OrdinalIgnoreCase))
+                existing.Navigate(target);
+            FocusContent();
+            return;
+        }
+        if (activeTab is { Kind: AuroraPageKind.Start } shellTab)
+        {
+            shellTab.Navigate(target);
+            FocusContent();
+            return;
+        }
+        try
+        {
+            await CreateTabAsync(target);
+        }
+        catch (Exception ex)
+        {
+            ShowToast("无法打开设置页：" + ex.Message);
+            return;
+        }
+        FocusContent();
+    }
+
+    /// <summary>打开起始页：当前是内置页面就在原地返回，否则新开标签，不替换正在看的网页。</summary>
+    private async Task OpenStartPageAsync()
+    {
+        var start = new Uri("aurora://start/");
+        if (activeTab is { Kind: AuroraPageKind.Start } shellTab)
+        {
+            shellTab.Navigate(start);
+        }
+        else
+        {
+            try
+            {
+                await CreateTabAsync(start);
+            }
+            catch (Exception ex)
+            {
+                ShowToast("无法打开起始页：" + ex.Message);
+                return;
+            }
+        }
+        FocusContent();
+    }
+
+    /// <summary>页面上报「启动时恢复上次的标签页」开关，外壳负责持久化，下次启动生效。</summary>
+    internal void SetRestoreTabs(bool restore)
+    {
+        if (restoreTabs == restore)
+            return;
+        restoreTabs = restore;
+        ScheduleSessionSave();
+    }
+
     private async Task NavigateFromOmniboxAsync(string input)
     {
+        // aurora://settings… 是内置页面，交给 OpenSettingsAsync 处理：
+        // 否则会被当成普通网址走“替换当前标签”的分支，页面显示设置、地址栏还留着上一个网站。
+        if (UrlResolver.TryGetShellPageUrl(input, out var shellUri))
+        {
+            if (shellUri.Host.Equals("settings", StringComparison.OrdinalIgnoreCase))
+                await OpenSettingsAsync(shellUri);
+            else
+                await OpenStartPageAsync();
+            return;
+        }
         var generation = ++navigationGeneration;
         var uri = UrlResolver.Resolve(input);
         if (uri is null)
@@ -373,7 +618,8 @@ public partial class MainWindow : Window
                 return;
             }
             ActivateTab(created);
-            if (previous is not null && tabs.Contains(previous))
+            // 起始页会被新页面“接管”；设置页是用户显式打开的内置页，离开时应保留在标签栏里。
+            if (previous is not null && tabs.Contains(previous) && !previous.IsSettingsPage)
                 CloseTab(previous);
             FocusContent();
             return;
@@ -463,6 +709,7 @@ public partial class MainWindow : Window
                 Height = bounds.Height,
                 Maximized = WindowState == WindowState.Maximized,
                 DarkMode = ThemeManager.IsDark,
+                RestoreTabs = restoreTabs,
                 PlacementVersion = 1
             });
         }
@@ -597,7 +844,7 @@ public partial class MainWindow : Window
     private void Back_Click(object sender, RoutedEventArgs e) => activeTab?.GoBack();
     private void Forward_Click(object sender, RoutedEventArgs e) => activeTab?.GoForward();
     private void Reload_Click(object sender, RoutedEventArgs e) => activeTab?.Reload();
-    private void Home_Click(object sender, RoutedEventArgs e) => NavigateFromOmnibox("aurora://start/");
+    private void Home_Click(object sender, RoutedEventArgs e) => _ = OpenStartPageAsync();
 
     private async void Kernel_Click(object sender, RoutedEventArgs e)
     {
@@ -613,15 +860,15 @@ public partial class MainWindow : Window
             "window.AuroraAI && window.AuroraAI.toggle();");
     }
 
-    /// <summary>打开内置设置页；起始页原地加载，其他页面新建标签，避免关闭当前网页。</summary>
+    /// <summary>打开内置设置页：已经在设置页就只聚焦；否则复用/新建标签，绝不关闭当前网页。</summary>
     private void Settings_Click(object sender, RoutedEventArgs e)
     {
-        var uri = new Uri("aurora://settings");
-        if (activeTab is { IsStartPage: true } tab)
-            tab.Navigate(uri);
-        else
-            _ = CreateTabAsync(uri);
-        FocusContent();
+        if (activeTab is { IsSettingsPage: true })
+        {
+            FocusContent();
+            return;
+        }
+        _ = OpenSettingsAsync(new Uri("aurora://settings"));
     }
 
     private void Downloads_Click(object sender, RoutedEventArgs e)

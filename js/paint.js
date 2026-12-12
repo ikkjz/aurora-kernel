@@ -664,13 +664,30 @@
 
   function paintTextFragment(ctx, frag, offX, offY, band) {
     if (!frag.text) return;
-    if (band && (frag.y + offY + frag.style.fontSize < band.top || frag.y + offY > band.bottom)) return;
     const style = frag.style;
+    const fontSize = style.fontSize || 16;
+    const ty = frag.y + offY;
+    // 字形包围盒：基线以上留 ascent、以下留 descent。分带裁剪必须按字形盒判断——
+    // 只看基线会把「基线刚落到下一带、字形上半截还在本带」的行整行丢掉，
+    // 屏幕上就是一行文字被横着切掉一半。
+    const glyphTop = ty - fontSize * 1.35;
+    const glyphBottom = ty + fontSize * 0.45;
+    if (band && (glyphBottom < band.top || glyphTop > band.bottom)) return;
+    // 正好跨在带边界上的行：按溢出量临时放宽裁剪区，让整行完整落进画布；
+    // 背景与边框仍严格裁在带内。相邻带各画一遍同一行，接缝处像素一致。
+    const bleed = band
+      ? Math.max(0, band.top - glyphTop) + Math.max(0, glyphBottom - band.bottom)
+      : 0;
+    if (bleed > 0) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(-1e6, band.top - bleed, 2e6, (band.bottom - band.top) + bleed * 2);
+      ctx.clip();
+    }
     ctx.font = fontString(style);
     ctx.fillStyle = style.color;
     ctx.textBaseline = 'alphabetic';
     const tx = frag.x + offX;
-    const ty = frag.y + offY;
 
     if (style.letterSpacing) {
       // 按字素簇逐个绘制，避免把 emoji/组合字符拆成半个代理对
@@ -706,6 +723,7 @@
         ctx.stroke();
       }
     }
+    if (bleed > 0) ctx.restore();
   }
 
   function paintInlineDecorations(ctx, line, offX, offY, band) {
@@ -1066,7 +1084,7 @@
             if (!ln.fragments) continue;
             for (let fi = 0; fi < ln.fragments.length; fi++) {
               const frag = ln.fragments[fi];
-              if (frag.kind === 'text' && !frag.isSpace) paintTextFragment(ctx, frag, offX, offY);
+              if (frag.kind === 'text' && !frag.isSpace) paintTextFragment(ctx, frag, offX, offY, engine._paintBand);
             }
           }
           break;

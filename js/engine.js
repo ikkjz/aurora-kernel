@@ -4,6 +4,22 @@
 
   function clamp(v, min, max) { return Math.min(max, Math.max(min, v)); }
 
+  // 页面脚本可以向宿主申请的站点权限
+  const SITE_PERMISSION_KINDS = new Set(['geolocation', 'camera', 'microphone', 'notifications']);
+
+  /**
+   * 不带协议的地址补默认协议：IPv4 / IPv6 字面量与 localhost（路由器、NAS 等内网设备）
+   * 基本只提供 HTTP，补 https 会让它们直接打不开；域名仍默认 HTTPS。
+   */
+  function defaultSchemeForHost(host) {
+    const name = String(host || '').toLowerCase();
+    if (name === 'localhost' || name.charAt(0) === '[') return 'http://';
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(name) && name.split('.').every(function (n) { return Number(n) <= 255; })) {
+      return 'http://';
+    }
+    return 'https://';
+  }
+
   function setEquals(a, b) {
     if (a.size !== b.size) return false;
     let same = true;
@@ -256,6 +272,8 @@
       this.onLog = options && options.onLog || function () {};
       this.onFormSubmit = options && options.onFormSubmit || null;
       this.onDocumentReady = options && options.onDocumentReady || null;
+      // 页面脚本申请定位 / 摄像头 / 麦克风 / 通知时调用，返回 boolean 或 Promise<boolean>
+      this.onPermissionRequest = options && options.onPermissionRequest || null;
 
       // 沙箱存储桥：页面脚本的 localStorage / sessionStorage / cookie 按 origin 落到宿主存储
       this._sandboxIframe = null;
@@ -288,7 +306,13 @@
           if (self._destroyed) return;
           if (!self._sandboxIframe || ev.source !== self._sandboxIframe.contentWindow) return;
           const d = ev.data;
-          if (!d || d.__auroraStorage !== 1 || !self._sandboxOrigin) return;
+          if (!d) return;
+          // 页面脚本申请定位 / 摄像头 / 麦克风 / 通知：交给宿主界面询问，决定回传沙箱
+          if (d.__auroraPermission === 1) {
+            if (typeof d.id === 'string' && self._sandboxOrigin) self._answerPermission(d);
+            return;
+          }
+          if (d.__auroraStorage !== 1 || !self._sandboxOrigin) return;
           self.saveOriginValue(self._sandboxOrigin, d.kind, d.key, d.value);
         };
         window.addEventListener('message', this._messageListener);
@@ -1300,15 +1324,144 @@
       const origin = this.storageOrigin(url);
       const shim = this.sandboxStorageShim(storageSeed || this.readOriginStore(origin), origin);
       const patch = this.sandboxNetShim(url);
+      const permission = this.sandboxPermissionShim();
+      const inject = baseTag + shim + patch + permission;
 
       if (/<head[^>]*>/i.test(out)) {
-        out = out.replace(/<head[^>]*>/i, function (m) { return m + baseTag + shim + patch; });
+        out = out.replace(/<head[^>]*>/i, function (m) { return m + inject; });
       } else if (/<html[^>]*>/i.test(out)) {
-        out = out.replace(/<html[^>]*>/i, function (m) { return m + '<head>' + baseTag + shim + patch + '</head>'; });
+        out = out.replace(/<html[^>]*>/i, function (m) { return m + '<head>' + inject + '</head>'; });
       } else {
-        out = baseTag + shim + patch + out;
+        out = inject + out;
       }
       return out;
+    }
+
+    /** 沙箱里的权限申请：宿主界面询问用户后，把 allow / block 回传给沙箱 */
+    _answerPermission(request) {
+      const self = this;
+      const origin = this._sandboxOrigin;
+      const kind = SITE_PERMISSION_KINDS.has(request.kind) ? request.kind : '';
+      const reply = function (allow) {
+        const frame = self._sandboxIframe;
+        if (self._destroyed || !frame || !frame.contentWindow) return;
+        try {
+          frame.contentWindow.postMessage({ __auroraPermissionReply: 1, id: request.id, allow: !!allow }, '*');
+        } catch (e) { /* ignore */ }
+      };
+      if (!kind) { reply(false); return; }
+      let decided;
+      try {
+        decided = this.onPermissionRequest ? this.onPermissionRequest(kind, origin) : false;
+      } catch (e) {
+        decided = false;
+      }
+      Promise.resolve(decided).then(reply, function () { reply(false); });
+    }
+
+    /**
+     * 沙箱权限垫片：页面脚本调用摄像头 / 麦克风 / 定位 / 通知时，先交给宿主界面询问用户，
+     * 得到允许后才继续。沙箱 iframe 没有权限策略，这些接口可能直接缺失或一律拒绝，
+     * 站点脚本因此抛错会连带后面的渲染脚本中断，所以缺失的接口也补上会走询问流程的实现。
+     */
+    sandboxPermissionShim() {
+      const source = [
+        '(function () {',
+        '  var seq = 0, pending = {};',
+        '  function ask(kind) {',
+        '    return new Promise(function (resolve) {',
+        "      var id = 'p' + (++seq) + '_' + Math.random().toString(36).slice(2, 8);",
+        '      pending[id] = resolve;',
+        "      try { parent.postMessage({ __auroraPermission: 1, id: id, kind: kind }, '*'); }",
+        '      catch (e) { delete pending[id]; resolve(false); return; }',
+        '      setTimeout(function () {',
+        '        if (pending[id]) { delete pending[id]; resolve(false); }',
+        '      }, 120000);',
+        '    });',
+        '  }',
+        "  window.addEventListener('message', function (e) {",
+        '    var d = e.data;',
+        '    if (!d || d.__auroraPermissionReply !== 1 || !pending[d.id]) return;',
+        '    var resolve = pending[d.id];',
+        '    delete pending[d.id];',
+        '    resolve(d.allow === true);',
+        '  });',
+        "  function reject(name) {",
+        "    var err = new Error('Permission denied');",
+        '    err.name = name;',
+        '    return Promise.reject(err);',
+        '  }',
+        "  function kindOf(constraints) {",
+        "    return constraints && constraints.video ? 'camera' : 'microphone';",
+        '  }',
+        '  var nav = window.navigator;',
+        "  if (!nav.mediaDevices) {",
+        '    try {',
+        "      Object.defineProperty(nav, 'mediaDevices', { configurable: true, value: {} });",
+        '    } catch (e) {}',
+        '  }',
+        '  var media = nav.mediaDevices;',
+        "  if (media && !media.__auroraPermissionShim) {",
+        '    media.__auroraPermissionShim = 1;',
+        "    if (typeof media.getUserMedia === 'function') {",
+        '      var real = media.getUserMedia.bind(media);',
+        '      try {',
+        '        media.getUserMedia = function (constraints) {',
+        "          return ask(kindOf(constraints)).then(function (ok) { return ok ? real(constraints) : reject('NotAllowedError'); });",
+        '        };',
+        '      } catch (e2) {}',
+        '    } else {',
+        '      // 沙箱没有采集能力：仍然走询问流程，避免站点脚本因接口缺失直接抛错',
+        '      try {',
+        "        Object.defineProperty(media, 'getUserMedia', { configurable: true, writable: true, value: function (constraints) {",
+        "          return ask(kindOf(constraints)).then(function (ok) { return ok ? reject('NotSupportedError') : reject('NotAllowedError'); });",
+        '        } });',
+        '      } catch (e2) {}',
+        '    }',
+        '  }',
+        '  var geo = nav.geolocation;',
+        '  if (geo && !geo.__auroraPermissionShim) {',
+        '    var realGet = typeof geo.getCurrentPosition === \'function\' && geo.getCurrentPosition.bind(geo);',
+        '    var realWatch = typeof geo.watchPosition === \'function\' && geo.watchPosition.bind(geo);',
+        "    var realClear = typeof geo.clearWatch === 'function' && geo.clearWatch.bind(geo);",
+        '    var watches = {}, watchSeq = 0;',
+        '    try {',
+        "      if (realGet) geo.getCurrentPosition = function (ok, fail, opts) {",
+        "        return ask('geolocation').then(function (allow) {",
+        "          if (allow) return realGet(ok, fail, opts);",
+        "          if (fail) fail({ code: 1, message: 'Permission denied' });",
+        '        });',
+        '      };',
+        "      if (realWatch) geo.watchPosition = function (ok, fail, opts) {",
+        '        // 同步返回数字 id（页面会拿它调用 clearWatch），授权后再启动真实的监听',
+        '        var id = ++watchSeq, slot = watches[id] = { live: true, real: null };',
+        "        ask('geolocation').then(function (allow) {",
+        "          if (!allow) { if (fail && slot.live) fail({ code: 1, message: 'Permission denied' }); return; }",
+        '          if (slot.live) slot.real = realWatch(ok, fail, opts);',
+        '        });',
+        '        return id;',
+        '      };',
+        '      geo.clearWatch = function (id) {',
+        '        var slot = watches[id];',
+        '        if (!slot) return;',
+        '        slot.live = false;',
+        '        if (slot.real != null && realClear) realClear(slot.real);',
+        '      };',
+        '      geo.__auroraPermissionShim = 1;',
+        '    } catch (e3) {}',
+        '  }',
+        "  if (window.Notification && typeof window.Notification.requestPermission === 'function' && !window.Notification.__auroraPermissionShim) {",
+        '    var realAsk = window.Notification.requestPermission.bind(window.Notification);',
+        "    window.Notification.requestPermission = function (cb) {",
+        "      var p = ask('notifications').then(function (allow) { return allow ? realAsk() : 'denied'; });",
+        "      if (typeof cb === 'function') p.then(cb);",
+        '      return p;',
+        '    };',
+        '    window.Notification.__auroraPermissionShim = 1;',
+        '  }',
+        '})();'
+      ].join('\n');
+      return '<script>' + source + '<\/script>';
     }
 
     /**
@@ -2086,8 +2239,12 @@
       if (!input) return '';
       if (/^(about|aurora|data|javascript|mailto|tel):/i.test(input)) return input;
       if (/^(https?|file):\/\//i.test(input)) return input;
-      if (/^[\w-]+(\.[\w-]+)+([/?#].*)?$/.test(input)) return 'https://' + input;
-      return input;
+      // 域名（可带端口 / 路径）、IPv4 / IPv6 字面量、localhost
+      const hostLike = /^(\[[0-9a-fA-F:.]+\]|[\w-]+(?:\.[\w-]+)*)(:\d+)?([/?#]\S*)?$/.exec(input);
+      if (!hostLike) return input;
+      const host = hostLike[1].toLowerCase();
+      if (host.indexOf('.') < 0 && host.indexOf(':') < 0 && host !== 'localhost') return input;
+      return defaultSchemeForHost(host) + input;
     }
 
     async navigate(raw, request) {
@@ -2106,17 +2263,34 @@
       if (method !== 'GET' && method !== 'POST') throw new Error('不支持的请求方法');
       const nav = this.beginNavigation();
       this.emitUpdate(true);
-      try {
-        const response = await this.fetchResource(input, {
+      const self = this;
+      const load = async function (target) {
+        const response = await self.fetchResource(target, {
           method: method, body: method === 'POST' ? init.body : undefined,
           headers: init.headers || {}, mode: 'cors', credentials: 'omit'
         });
-        if (nav !== this._navigationGen || this._destroyed) return;
+        if (nav !== self._navigationGen || self._destroyed) return;
         if (!response.ok) throw new Error('HTTP ' + response.status + ' ' + response.statusText);
         const html = await response.text();
-        if (nav !== this._navigationGen || this._destroyed) return;
-        await this.load(html, response.url || input, { pushHistory: true,
+        if (nav !== self._navigationGen || self._destroyed) return;
+        await self.load(html, response.url || target, { pushHistory: true,
           navigationGeneration: nav, method: method, body: init.body, headers: init.headers });
+      };
+      // 输入时没写协议、由内核补成 https 的地址：HTTPS 在网络层直接失败（对方只提供 HTTP）时
+      // 回退一次 http://，否则内网域名永远打不开。带上协议的地址不回退。
+      const upgraded = method === 'GET' && input !== String(raw || '').trim() && /^https:\/\//i.test(input);
+      const startedAt = Date.now();
+      try {
+        try {
+          await load(input);
+        } catch (error) {
+          const fallback = upgraded && error && error.name === 'TypeError' &&
+            Date.now() - startedAt < 8000 && nav === this._navigationGen && !this._destroyed;
+          if (!fallback) throw error;
+          const plain = 'http://' + input.slice('https://'.length);
+          this.log('warn', 'HTTPS 连接失败，改用 HTTP 重试：' + plain);
+          await load(plain);
+        }
       } catch (error) {
         if (nav !== this._navigationGen || this._destroyed || error.name === 'AbortError') return;
         this._loadError = error.message;
@@ -2146,26 +2320,38 @@
     showErrorPage(url, message, navigationGeneration) {
       const bridge = !!(global.webkit && global.webkit.messageHandlers && global.webkit.messageHandlers.auroraFetch);
       const hint = bridge
-        ? '<p>可能原因：域名无法解析、网络不可达，或对方服务器拒绝连接。你可以：</p>' +
-          '<p>1. 检查网址拼写与网络连接；<br>2. 使用「粘贴 HTML」功能直接渲染源码；<br>3. 在地址栏打开 <code>aurora://start</code> 查看内置示例。</p>'
-        : '<p>浏览器内核受同源策略限制，跨域站点需要对方允许 CORS。你可以：</p>' +
-          '<p>1. 打开同源页面或本地文件；<br>2. 使用「粘贴 HTML」功能直接渲染源码；<br>3. 在地址栏打开 <code>aurora://start</code> 查看内置示例。</p>';
+        ? '<p class="tip">可能原因：域名无法解析、网络不可达，或对方服务器拒绝连接。你可以：</p>' +
+          '<p class="tip">1. 检查网址拼写与网络连接；<br>2. 使用「粘贴 HTML」功能直接渲染源码；<br>3. 在地址栏打开 <code>aurora://start</code> 查看内置示例。</p>'
+        : '<p class="tip">浏览器内核受同源策略限制，跨域站点需要对方允许 CORS。你可以：</p>' +
+          '<p class="tip">1. 打开同源页面或本地文件；<br>2. 使用「粘贴 HTML」功能直接渲染源码；<br>3. 在地址栏打开 <code>aurora://start</code> 查看内置示例。</p>';
+      // 长网址按中间省略展示，避免撑破卡片；完整地址仍保留在“再试一次”的链接里
+      const shownUrl = url.length > 72 ? url.slice(0, 40) + '…' + url.slice(-28) : url;
+      // 失败页刻意不用固定尺寸 + flex 居中的大号「!」：内核按自身快照规则排版，
+      // 固定高宽里居中大字号字形容易溢出方框。这里改成流式排版（标签 + 标题 + 卡片），
+      // 不依赖 flex/绝对定位，任何排版差异下都不会出现图形出框。
       const html = [
         '<!DOCTYPE html><html><head><title>无法访问此页面</title><style>',
-        'body { font-family: -apple-system, "PingFang SC", sans-serif; background:#f5f5f7; color:#1d1d1f; margin:0; }',
-        '.wrap { max-width: 560px; margin: 120px auto; padding: 0 32px; }',
-        '.icon { width: 56px; height: 56px; border-radius: 16px; background: linear-gradient(135deg,#ff9f9f,#ff5f57); display:flex; align-items:center; justify-content:center; color:#fff; font-size:28px; font-weight:700; }',
-        'h1 { font-size: 28px; margin: 24px 0 10px; letter-spacing: -0.02em; }',
-        'p { font-size: 15px; color:#6e6e73; line-height:1.7; }',
+        'body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; background:#f5f5f7; color:#1d1d1f; margin:0; }',
+        '.wrap { max-width: 560px; margin: 96px auto; padding: 0 32px; }',
+        '.tag { display:inline-block; padding: 5px 12px; border-radius: 999px; background: rgba(255,59,48,.12); color:#c8271c; font-size: 13px; font-weight:600; }',
+        'h1 { font-size: 30px; line-height: 1.25; margin: 16px 0 8px; }',
+        'p { font-size: 15px; line-height: 1.7; color:#6e6e73; margin: 8px 0; }',
+        '.url { margin: 0 0 4px; color:#3a3a3c; font-size: 14px; }',
         'code { background: rgba(0,0,0,0.06); padding: 2px 6px; border-radius: 5px; font-family: ui-monospace, Menlo, monospace; font-size: 13px; }',
-        '.hint { margin-top: 26px; padding: 18px 20px; background: #fff; border-radius: 14px; box-shadow: 0 8px 30px rgba(0,0,0,0.06); }',
+        '.hint { margin-top: 24px; padding: 18px 20px; background:#fff; border-radius: 14px; border-left: 3px solid #ff3b30; }',
+        '.reason { color:#1d1d1f; margin: 0 0 10px; }',
+        '.tip { margin: 6px 0; }',
+        '.actions { margin-top: 24px; }',
+        '.btn { display:inline-block; padding: 9px 18px; border-radius: 10px; background:#1d1d1f; color:#fff; font-size: 14px; text-decoration: none; }',
         '</style></head><body><div class="wrap">',
-        '<div class="icon">!</div>',
+        '<div class="tag">连接失败</div>',
         '<h1>无法访问此页面</h1>',
-        '<p>内核尝试加载 <code>' + escapeHTML(url) + '</code> 失败。</p>',
-        '<div class="hint"><p><strong>原因：</strong>' + escapeHTML(message || '网络错误') + '</p>',
+        '<p class="url">' + escapeHTML(shownUrl) + '</p>',
+        '<div class="hint"><p class="reason"><strong>原因：</strong>' + escapeHTML(message || '网络错误') + '</p>',
         hint,
-        '</div></div></body></html>'
+        '</div>',
+        '<p class="actions"><a class="btn" href="' + escapeHTML(url) + '">再试一次</a></p>',
+        '</div></body></html>'
       ].join('');
       return this.load(html, url, { pushHistory: true, navigationGeneration: navigationGeneration });
     }
