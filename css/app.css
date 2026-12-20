@@ -2723,3 +2723,21 @@ body.ai-panel-moving { user-select: none; -webkit-user-select: none; cursor: inh
 @media (max-width: 900px) {
   .ai-panel { margin: 0; }
 }
+
+/* 用户脚本管理器：源码输入区与脚本行操作 */
+.sp-userscript-install { display: flex; flex-direction: column; gap: 10px; padding: 4px 0 8px; }
+.sp-card textarea.sp-userscript-source {
+  width: 100%;
+  min-height: 210px;
+  padding: 12px 13px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--text);
+  font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  resize: vertical;
+  outline: none;
+  box-sizing: border-box;
+}
+.sp-userscript-actions, .sp-userscript-row-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+.sp-userscript-row-actions .switch { flex: none; }

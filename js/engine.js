@@ -274,6 +274,8 @@
       this.onDocumentReady = options && options.onDocumentReady || null;
       // 页面脚本申请定位 / 摄像头 / 麦克风 / 通知时调用，返回 boolean 或 Promise<boolean>
       this.onPermissionRequest = options && options.onPermissionRequest || null;
+      // 用户脚本请求打开标签页 / 通知等宿主能力时回调外壳；脚本不能直接调用原生对象
+      this.onUserScriptRequest = options && options.onUserScriptRequest || null;
 
       // 沙箱存储桥：页面脚本的 localStorage / sessionStorage / cookie 按 origin 落到宿主存储
       this._sandboxIframe = null;
@@ -310,6 +312,13 @@
           // 页面脚本申请定位 / 摄像头 / 麦克风 / 通知：交给宿主界面询问，决定回传沙箱
           if (d.__auroraPermission === 1) {
             if (typeof d.id === 'string' && self._sandboxOrigin) self._answerPermission(d);
+            return;
+          }
+          if (d.__auroraUserscript === 1) {
+            if (typeof self.onUserScriptRequest === 'function') {
+              try { self.onUserScriptRequest(String(d.action || ''), d); }
+              catch (e) { self.log('warn', '用户脚本宿主请求失败: ' + (e && e.message || e)); }
+            }
             return;
           }
           if (d.__auroraStorage !== 1 || !self._sandboxOrigin) return;
@@ -876,6 +885,7 @@
       this._requestHeaders = opts.headers || {};
       const t0 = performance.now();
       const base = /^https?:/i.test(url) ? url : location.href;
+      this.stats.userscripts = this._userscriptsFor(url).length;
       // M3：从原始 HTML 提取内联脚本，待文档应用后交由原生 QuickJS 执行
       if (this._pageScriptEnabled) this._pageScriptSources = this._extractInlineScripts(html);
       // 轻量时间线：排查首屏/沙箱耗时的顺序问题（探针可读）
@@ -1012,11 +1022,18 @@
 
     /* ---------------- 站点脚本沙箱 ---------------- */
 
+    _userscriptsFor(url) {
+      const bridge = global.AuroraUserScripts;
+      if (!bridge || typeof bridge.list !== 'function' || typeof bridge.matchScripts !== 'function') return [];
+      try { return bridge.matchScripts(bridge.list(), String(url || '')); }
+      catch (e) { return []; }
+    }
+
     shouldExecuteScripts(url, html) {
       if (!this.jsEnabled) return false;
       if (typeof document === 'undefined' || !document.body) return false;
       if (!/^https?:\/\//i.test(String(url || ''))) return false;
-      return /<script[\s>]/i.test(String(html || ''));
+      return /<script[\s>]/i.test(String(html || '')) || this._userscriptsFor(url).length > 0;
     }
 
     /**
@@ -1325,7 +1342,14 @@
       const shim = this.sandboxStorageShim(storageSeed || this.readOriginStore(origin), origin);
       const patch = this.sandboxNetShim(url);
       const permission = this.sandboxPermissionShim();
-      const inject = baseTag + shim + patch + permission;
+      const bridge = global.AuroraUserScripts;
+      const matched = this._userscriptsFor(url);
+      const pageInfo = { url: url, title: this.title || '', tabId: 1 };
+      const startTags = bridge && typeof bridge.injectionTags === 'function'
+        ? bridge.injectionTags(matched, url, pageInfo, 'start') : '';
+      const endTags = bridge && typeof bridge.injectionTags === 'function'
+        ? bridge.injectionTags(matched, url, pageInfo, 'end') : '';
+      const inject = baseTag + shim + patch + permission + startTags;
 
       if (/<head[^>]*>/i.test(out)) {
         out = out.replace(/<head[^>]*>/i, function (m) { return m + inject; });
@@ -1334,6 +1358,11 @@
       } else {
         out = inject + out;
       }
+      if (endTags) {
+        if (/<\/body\s*>/i.test(out)) out = out.replace(/<\/body\s*>/i, function (m) { return endTags + m; });
+        else out += endTags;
+      }
+      if (matched.length) this.log('info', '已加载 ' + matched.length + ' 个用户脚本');
       return out;
     }
 
@@ -3438,6 +3467,7 @@
         sandboxMode: this.stats.sandboxMode || '',
         backend: this.backend,
         wasmStatus: this.wasmStatus,
+        userscripts: this.stats.userscripts || 0,
         hostType: global.webkit ? 'WKWebView' : 'browser', renderer: 'aurora-canvas',
         customRenderer: true, fallbackUsed: this._fallbackUsed,
         layoutMode: this._layoutMode || 'full', layoutFallback: this._layoutFallback,

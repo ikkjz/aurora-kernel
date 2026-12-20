@@ -124,6 +124,7 @@
     aiConfigs: {},
     aiCustom: [],
     aiTranslateMode: 'replace',
+    aiTranslateTarget: 'zh-CN',
     aiTranslatePrompt: true,
     restoreTabs: false,
     aiPanel: null
@@ -1105,6 +1106,27 @@
     return null;
   }
 
+  /** 用户脚本只能经白名单动作请求外壳能力；URL 与协议在宿主侧重新校验。 */
+  function handleUserScriptRequest(action, data, engine) {
+    if (!data) return;
+    if (action === 'openTab') {
+      const url = String(data.url || '');
+      if (!/^https?:\/\//i.test(url)) return;
+      createTab(true);
+      navigate(url);
+    } else if (action === 'toast') {
+      const text = String(data.text || '').slice(0, 240);
+      if (text) toast(text);
+    } else if (action === 'notify') {
+      const text = String(data.text || '').slice(0, 240);
+      const title = String(data.title || '').slice(0, 80);
+      if (text) toast((title ? title + '：' : '') + text);
+    } else if (action === 'log') {
+      const message = String(data.message || '脚本执行失败').slice(0, 500);
+      if (engine && typeof engine.log === 'function') engine.log(data.level === 'error' ? 'error' : 'info', '[用户脚本] ' + message);
+    }
+  }
+
   /** 为标签惰性创建独立画布与引擎；同一标签重复调用返回同一实例 */
   function ensureEngine(tab) {
     if (!tab) return null;
@@ -1132,7 +1154,8 @@
         if (global.AuroraPasswords) global.AuroraPasswords.handleDocumentReady(eng);
       },
       // 页面脚本申请位置 / 摄像头 / 麦克风 / 通知：按站点权限设置放行或弹窗询问
-      onPermissionRequest: function (kind, origin) { return requestSitePermission(kind, origin); }
+      onPermissionRequest: function (kind, origin) { return requestSitePermission(kind, origin); },
+      onUserScriptRequest: function (action, data) { handleUserScriptRequest(action, data, engine); }
     });
     tab.engine = engine;
     tab.container = page;
@@ -1344,7 +1367,7 @@
 
   /* ---------------- 设置页（aurora://settings） ---------------- */
 
-  const SETTINGS_SECTIONS = ['account', 'appearance', 'search', 'ai', 'passwords', 'privacy', 'permissions',
+  const SETTINGS_SECTIONS = ['account', 'appearance', 'search', 'ai', 'plugins', 'passwords', 'privacy', 'permissions',
     'performance', 'downloads', 'bookmarks', 'history', 'homepage', 'toolbar', 'accessibility',
     'advanced', 'about', 'reset'];
 
@@ -1352,7 +1375,8 @@
   const SECTION_ALIASES = {
     password: 'passwords', passwordsmanager: 'passwords', security: 'privacy', safe: 'privacy',
     home: 'homepage', start: 'homepage', newtab: 'homepage', perf: 'performance',
-    language: 'accessibility', tool: 'toolbar', tools: 'toolbar', resetsettings: 'reset'
+    language: 'accessibility', tool: 'toolbar', tools: 'toolbar', resetsettings: 'reset',
+    userscripts: 'plugins', userscript: 'plugins', extensions: 'plugins', extension: 'plugins', tampermonkey: 'plugins'
   };
 
   function normalizeSettingsSection(value) {
@@ -2626,6 +2650,14 @@
         state.settings.aiTranslateMode = mode === 'bilingual' ? 'bilingual' : 'replace';
         STORAGE.set('aurora3.settings', state.settings);
       },
+      aiTranslateTarget: function () { return state.settings.aiTranslateTarget || 'zh-CN'; },
+      aiSetTranslateTarget: function (code) {
+        if (global.AuroraAI && global.AuroraAI.translationTarget(code).code !== code) return;
+        state.settings.aiTranslateTarget = code || 'zh-CN';
+        STORAGE.set('aurora3.settings', state.settings);
+        notifyAISurface();
+      },
+      aiTranslateTargets: function () { return global.AuroraAI ? global.AuroraAI.translationTargets() : [['zh-CN', '简体中文']]; },
       aiTranslatePrompt: function () { return state.settings.aiTranslatePrompt !== false; },
       aiSetTranslatePrompt: function (on) {
         state.settings.aiTranslatePrompt = !!on;
@@ -2639,7 +2671,20 @@
       aiHasTranslation: function () { return !!(global.AuroraAI && global.AuroraAI.hasTranslation()); },
       aiSurfaceLanguage: function () {
         return global.AuroraAI ? global.AuroraAI.surfaceLanguage() : { code: 'und', label: '未知' };
-      }
+      },
+      userscriptList: function () { return global.AuroraUserScripts ? global.AuroraUserScripts.list() : []; },
+      userscriptInstall: function (source) {
+        if (!global.AuroraUserScripts) throw new Error('userscript-unavailable');
+        return global.AuroraUserScripts.install(source);
+      },
+      userscriptRemove: function (id) {
+        if (global.AuroraUserScripts) global.AuroraUserScripts.remove(id);
+      },
+      userscriptSetEnabled: function (id, enabled) {
+        if (global.AuroraUserScripts) global.AuroraUserScripts.update(id, { enabled: !!enabled });
+      },
+      userscriptExample: function () { return global.AuroraUserScripts ? global.AuroraUserScripts.exampleSource() : ''; },
+      userscriptActiveCount: function () { return state.engine && state.engine.stats ? (state.engine.stats.userscripts || 0) : 0; }
     });
   }
 

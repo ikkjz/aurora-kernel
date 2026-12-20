@@ -2044,6 +2044,11 @@
     return parseGridTracks(template).tracks;
   }
 
+  // 隐式轨道按 grid-auto-rows / grid-auto-columns 的列表循环取值。
+  function autoGridTrack(tracks, index) {
+    return tracks.length ? tracks[index % tracks.length] : 'auto';
+  }
+
   /** 解析 grid-template-areas 的引号矩阵，得到区域名 → 行列区间 */
   function parseGridAreas(template) {
     if (!template) return null;
@@ -2091,6 +2096,8 @@
     const rowParsed = parseGridTracks(style.gridTemplateRows);
     const rowLineNames = rowParsed.lines;
     const rowTracks = rowParsed.tracks;
+    const autoColTracks = parseGridTracks(style.gridAutoColumns).tracks;
+    const autoRowTracks = parseGridTracks(style.gridAutoRows).tracks;
     const items = box.children.filter(function (c) {
       return c.style.position !== 'absolute' && c.style.position !== 'fixed';
     });
@@ -2111,11 +2118,33 @@
       tracks = fill;
     }
 
-    let n = Math.max(1, tracks.length);
-    // 有命名区域但没写列模板时，按区域矩阵的列数补齐轨道
-    if (areaInfo && areaInfo.colCount > n) {
-      for (let i = tracks.length; i < areaInfo.colCount; i++) tracks.push('auto');
-      n = areaInfo.colCount;
+    const explicitColCount = tracks.length;
+    let n = Math.max(1, tracks.length, areaInfo ? areaInfo.colCount : 0);
+    // 显式 grid-column 可以超出模板列数，此时这些列也是隐式轨道。
+    for (let i = 0; i < items.length; i++) {
+      const rawColumn = String(items[i].style.gridColumn || '').trim();
+      if (!rawColumn) continue;
+      let m = rawColumn.match(/^(\d+)\s*\/\s*span\s+(\d+)/i);
+      if (m) {
+        n = Math.max(n, parseInt(m[1], 10) - 1 + parseInt(m[2], 10));
+        continue;
+      }
+      m = rawColumn.match(/^(\d+)\s*\/\s*(\d+)$/);
+      if (m) {
+        n = Math.max(n, parseInt(m[2], 10) - 1);
+        continue;
+      }
+      m = rawColumn.match(/^span\s+(\d+)/i);
+      if (m) {
+        n = Math.max(n, parseInt(m[1], 10));
+        continue;
+      }
+      m = rawColumn.match(/^(\d+)$/);
+      if (m) n = Math.max(n, parseInt(m[1], 10));
+    }
+    // 命名区域、显式定位或 span 产生的列没有模板时，用 grid-auto-columns 补齐。
+    while (tracks.length < n) {
+      tracks.push(autoGridTrack(autoColTracks, tracks.length - explicitColCount));
     }
     if (!items.length) {
       box._contentBottom = contentY;
@@ -2175,6 +2204,10 @@
         return { col: s, span: Math.min(n - s, e - s) };
       }
       const parts = raw.split('/').map(function (x) { return x.trim(); });
+      if (parts.length === 1 && /^\d+$/.test(parts[0])) {
+        const s = parseInt(parts[0], 10) - 1;
+        return s >= 0 ? { col: s, span: 1 } : null;
+      }
       if (parts.length === 2 && /^span\s+\d+$/i.test(parts[1])) {
         const s = parseLineToken(parts[0]);
         const sp = parseInt(parts[1].replace(/span\s+/i, ''), 10);
@@ -2410,15 +2443,19 @@
       for (let r = p.row; r < p.row + p.rowSpan; r++) h += rowHeights[r] || 0;
       return h;
     }
+    function rowTrackAt(r) {
+      if (r < rowTracks.length) return rowTracks[r];
+      return autoGridTrack(autoRowTracks, r - rowTracks.length);
+    }
 
-    // 2) 行高：先采用 grid-template-rows 的固定值，再按内容撑开
+    // 2) 行高：显式行读 grid-template-rows，隐式行读 grid-auto-rows，再按内容撑开
     let rowCount = Math.max(1, rowTracks.length, areaInfo ? areaInfo.rowCount : 1);
     for (let i = 0; i < placements.length; i++) {
       rowCount = Math.max(rowCount, placements[i].row + placements[i].rowSpan);
     }
     const rowHeights = new Array(rowCount).fill(0);
-    for (let r = 0; r < rowTracks.length && r < rowCount; r++) {
-      const t = String(rowTracks[r] || '').trim().toLowerCase();
+    for (let r = 0; r < rowCount; r++) {
+      const t = String(rowTrackAt(r) || '').trim().toLowerCase();
       if (!t || t === 'auto' || /fr$/.test(t) || /^(min-content|max-content)$/.test(t)) continue;
       let token = t;
       if (/^minmax\(/.test(t)) token = t.slice(t.indexOf('(') + 1, t.lastIndexOf(')')).split(',')[0].trim();
@@ -2453,7 +2490,7 @@
     if ((alignContent === 'normal' || alignContent === 'stretch') && box.contentH > totalRows + 0.5) {
       const autoRows = [];
       for (let r = 0; r < rowCount; r++) {
-        const t = String(rowTracks[r] || '').trim().toLowerCase();
+        const t = String(rowTrackAt(r) || '').trim().toLowerCase();
         if (!t || t === 'auto' || /^(min-content|max-content)$/.test(t)) autoRows.push(r);
       }
       if (autoRows.length) {
@@ -2469,11 +2506,20 @@
       cursorY += (rowHeights[r] || 0) + rowGap;
     }
 
-    // 3) 写入最终纵向位置：直接平移已测量的盒树，避免重复布局（嵌套 Grid 时尤其重要）
+    // 3) 写入最终纵向位置；align-items:stretch 的 auto 高项目需按最终行高重排一次
     let bottom = contentY;
     for (let i = 0; i < placements.length; i++) {
       const p = placements[i];
       const mode = alignOf(p.item);
+      const autoHeight = !(p.item.style.height && p.item.style.height !== 'auto');
+      if (autoHeight && (mode === 'stretch' || mode === 'normal' || mode === 'auto')) {
+        const hb = horizontalBox(p);
+        const padV = p.item.padding.top + p.item.padding.bottom + p.item.border.top + p.item.border.bottom;
+        const target = spanHeight(p) - p.item.margin.top - p.item.margin.bottom;
+        layoutBox(p.item, { x: hb.x, y: contentY, w: hb.w, h: undefined }, ctx, {
+          forcedContentHeight: Math.max(0, target - padV)
+        });
+      }
       const outerH = p.item.h + p.item.margin.top + p.item.margin.bottom;
       const extra = Math.max(0, spanHeight(p) - outerH);
       let alignDy = 0;

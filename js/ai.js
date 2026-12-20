@@ -66,6 +66,10 @@
   ].join('');
 
   const TRANSLATE_SYSTEM = '你是专业的界面本地化译者。只输出请求要求的 JSON 数组，不添加解释。';
+  const TRANSLATE_TARGETS = [
+    ['zh-CN', '简体中文'], ['zh-TW', '繁體中文'], ['en', '英语'], ['ja', '日语'], ['ko', '韩语']
+  ];
+  const TRANSLATE_TARGET_SHORT = { 'zh-CN': '中文', 'zh-TW': '繁體中文', en: '英语', ja: '日语', ko: '韩语' };
 
   const SKIP_TAGS = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TITLE: 1, PRE: 1, CODE: 1, TEXTAREA: 1, INPUT: 1, SELECT: 1, OPTION: 1, SVG: 1 };
 
@@ -82,17 +86,49 @@
 
   /* ---------------- 语言识别 ---------------- */
 
-  const LANGUAGE_LABELS = { zh: '中文', en: '英语', ja: '日语', ko: '韩语', ar: '阿拉伯语', ru: '俄语' };
+  const LANGUAGE_LABELS = {
+    zh: '中文', en: '英语', ja: '日语', ko: '韩语', ar: '阿拉伯语', ru: '俄语',
+    fr: '法语', de: '德语', es: '西班牙语', pt: '葡萄牙语', it: '意大利语',
+    nl: '荷兰语', vi: '越南语', th: '泰语', hi: '印地语', he: '希伯来语', el: '希腊语'
+  };
   const HAN_CHAR = /[\u4e00-\u9fff]/;
   const LATIN_CHAR = /[A-Za-z]/;
+  const LATIN_STOPWORDS = {
+    en: 'the and of to in is for on with this that you are from by your have not or we will can at as an be it'.split(' '),
+    fr: 'le la les des du de et est pour dans une un que qui sur avec pas vous nous ce cette sont au aux votre ou'.split(' '),
+    de: 'der die das und ist zu den von mit ein eine nicht auf für sie wir ich es sich bei auch werden dem des im ihre ihren'.split(' '),
+    es: 'el la los las de que y en un una para por con no es del se su al como más pero sus le ya o este esta son tu'.split(' '),
+    pt: 'o a os as de que e do da em um uma para com não por mais dos das ao se na no como mas seu sua você esta são'.split(' '),
+    it: 'il lo la gli le di che e in un una per con non del della da al come più ma sono questo questa si nel tuo tua'.split(' '),
+    nl: 'de het een en van in is dat op te voor met niet zijn aan er maar om ook als bij uit dan nog wel deze dit'.split(' '),
+    vi: 'và của là có cho các trong không được với một này để những khi từ theo đã về bạn của hoặc trang'.split(' ')
+  };
+  const LATIN_STOPWORD_SETS = Object.keys(LATIN_STOPWORDS).reduce(function (out, code) {
+    out[code] = new Set(LATIN_STOPWORDS[code]);
+    return out;
+  }, {});
 
   function language(code) {
     return { code: code, label: LANGUAGE_LABELS[code] || '未知' };
   }
 
+  function translationTarget(code) {
+    const key = TRANSLATE_TARGETS.some(function (pair) { return pair[0] === code; }) ? code : 'zh-CN';
+    const pair = TRANSLATE_TARGETS.find(function (item) { return item[0] === key; });
+    return { code: key, label: pair[1], short: TRANSLATE_TARGET_SHORT[key] };
+  }
+
+  function sameLanguage(sourceCode, targetCode) {
+    const source = String(sourceCode || '').toLowerCase().split('-')[0];
+    const target = String(targetCode || '').toLowerCase();
+    // 简体中文与繁體中文使用同一书写系统码，但互译有意义；其余语言按基础语言码判断。
+    if (target === 'zh-tw') return false;
+    return !!source && source === target.split('-')[0];
+  }
+
   /** 统计各书写系统的字母数；标点、数字与空白不计入。 */
   function countScripts(text, counts) {
-    const out = counts || { han: 0, kana: 0, hangul: 0, arabic: 0, cyrillic: 0, latin: 0 };
+    const out = counts || { han: 0, kana: 0, hangul: 0, arabic: 0, cyrillic: 0, latin: 0, thai: 0, devanagari: 0, hebrew: 0, greek: 0 };
     for (const ch of text) {
       const c = ch.codePointAt(0);
       if (c >= 0x4e00 && c <= 0x9fff) out.han++;
@@ -100,9 +136,40 @@
       else if (c >= 0xac00 && c <= 0xd7af) out.hangul++;
       else if (c >= 0x0600 && c <= 0x06ff) out.arabic++;
       else if (c >= 0x0400 && c <= 0x04ff) out.cyrillic++;
+      else if (c >= 0x0e00 && c <= 0x0e7f) out.thai++;
+      else if (c >= 0x0900 && c <= 0x097f) out.devanagari++;
+      else if (c >= 0x0590 && c <= 0x05ff) out.hebrew++;
+      else if (c >= 0x0370 && c <= 0x03ff) out.greek++;
       else if ((c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a)) out.latin++;
     }
     return out;
+  }
+
+  /**
+   * 拉丁字母只能说明使用了这套字母，不能直接断言是英语。
+   * 用常见功能词做轻量打分；信号不足时回退英语，避免把品牌名、代码和短标题误判。
+   */
+  function detectLatinLanguage(sample) {
+    const words = String(sample || '').toLowerCase().match(/[a-zà-öø-ÿ]+/g);
+    if (!words || words.length < 4) return 'en';
+    const scores = {};
+    for (let i = 0; i < words.length; i++) {
+      for (const code in LATIN_STOPWORD_SETS) {
+        if (LATIN_STOPWORD_SETS[code].has(words[i])) scores[code] = (scores[code] || 0) + 1;
+      }
+    }
+    let best = 'en';
+    let bestScore = 0;
+    let second = 0;
+    for (const code in scores) {
+      if (scores[code] > bestScore) {
+        second = bestScore;
+        best = code;
+        bestScore = scores[code];
+      } else if (scores[code] > second) second = scores[code];
+    }
+    if (bestScore < 2 || bestScore < second * 1.25) return 'en';
+    return best;
   }
 
   /**
@@ -110,33 +177,40 @@
    * 按「汉字数 > 拉丁字母数」硬比会把 B 站这类站点判成英语；而英文页面的汉字基本
    * 只出现在「中文」语言切换入口里。所以汉字占到两成即视为中文，节点数投票做补充。
    */
-  function classifyLanguage(counts, hanNodes, latinOnlyNodes, useVote) {
+  function classifyLanguage(counts, hanNodes, latinOnlyNodes, useVote, latinLanguage) {
     const cjk = counts.han + counts.kana;
     // 日文汉字与假名混排：假名占「汉字 + 假名」的一成即为日语；中文页面借用的零星「の」到不了这个比例
     if (counts.kana >= 6 && counts.kana / Math.max(1, cjk) >= 0.1) return language('ja');
     if (counts.hangul >= 6 && counts.hangul >= 0.1 * (counts.hangul + counts.latin)) return language('ko');
     if (counts.arabic >= 6 && counts.arabic >= 0.25 * (counts.arabic + counts.latin)) return language('ar');
     if (counts.cyrillic >= 6 && counts.cyrillic >= counts.latin) return language('ru');
+    if (counts.thai >= 6) return language('th');
+    if (counts.devanagari >= 6) return language('hi');
+    if (counts.hebrew >= 6) return language('he');
+    if (counts.greek >= 6) return language('el');
     const hanShare = counts.han / Math.max(1, counts.han + counts.latin);
     const byChars = counts.han > 0 && hanShare >= 0.2;
     const byNodes = useVote && hanNodes > 0 && hanNodes >= 0.25 * (hanNodes + latinOnlyNodes);
     if (byChars || byNodes) return language('zh');
-    if (counts.latin > 8) return language('en');
+    if (counts.latin > 8) return language(latinLanguage || 'en');
     return language('und');
   }
 
   /** 按文档顺序的可见文本节点判定语言；节点足够多时启用节点投票。 */
   function detectLanguageFromNodes(nodes) {
-    const counts = { han: 0, kana: 0, hangul: 0, arabic: 0, cyrillic: 0, latin: 0 };
+    const counts = { han: 0, kana: 0, hangul: 0, arabic: 0, cyrillic: 0, latin: 0, thai: 0, devanagari: 0, hebrew: 0, greek: 0 };
     let hanNodes = 0;
     let latinOnlyNodes = 0;
+    const latinSample = [];
     for (let i = 0; i < nodes.length; i++) {
       const text = nodes[i];
       countScripts(text, counts);
+      if (latinSample.length < 80) latinSample.push(text);
       if (HAN_CHAR.test(text)) hanNodes++;
       else if (LATIN_CHAR.test(text)) latinOnlyNodes++;
     }
-    return classifyLanguage(counts, hanNodes, latinOnlyNodes, nodes.length >= 6);
+    return classifyLanguage(counts, hanNodes, latinOnlyNodes, nodes.length >= 6,
+      detectLatinLanguage(latinSample.join(' ').slice(0, 12000)));
   }
 
   function detectLanguage(text) {
@@ -197,27 +271,76 @@
 
   /* ---------------- 文本收集 ---------------- */
 
-  function collectTextNodes(rootNode, limit) {
+  function collectTextNodes(rootNode, limit, options) {
     const nodes = [];
     if (!rootNode) return nodes;
+    const includeAll = !!(options && options.all);
+    const letters = /[A-Za-z\u00C0-\u024F\u0370-\u03FF\u0400-\u04FF\u0590-\u05FF\u0600-\u06FF\u0900-\u097F\u0E00-\u0E7F\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]/;
     (function walk(node) {
       if (!node || nodes.length >= limit) return;
       if (node.nodeType === 3) {
         const text = String(node.data || '');
         const trimmed = text.trim();
         if (!trimmed) return;
-        if (!/[A-Za-z\u00C0-\u024F\u0400-\u04FF\u0600-\u06FF\u3040-\u30FF\uAC00-\uD7AF]/.test(trimmed)) return;
+        if (!letters.test(trimmed)) return;
+        if (!includeAll && HAN_CHAR.test(trimmed) && !/[A-Za-z\u00C0-\u024F\u0370-\u03FF\u0400-\u04FF\u0590-\u05FF\u0600-\u06FF\u0900-\u097F\u0E00-\u0E7F\u3040-\u30FF\uAC00-\uD7AF]/.test(trimmed)) return;
         nodes.push({ node: node, original: text, trimmed: trimmed });
         return;
       }
       if (node.nodeType !== 1 && node.nodeType !== 9) return;
       const tag = node.tagName ? String(node.tagName).toUpperCase() : '';
       if (SKIP_TAGS[tag]) return;
-      if (node.attributes && /(^|\s)no-translate(\s|$)/.test(node.attributes.class || '')) return;
+      const style = node._style;
+      if ((style && (style.display === 'none' || style.visibility === 'hidden')) || node.hidden) return;
+      if (node.attributes) {
+        if (/(^|\s)(no-translate|notranslate)(\s|$)/i.test(node.attributes.class || '')) return;
+        if (String(node.attributes.translate || '').toLowerCase() === 'no') return;
+      }
       const children = node.children || [];
       for (let i = 0; i < children.length && nodes.length < limit; i++) walk(children[i]);
     })(rootNode);
     return nodes;
+  }
+
+  /** 按条数和字符数共同分批，避免一次性把超长页面或长段落塞进单次请求。 */
+  function chunkTextItems(items, maxItems, maxChars) {
+    const itemLimit = Math.max(1, maxItems || 20);
+    const charLimit = Math.max(256, maxChars || 3000);
+    const out = [];
+    let batch = [];
+    let chars = 0;
+    for (let i = 0; i < items.length; i++) {
+      const text = String(items[i] && items[i].trimmed != null ? items[i].trimmed : items[i] || '');
+      const cost = text.length + 1;
+      if (batch.length && (batch.length >= itemLimit || chars + cost > charLimit)) {
+        out.push(batch);
+        batch = [];
+        chars = 0;
+      }
+      batch.push(items[i]);
+      chars += cost;
+    }
+    if (batch.length) out.push(batch);
+    return out;
+  }
+
+  /** 只保留最近一段对话并限制总字符数，避免长会话无限增长最终超出模型上下文。 */
+  function trimConversation(messages, maxMessages, maxChars) {
+    const messageLimit = Math.max(1, maxMessages || 20);
+    const charLimit = Math.max(1000, maxChars || 24000);
+    const out = [];
+    let chars = 0;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const message = messages[i];
+      if (!message || (message.role !== 'user' && message.role !== 'assistant')) continue;
+      const content = String(message.content || '');
+      if (out.length && (out.length >= messageLimit || chars + content.length > charLimit)) break;
+      out.unshift({ role: message.role, content: content });
+      chars += content.length;
+      if (out.length >= messageLimit) break;
+    }
+    while (out.length && out[0].role !== 'user') out.shift();
+    return out;
   }
 
   function collectPlainText(rootNode, limit) {
@@ -407,6 +530,8 @@
     if (/^HTTP 401|^HTTP 403/.test(message)) return 'API Key 无效或没有权限（' + message + '）。';
     if (/^HTTP 429/.test(message)) return '请求过于频繁或额度不足（HTTP 429）。';
     if (/^HTTP 404/.test(message)) return '接口地址或模型不存在（HTTP 404）。';
+    if (message === 'invalid-translation') return '服务商返回的译文格式不正确，请重试。';
+    if (message === 'empty-translation') return '服务商没有返回可用的译文。';
     return message || '请求失败，请稍后重试。';
   }
 
@@ -605,17 +730,18 @@
     const text = root.document.createElement('span');
     text.className = 'tb-text';
     node.appendChild(text);
+    const target = translationTarget(settings().aiTranslateTarget);
 
     if (mode === 'offer') {
-      text.textContent = '检测到' + info.label + '界面，是否翻译成中文？';
+      text.textContent = '检测到' + info.label + '界面，是否翻译成' + target.label + '？';
       if (isConfigured()) {
         const translate = root.document.createElement('button');
         translate.className = 'tb-btn primary';
-        translate.textContent = '翻译成中文';
+        translate.textContent = '翻译成' + target.short;
         translate.addEventListener('click', function () { translatePage('replace'); });
         const bilingual = root.document.createElement('button');
         bilingual.className = 'tb-btn';
-        bilingual.textContent = '中英对照';
+        bilingual.textContent = '双语对照';
         bilingual.addEventListener('click', function () { translatePage('bilingual'); });
         node.appendChild(translate);
         node.appendChild(bilingual);
@@ -627,9 +753,10 @@
         node.appendChild(setup);
       }
     } else if (mode === 'busy') {
-      text.textContent = '正在翻译' + (info.label ? info.label + '界面' : '') + '…';
+      text.textContent = '正在翻译' + (info.label ? info.label + '界面' : '') +
+        (info.total ? ' ' + info.done + '/' + info.total : '') + '…';
     } else if (mode === 'done') {
-      text.textContent = '已翻译 ' + info.count + ' 处文本' + (info.mode === 'bilingual' ? '（中英对照）' : '');
+      text.textContent = '已翻译 ' + info.count + ' 处文本' + (info.mode === 'bilingual' ? '（双语对照）' : '');
       const restore = root.document.createElement('button');
       restore.className = 'tb-btn';
       restore.textContent = '还原原文';
@@ -680,7 +807,8 @@
     const lang = detectLanguageFromNodes(collectVisibleText(rootNode, 600));
     surfaceLang = lang;
     lastOfferedKey = key;
-    if (lang.code === 'zh' || lang.code === 'und') { hideBar(); return; }
+    const target = translationTarget(settings().aiTranslateTarget);
+    if (sameLanguage(lang.code, target.code) || lang.code === 'und') { hideBar(); return; }
     if (session && session.key === key) {
       renderBar('done', { count: session.count, mode: session.mode });
       return;
@@ -688,62 +816,103 @@
     renderBar('offer', lang);
   }
 
-  async function translateBatch(items, langLabel) {
+  async function translateBatch(items, langLabel, target) {
     const payload = JSON.stringify(items.map(function (item) { return item.trimmed; }));
-    const reply = await chatRaw([{
+    const prompt = '把下面 JSON 数组里的每一条' + langLabel + '界面文本翻译成' + target.label + '。' +
+      '保留专有名词、URL、代码和占位符（如 %s、{name}）原样。' +
+      '只返回一个与输入等长的 JSON 字符串数组，不要额外说明。\n' + payload;
+    let reply = await chatRaw([{
       role: 'user',
-      content: '把下面 JSON 数组里的每一条' + langLabel + '界面文本翻译成简体中文。' +
-        '保留专有名词、URL、代码和占位符（如 %s、{name}）原样。' +
-        '只返回一个与输入等长的 JSON 字符串数组，不要额外说明。\n' + payload
+      content: prompt
     }], { system: TRANSLATE_SYSTEM, temperature: 0.2, maxTokens: 2048 });
-    return parseTranslations(reply, items.length);
+    let parsed = parseTranslations(reply, items.length);
+    if (!parsed) {
+      reply = await chatRaw([{ role: 'user', content: prompt }],
+        { system: TRANSLATE_SYSTEM, temperature: 0, maxTokens: 2048 });
+      parsed = parseTranslations(reply, items.length);
+    }
+    if (!parsed) throw new Error('invalid-translation');
+    return parsed;
   }
 
   async function translatePage(mode) {
-    if (busyTranslate) return;
+    if (busyTranslate) return false;
     if (!isConfigured()) {
       toast('请先在设置中配置 AI 服务商');
       if (ctx.openSettings) ctx.openSettings('ai');
-      return;
+      return false;
     }
     const surface = activeSurface();
     const rootNode = surfaceRoot(surface);
-    if (!surface || !rootNode) { toast('当前界面没有可翻译的文本'); return; }
+    if (!surface || !rootNode) { toast('当前界面没有可翻译的文本'); return false; }
     const key = surfaceKey(surface);
     if (session && session.key === key) restoreTranslation(false);
-    const nodes = collectTextNodes(rootNode, 120);
-    if (!nodes.length) { toast('当前界面没有可翻译的文本'); return; }
+    const target = translationTarget(settings().aiTranslateTarget);
+    const lang = detectLanguageFromNodes(collectVisibleText(rootNode, 600));
+    if (sameLanguage(lang.code, target.code)) {
+      toast('当前界面已经是' + target.label + '，无需翻译');
+      hideBar();
+      return false;
+    }
+    const nodes = collectTextNodes(rootNode, 600, { all: target.code !== 'zh-CN' });
+    if (!nodes.length) { toast('当前界面没有可翻译的文本'); return false; }
+
+    // 重复文本合并为一次模型请求，再一次性应用到所有节点，节省额度并提高覆盖率。
+    const groups = [];
+    const byText = new Map();
+    nodes.forEach(function (item) {
+      let group = byText.get(item.trimmed);
+      if (!group) {
+        group = { trimmed: item.trimmed, nodes: [] };
+        byText.set(item.trimmed, group);
+        groups.push(group);
+      }
+      group.nodes.push(item);
+    });
+    const batches = chunkTextItems(groups, 20, 3000);
 
     busyTranslate = true;
-    const lang = detectLanguageFromNodes(collectVisibleText(rootNode, 600));
-    renderBar('busy', { label: lang.label });
+    const wanted = mode === 'bilingual' ? 'bilingual' : 'replace';
+    // 先建立会话并在每个节点写入时登记原文：中途失败仍可还原，不会留下半页翻译。
+    session = { key: key, surface: surface, nodes: [], mode: wanted, count: 0 };
+    renderBar('busy', { label: lang.label, done: 0, total: groups.length });
     try {
       let translated = 0;
-      const wanted = mode === 'bilingual' ? 'bilingual' : 'replace';
-      const saved = [];
-      for (let i = 0; i < nodes.length; i += 20) {
-        const batch = nodes.slice(i, i + 20);
-        const result = await translateBatch(batch, lang.code === 'en' ? '英语' : lang.label);
-        if (!result) throw new Error('invalid-translation');
-        batch.forEach(function (item, index) {
+      let handled = 0;
+      for (let b = 0; b < batches.length; b++) {
+        const batch = batches[b];
+        const result = await translateBatch(batch, lang.label, target);
+        batch.forEach(function (group, index) {
           const value = String(result[index] || '').trim();
           if (!value) return;
-          const core = wanted === 'bilingual' ? item.trimmed + '（' + value + '）' : value;
-          item.node.data = padOriginal(item.original, core);
-          saved.push({ node: item.node, original: item.original });
-          translated++;
+          group.nodes.forEach(function (item) {
+            const core = wanted === 'bilingual' ? item.trimmed + '（' + value + '）' : value;
+            item.node.data = padOriginal(item.original, core);
+            session.nodes.push({ node: item.node, original: item.original });
+            translated++;
+          });
         });
+        handled += batch.length;
+        session.count = translated;
+        if (b + 1 < batches.length) {
+          renderBar('busy', { label: lang.label, done: handled, total: groups.length });
+        }
       }
-      session = { key: key, surface: surface, nodes: saved, mode: wanted, count: translated };
+      if (translated === 0) throw new Error('empty-translation');
       if (ctx.refreshSurface) ctx.refreshSurface(surface);
       renderBar('done', { count: translated, mode: wanted });
       toast('已翻译 ' + translated + ' 处文本');
-      chat.push({ role: 'assistant', content: '已把当前界面的 ' + translated + ' 处文本翻译成中文' + (wanted === 'bilingual' ? '（中英对照）' : '') + '。' });
+      chat.push({ role: 'assistant', content: '已把当前界面的 ' + translated + ' 处文本翻译成' + target.label + (wanted === 'bilingual' ? '（双语对照）' : '') + '。' });
       if (panelOpen) renderLog();
       updateActionState();
+      return true;
     } catch (error) {
+      if (session && !session.nodes.length) session = null;
+      if (session && session.nodes.length && ctx.refreshSurface) ctx.refreshSurface(surface);
+      updateActionState();
       renderBar('error', { message: friendlyError(error) });
       toast(friendlyError(error));
+      return false;
     } finally {
       busyTranslate = false;
     }
@@ -981,6 +1150,8 @@
     headTools.appendChild(iconButton('settings', 'AI 设置', gearMarkup(), function () {
       if (ctx.openSettings) ctx.openSettings('ai');
     }));
+    headTools.appendChild(iconButton('clear', '清空对话',
+      '<path d="M5 7h14M9 7V4h6v3M7 7l1 12h8l1-12M10 11v5M14 11v5"/>', clearChat));
     headTools.appendChild(iconButton('close', '关闭', '<path d="M6 6l12 12M18 6L6 18"/>', function () { setOpen(false); }));
     head.appendChild(headTools);
     head.addEventListener('pointerdown', startDrag);
@@ -994,7 +1165,7 @@
       ['summary', '总结页面'],
       ['understand', '理解界面'],
       ['translate', '翻译页面'],
-      ['bilingual', '中英对照'],
+      ['bilingual', '双语对照'],
       ['restore', '还原原文']
     ].forEach(function (pair) {
       const btn = document.createElement('button');
@@ -1127,9 +1298,9 @@
   }
 
   function buildMessages(attachContext) {
-    const messages = chat.filter(function (m) { return !m.error; }).map(function (m) {
+    const messages = trimConversation(chat.filter(function (m) { return !m.error; }).map(function (m) {
       return { role: m.role === 'user' ? 'user' : 'assistant', content: m.content };
-    });
+    }), 24, 24000);
     if (attachContext) {
       const context = pageContextText(3000);
       if (context && messages.length) {
@@ -1137,6 +1308,13 @@
       }
     }
     return messages;
+  }
+
+  function clearChat() {
+    if (busyChat) { toast('正在回复，暂时不能清空对话'); return false; }
+    chat = [];
+    renderLog();
+    return true;
   }
 
   async function sendChat(text) {
@@ -1240,15 +1418,23 @@
     setOpen: setOpen,
     toggle: toggle,
     isOpen: function () { return panelOpen; },
+    clearChat: clearChat,
     translatePage: translatePage,
     restoreTranslation: restoreTranslation,
     hasTranslation: hasTranslation,
+    targetLanguage: function () { return translationTarget(settings().aiTranslateTarget); },
+    translationTarget: translationTarget,
+    translationTargets: function () { return TRANSLATE_TARGETS.map(function (pair) { return pair.slice(); }); },
     surfaceLanguage: surfaceLanguage,
     onSurfaceChange: onSurfaceChange,
     detectLanguage: detectLanguage,
+    detectLatinLanguage: detectLatinLanguage,
+    sameLanguage: sameLanguage,
     detectLanguageFromNodes: detectLanguageFromNodes,
     collectVisibleText: collectVisibleText,
     parseTranslations: parseTranslations,
-    collectTextNodes: collectTextNodes
+    collectTextNodes: collectTextNodes,
+    chunkTextItems: chunkTextItems,
+    trimConversation: trimConversation
   };
 });

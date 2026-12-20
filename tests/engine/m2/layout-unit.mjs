@@ -85,4 +85,37 @@ test('flex min-content floors freeze and redistribute without CJK overflow',()=>
  assert.equal(Math.round(id(doc,'fixed')._box.contentW),100);
  assert.equal(Math.round(id(doc,'rest')._box.contentW),300);
 });
+test('grid-auto-rows sizes implicit rows and stretches auto-height items',()=>{
+ const {doc}=make('<div id="g">'+'<div></div>'.repeat(4)+'</div>',
+  '#g{display:grid;grid-template-columns:100px 100px;grid-auto-rows:40px;width:200px}');
+ const g=id(doc,'g');
+ assert.equal(g._style.gridAutoRows,'40px');
+ assert.equal(g._box.h,80);
+ assert.deepEqual(JSON.parse(JSON.stringify(g.children.map(c=>[c._box.x,c._box.y,c._box.w,c._box.h]))),[
+   [0,0,100,40],[100,0,100,40],[0,40,100,40],[100,40,100,40]
+ ]);
+});
+test('grid-auto-rows cycles a track list and combines row/column gaps',()=>{
+ const {doc}=make('<div id="g">'+'<div></div>'.repeat(5)+'</div>',
+  '#g{display:grid;grid-template-columns:repeat(3,100px);grid-auto-rows:20px 30px;gap:10px 5px;width:310px}');
+ const g=id(doc,'g');
+ assert.deepEqual(JSON.parse(JSON.stringify(g.children.map(c=>c._box.y))),[0,0,0,30,30]);
+ assert.deepEqual(JSON.parse(JSON.stringify(g.children.slice(0,3).map(c=>c._box.x))),[0,105,210]);
+ assert.deepEqual(JSON.parse(JSON.stringify(g.children.map(c=>c._box.h))),[20,20,20,30,30]);
+ assert.equal(g._box.h,60);
+});
+test('grid-auto-columns fills implicit columns from explicit placement',()=>{
+ const {doc}=make('<div id="g"><div id="a" style="grid-column:2"></div><div id="b" style="grid-column:3"></div></div>',
+  '#g{display:grid;grid-template-columns:60px;grid-auto-columns:40px 30px;grid-auto-rows:10px;width:130px}#g>div{height:10px}');
+ const g=id(doc,'g');
+ assert.equal(g._box.w,130);
+ assert.deepEqual(JSON.parse(JSON.stringify([id(doc,'a')._box.x,id(doc,'a')._box.w,id(doc,'b')._box.x,id(doc,'b')._box.w])),[60,40,100,30]);
+ assert.equal(id(doc,'a')._box.h,10);
+});
+test('grid stretch keeps an explicitly sized item height',()=>{
+ const {doc}=make('<div id="g"><div id="a"></div></div>',
+  '#g{display:grid;grid-template-columns:80px;grid-auto-rows:40px;width:80px}#a{height:12px}');
+ assert.equal(id(doc,'a')._box.h,12);
+ assert.equal(id(doc,'a')._box.y,0);
+});
 console.log(JSON.stringify({suite:'M2 layout-unit',passed,failed:0,measurement:'deterministic mock; no visual pixel claim'}));

@@ -753,6 +753,8 @@
       gridTemplateColumns: null,
       gridTemplateRows: null,
       gridTemplateAreas: null,
+      gridAutoColumns: null,
+      gridAutoRows: null,
       gridColumn: null,
       gridRow: null,
       gridArea: null,
@@ -1176,6 +1178,8 @@
     if (raw['grid-template-columns']) style.gridTemplateColumns = raw['grid-template-columns'];
     if (raw['grid-template-rows']) style.gridTemplateRows = raw['grid-template-rows'];
     if (raw['grid-template-areas']) style.gridTemplateAreas = raw['grid-template-areas'];
+    if (raw['grid-auto-columns']) style.gridAutoColumns = raw['grid-auto-columns'];
+    if (raw['grid-auto-rows']) style.gridAutoRows = raw['grid-auto-rows'];
     if (raw['grid-column']) style.gridColumn = raw['grid-column'];
     if (raw['grid-row']) style.gridRow = raw['grid-row'];
     if (raw['grid-area']) style.gridArea = raw['grid-area'];

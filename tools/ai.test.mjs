@@ -47,9 +47,9 @@ test('translation candidates and detection samples differ by design', () => {
   const sample = ai.collectVisibleText(document, 600);
   assert.deepEqual(sample, ['GitHub', '首页', '番剧']);
   assert.equal(ai.detectLanguageFromNodes(sample).code, 'zh');
-  // 翻译候选仍然只收含拉丁字母的节点：中文不需要翻译
+  // 翻译候选只收含拉丁字母的节点，且同样跳过隐藏子树：中文不需要翻译
   assert.deepEqual(ai.collectTextNodes(document, 40).map((n) => n.trimmed),
-    ['GitHub', 'Nihongo no tekisuto 日本語のテキストです']);
+    ['GitHub']);
 });
 
 test('custom providers only accept http(s) base URLs without embedded credentials', () => {
@@ -75,4 +75,65 @@ test('providers cover domestic and overseas presets', () => {
   }
   assert.equal(ai.providers().find((p) => p.id === 'claude').kind, 'anthropic');
   assert.equal(ai.providers().find((p) => p.id === 'gemini').kind, 'gemini');
+});
+
+test('Latin-script pages are detected by function words instead of all being called English', () => {
+  assert.equal(ai.detectLatinLanguage('Bienvenue dans votre navigateur. Cette page contient des paramètres et des options pour vous.'), 'fr');
+  assert.equal(ai.detectLatinLanguage('Willkommen in Ihrem Browser. Diese Seite enthält Einstellungen und Optionen für Sie.'), 'de');
+  assert.equal(ai.detectLatinLanguage('Bienvenido a tu navegador. Esta página contiene ajustes y opciones para ti.'), 'es');
+  assert.equal(ai.detectLatinLanguage('Bem-vindo ao seu navegador. Esta página contém configurações e opções para você.'), 'pt');
+  assert.equal(ai.detectLatinLanguage('Benvenuto nel tuo browser. Questa pagina contiene impostazioni e opzioni per te.'), 'it');
+  assert.equal(ai.detectLatinLanguage('Xin chào, đây là trang cấu hình dành cho bạn. Bạn có thể thay đổi tùy chọn trong trang này.'), 'vi');
+  assert.equal(ai.detectLatinLanguage('Welcome to Aurora. This page is rendered by the kernel.'), 'en');
+  assert.equal(ai.detectLatinLanguage('GitHub'), 'en');
+  assert.equal(ai.detectLanguage('\u0e2a\u0e27\u0e31\u0e2a\u0e14\u0e35\u0e04\u0e38\u0e13\u0e2a\u0e39\u0e48\u0e2b\u0e19\u0e49\u0e32\u0e19\u0e35\u0e49\u0e40\u0e1b\u0e47\u0e19\u0e2b\u0e19\u0e49\u0e32\u0e17\u0e14\u0e2a\u0e2d\u0e1a\u0e20\u0e32\u0e29\u0e32\u0e44\u0e17\u0e22').code, 'th');
+});
+
+test('translation targets are validated and cover non-Chinese output', () => {
+  assert.deepEqual(ai.translationTarget('ja'), { code: 'ja', label: '日语', short: '日语' });
+  assert.equal(ai.translationTarget('not-a-language').code, 'zh-CN');
+  assert.ok(ai.translationTargets().some((pair) => pair[0] === 'en'));
+});
+
+test('translation batches respect both item and character limits', () => {
+  const items = ['a'.repeat(100), 'b'.repeat(100), 'c'.repeat(100), 'd'.repeat(100)];
+  assert.equal(ai.chunkTextItems(items, 2, 10000).length, 2);
+  assert.deepEqual(ai.chunkTextItems(items, 20, 250).map((batch) => batch.length), [2, 2]);
+  const long = ['x'.repeat(600), 'y'.repeat(10)];
+  assert.equal(ai.chunkTextItems(long, 20, 256).length, 2);
+});
+
+test('chat history keeps the newest bounded window and starts with a user turn', () => {
+  const messages = [
+    { role: 'user', content: 'u1' }, { role: 'assistant', content: 'a1' },
+    { role: 'user', content: 'u2' }, { role: 'assistant', content: 'a2' },
+    { role: 'user', content: 'u3' }
+  ];
+  assert.deepEqual(ai.trimConversation(messages, 2, 10000).map((m) => m.content), ['u3']);
+  assert.deepEqual(ai.trimConversation(messages, 4, 10000).map((m) => m.content), ['a1', 'u2', 'a2', 'u3'].slice(1));
+  assert.deepEqual(ai.trimConversation(messages, 24, 1000).map((m) => m.content), ['u1', 'a1', 'u2', 'a2', 'u3']);
+});
+
+test('translation candidates skip hidden, no-translate, and translate=no subtrees', () => {
+  const text = (data) => ({ nodeType: 3, data });
+  const element = (tagName, children, extra) => Object.assign({ nodeType: 1, tagName, attributes: {}, children }, extra || {});
+  const root = element('body', [
+    element('p', [text('Visible label')]),
+    element('p', [text('Hidden label')], { _style: { display: 'none' } }),
+    element('p', [text('No translate class')], { attributes: { class: 'foo notranslate bar' } }),
+    element('p', [text('Declared no translate')], { attributes: { translate: 'no' } })
+  ]);
+  assert.deepEqual(ai.collectTextNodes(root, 20).map((item) => item.trimmed), ['Visible label']);
+});
+
+test('non-Chinese targets include Chinese source nodes while the default target skips them', () => {
+  const text = (data) => ({ nodeType: 3, data });
+  const element = (tagName, children) => ({ nodeType: 1, tagName, attributes: {}, children });
+  const root = element('body', [element('p', [text('中文标题')]), element('p', [text('English label')])]);
+  assert.deepEqual(ai.collectTextNodes(root, 20).map((item) => item.trimmed), ['English label']);
+  assert.deepEqual(ai.collectTextNodes(root, 20, { all: true }).map((item) => item.trimmed), ['中文标题', 'English label']);
+  assert.equal(ai.sameLanguage('zh', 'zh-CN'), true);
+  assert.equal(ai.sameLanguage('zh', 'zh-TW'), false);
+  assert.equal(ai.sameLanguage('en', 'en-US'), true);
+  assert.equal(ai.sameLanguage('en', 'ja'), false);
 });

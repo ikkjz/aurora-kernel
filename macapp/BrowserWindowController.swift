@@ -478,7 +478,7 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
         guard !text.isEmpty, let url = Self.resolveURL(text) else { return }
         // 内置设置页：独立标签，绝不像普通网址那样替换掉当前网页。
         if Self.isSettingsURL(url) {
-            openSettingsPage(url: url)
+            openSettingsURL(url)
             return
         }
         // 起始页同样不替换正在看的网页：当前已是内置页面就原地返回，否则新开标签。
@@ -623,10 +623,11 @@ final class BrowserWindowController: NSWindowController, WKScriptMessageHandler 
             return
         }
         guard let url = URL(string: "aurora://settings") else { return }
-        openSettingsPage(url: url)
+        openSettingsURL(url)
     }
 
-    func openSettingsPage(url: URL) {
+    /// 独立的 URL 重载使用不同方法名，避免 #selector(openSettingsPage) 在 Swift 中产生歧义。
+    func openSettingsURL(_ url: URL) {
         if let existing = tabs.first(where: { isSettingsTab($0) }) {
             if existing !== activeTab { activate(existing) }
             existing.load(url)

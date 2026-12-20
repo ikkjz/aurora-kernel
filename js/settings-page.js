@@ -32,6 +32,7 @@
     accessibility: '<circle cx="12" cy="5.6" r="1.9"/><path d="M5.5 9.4h13"/><path d="M12 9.4v4.2M12 13.6l-2.4 5M12 13.6l2.4 5"/>',
     reset: '<path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3"/><path d="M4.5 4.5V9H9"/>',
     ai: '<path d="M12 3.5l1.8 5.2 5.2 1.8-5.2 1.8L12 17.5l-1.8-5.2L5 10.5l5.2-1.8z"/><path d="M18.6 15.2l.7 2 2 .7-2 .7-.7 2-.7-2-2-.7 2-.7z"/>',
+    userscripts: '<path d="M8.5 7.5 4.5 12l4 4.5M15.5 7.5l4 4.5-4 4.5M14 5.5l-4 13"/>',
     settings: '<path d="M10.29 2.76A9.4 9.4 0 0 1 13.71 2.76L13.66 5.2A7 7 0 0 1 15.64 6.02L17.32 4.25A9.4 9.4 0 0 1 19.75 6.68L17.98 8.36A7 7 0 0 1 18.8 10.34L21.24 10.29A9.4 9.4 0 0 1 21.24 13.71L18.8 13.66A7 7 0 0 1 17.98 15.64L19.75 17.32A9.4 9.4 0 0 1 17.32 19.75L15.64 17.98A7 7 0 0 1 13.66 18.8L13.71 21.24A9.4 9.4 0 0 1 10.29 21.24L10.34 18.8A7 7 0 0 1 8.36 17.98L6.68 19.75A9.4 9.4 0 0 1 4.25 17.32L6.02 15.64A7 7 0 0 1 5.2 13.66L2.76 13.71A9.4 9.4 0 0 1 2.76 10.29L5.2 10.34A7 7 0 0 1 6.02 8.36L4.25 6.68A9.4 9.4 0 0 1 6.68 4.25L8.36 6.02A7 7 0 0 1 10.34 5.2Z"/><circle cx="12" cy="12" r="3.1"/>'
   };
 
@@ -499,16 +500,20 @@
     renderPane();
 
     const translateCard = card(inner, '界面翻译');
+    translateCard.appendChild(row('目标语言', 'AI 识别页面语言后，把它翻译成所选语言', select(
+      ctx.aiTranslateTargets(), ctx.aiTranslateTarget(), function (value) { ctx.aiSetTranslateTarget(value); })));
     translateCard.appendChild(row('默认翻译方式', '翻译条与「翻译页面」使用的方式', select([
-      ['replace', '翻译成中文（替换原文）'],
-      ['bilingual', '中英对照']
+      ['replace', '翻译成目标语言（替换原文）'],
+      ['bilingual', '双语对照']
     ], ctx.aiTranslateMode(), function (value) { ctx.aiSetTranslateMode(value); })));
-    translateCard.appendChild(row('非中文界面提示', '检测到英语、日语、韩语等界面时，在顶部提示翻译', toggle(ctx.aiTranslatePrompt(), function (on) {
+    translateCard.appendChild(row('非目标语言提示', '检测到英语、日语、韩语等非目标语言界面时，在顶部提示翻译', toggle(ctx.aiTranslatePrompt(), function (on) {
       ctx.aiSetTranslatePrompt(on);
     })));
     const lang = ctx.aiSurfaceLanguage();
+    const targetCode = String(ctx.aiTranslateTarget() || 'zh-CN').split('-')[0];
+    const sameLanguage = lang.code !== 'und' && lang.code === targetCode;
     translateCard.appendChild(row('当前界面语言', '自动识别界面主要语言', el('span', 'sp-muted',
-      lang.label + (lang.code === 'zh' ? ' · 无需翻译' : lang.code === 'und' ? '' : ' · 可翻译'))));
+      lang.label + (sameLanguage ? ' · 已是目标语言' : lang.code === 'und' ? '' : ' · 可翻译'))));
     const transWrap = el('div', 'sp-row-control');
     transWrap.appendChild(button('立即翻译', null, function () { ctx.aiTranslateNow(ctx.aiTranslateMode()); }));
     transWrap.appendChild(button('还原', null, function () { ctx.aiRestoreTranslation(); }));
@@ -1154,11 +1159,84 @@
 
   /* ---------------- 分区注册 ---------------- */
 
+  function pluginErrorText(error) {
+    const code = String(error && error.message || error || '');
+    if (code === 'missing-header') return '缺少 ==UserScript== 元数据头';
+    if (code === 'missing-name') return '脚本缺少 @name';
+    if (code === 'missing-match') return '脚本至少需要一个 @match 或 @include';
+    if (code === 'source-too-large') return '脚本超过 300 KB 上限';
+    return code || '安装失败';
+  }
+
+  function buildPlugins(inner) {
+    const scripts = ctx.userscriptList();
+    const summary = card(inner, '用户脚本');
+    summary.appendChild(row('运行范围', '自研内核打开的 HTTP(S) 页面；匹配规则命中时自动执行', el('span', 'sp-muted',
+      ctx.userscriptActiveCount() ? '当前页面 ' + ctx.userscriptActiveCount() + ' 个' : '已就绪')));
+    summary.appendChild(row('兼容性', 'Tampermonkey 风格元数据头与常用 GM API，另有 browser.storage / tabs 子集',
+      el('span', 'sp-badge', '用户脚本 MVP')));
+
+    const installCard = card(inner, '安装 / 更新');
+    const wrap = el('div', 'sp-userscript-install');
+    const area = el('textarea', 'txt sp-userscript-source');
+    area.rows = 13;
+    area.spellcheck = false;
+    area.placeholder = '粘贴包含 ==UserScript== 元数据头的用户脚本，例如 // @match https://example.com/*';
+    wrap.appendChild(area);
+    const actions = el('div', 'sp-userscript-actions');
+    const status = el('div', 'sp-status');
+    actions.appendChild(button('安装 / 更新', 'primary', function () {
+      try {
+        const record = ctx.userscriptInstall(area.value);
+        status.className = 'sp-status success';
+        status.textContent = '已安装 ' + record.name + ' ' + record.version;
+        ctx.toast('用户脚本已安装，刷新目标页面后生效');
+        ctx.openSection('plugins');
+      } catch (error) {
+        status.className = 'sp-status error';
+        status.textContent = pluginErrorText(error);
+      }
+    }));
+    actions.appendChild(button('填入示例', null, function () { area.value = ctx.userscriptExample(); }));
+    actions.appendChild(button('清空', null, function () { area.value = ''; area.focus(); }));
+    wrap.appendChild(actions);
+    wrap.appendChild(status);
+    installCard.appendChild(wrap);
+
+    const listCard = card(inner, '已安装脚本（' + scripts.length + '）');
+    if (!scripts.length) empty(listCard, '还没有用户脚本。可以从示例开始，或粘贴一个油猴脚本安装。');
+    scripts.forEach(function (script) {
+      const controls = el('div', 'sp-userscript-row-actions');
+      controls.appendChild(toggle(script.enabled, function (on) {
+        ctx.userscriptSetEnabled(script.id, on);
+        ctx.toast((on ? '已启用 ' : '已停用 ') + script.name + '，刷新页面后生效');
+        ctx.openSection('plugins');
+      }));
+      controls.appendChild(button('编辑', null, function () {
+        area.value = script.source;
+        area.focus();
+        area.scrollIntoView({ block: 'nearest' });
+      }));
+      controls.appendChild(button('删除', 'danger', function () {
+        ctx.userscriptRemove(script.id);
+        ctx.toast('已删除 ' + script.name);
+        ctx.openSection('plugins');
+      }));
+      const matchers = (script.matches || []).concat(script.includes || []).slice(0, 3).join(' · ');
+      const desc = (script.version ? 'v' + script.version + ' · ' : '') +
+        (script.description ? script.description + ' · ' : '') + matchers;
+      listCard.appendChild(row(script.name, desc, controls));
+    });
+
+    note(inner, '用户脚本只在自研内核页面运行，刷新或重新打开目标页面后生效；暂不支持 @require、@resource 与原生 WebView 页面。脚本与页面共享脚本环境，可读取页面内容和本地脚本存储，请只安装来源可信的脚本。');
+  }
+
   const SECTIONS = [
     { key: 'account', label: '账户', desc: '登录 Aurora 账户，在设备之间同步数据', icon: 'account', keys: ['账户', '登录', '同步', '账号', '设备'], build: buildAccount },
     { key: 'appearance', label: '外观', desc: '主题、玻璃色彩、起始页问候语与整体视觉风格', icon: 'appearance', keys: ['主题', '外观', '深色', '浅色', '液态玻璃', '极光', '颜色', '抹茶', '森林', '深海', '樱花', '琥珀', '问候语'], build: buildAppearance },
     { key: 'search', label: '搜索引擎', desc: '地址栏与起始页搜索使用的引擎', icon: 'search', keys: ['搜索', '引擎', '百度', '谷歌', 'bing', 'duckduckgo', '搜狗', '自定义'], build: buildSearch },
     { key: 'ai', label: 'AI', desc: 'AI 服务商、侧栏助手与界面翻译', icon: 'ai', keys: ['ai', '助手', '模型', 'deepseek', 'minimax', '智谱', 'bigmodel', 'qwen', '阿里云', 'zcode', 'openai', 'claude', 'gemini', '翻译', '密钥', 'api'], build: buildAI },
+    { key: 'plugins', label: '用户脚本', desc: '安装 Tampermonkey 风格脚本，通过 GM 与浏览器 API 扩展自研内核页面', icon: 'userscripts', keys: ['插件', '用户脚本', '油猴', 'tampermonkey', 'greasemonkey', 'userscript', 'gm', '扩展', 'api'], build: buildPlugins },
     { key: 'passwords', label: '密码管理', desc: '本地加密保存账号，自动识别登录表单并填充', icon: 'passwords', keys: PASSWORD_KEYS, build: buildPasswords },
     { key: 'privacy', label: '隐私与安全', desc: '广告拦截、Cookie、清除浏览数据与跟踪保护', icon: 'privacy', keys: ['隐私', '安全', '广告', '拦截', 'cookie', '清除', '记录', '跟踪', '本地数据'], build: buildPrivacy },
     { key: 'permissions', label: '网站权限', desc: '按站点控制位置、摄像头、麦克风与通知', icon: 'permissions', keys: ['权限', '网站', '摄像头', '麦克风', '位置', '通知', '授权'], build: buildPermissions },

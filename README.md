@@ -14,6 +14,8 @@ Aurora 是一个面向学习、实验与工程验证的浏览器项目：既包�
 - **布局能力**：块级、行内、行内块、浮动与清除、Flex、Grid、表格、绝对/固定定位、滚动容器。
 - **样式能力**：`!important`、内联样式、继承、CSS 变量、媒体查询、`calc()/min()/max()/clamp()`、`::before/::after`、`@font-face`、渐变、阴影、圆角与裁剪。
 - **站点脚本沙箱**：页面脚本在隐藏 iframe 中执行；DOM 稳定后序列化回内核，再重新解析和渲染。
+- **AI 助手与界面翻译**：支持多家内置/自定义 AI 服务商、页面上下文聊天与多语言识别；翻译可分块处理、选择目标语言、双语对照并还原原文。
+- **用户脚本插件**：设置中安装 Tampermonkey 风格的 `@match` / `@include` 用户脚本，提供 `GM_*` 与 `browser.storage` / `browser.tabs` 子集；脚本在自研内核的页面脚本环境中运行。
 - **渐进首屏**：先绘制静态 HTML，再等待脚本结果，减少首屏等待。
 - **C++/WASM 渐进迁移**：CSS 解析、媒体查询、选择器、部分样式级联、布局与 Display List 等计算可下推到 WASM；能力缺失或校验失败时自动回退 JavaScript。
 - **原生网络桥**：通过原生网络层代理自研内核的 HTML、字体与资源请求，并为不同平台提供统一的资源桥接。
@@ -57,6 +59,8 @@ js/style.js                    样式级联、继承、简写与变量
 js/layout.js                   盒树与块/行内/Flex/Grid/表格/定位布局
 js/paint.js                    Canvas 绘制与 Display List 执行
 js/kernel.js                   JavaScript ↔ WASM ABI 桥接、校验与回退
+js/ai.js                       AI 服务商配置、面板聊天、语言识别与页面翻译
+js/userscripts.js              用户脚本解析、URL 匹配、持久化与沙箱注入
 kernel/include/                C++ 内核数据结构与 ABI 契约
 kernel/src/                    C++ CSS、选择器、布局、Display List 实现
 kernel/build-wasm.sh           Zig/emsdk → 纯 WebAssembly 构建
@@ -65,6 +69,16 @@ iosapp/                        UIKit + WKWebView 外壳与包内资源加载
 winapp/                        WPF + WebView2 外壳、多标签与下载
 .github/workflows/             Windows EXE 与 macOS DMG 安装包构建
 ```
+
+### 用户脚本（Tampermonkey 风格）
+
+设置中的「用户脚本」可以安装、编辑、停用和删除带 `==UserScript==` 元数据头的脚本。当前支持 `@match`、`@include`、`@exclude`、`@exclude-match`、`@run-at`、`@grant`，以及以下页面 API：
+
+- `GM_getValue` / `GM_setValue` / `GM_deleteValue` / `GM_listValues`，Promise 版 `GM.getValue` 等。
+- `GM_addStyle`、`GM_notification`、`GM_setClipboard`、`GM_openInTab`、`GM_xmlhttpRequest`。
+- `browser.storage.local`（`get` / `set` / `remove` / `clear`）、`browser.tabs.query` / `browser.tabs.create`，并提供 `AuroraBrowser` 和 `chrome` 别名。
+
+脚本在自研内核的 srcdoc 脚本沙箱里执行，每次页面加载重新运行；GM 数据保存在本机应用存储中并按脚本隔离。当前仅覆盖自研内核的 HTTP(S) 页面，尚未接入系统 WebView 普通网页；`@require`、`@resource` 暂不支持。
 
 ### 页面加载流程
 
@@ -204,6 +218,8 @@ AURORA_DEBUG=1 ./dist/Aurora.app/Contents/MacOS/Aurora
 ## 已知限制
 
 - 自研内核尚未覆盖全部现代 Web 标准，不能把它当作 Chromium 级兼容性的生产浏览器内核。
+- 用户脚本目前只在自研内核的 HTTP(S) 页面运行，尚未注入系统 WebView 网页；不支持 `@require`、`@resource`。脚本与页面共享脚本环境，请只安装来源可信的代码。
+- AI 翻译与聊天由用户配置的第三方服务商完成，需要 API Key 与服务商网络可达；译文质量、限流与隐私条款取决于所选服务商。
 - 真实网页的系统渲染路径仍受 WebKit/WebView2 管理，网页进程的最终内存由系统调度。
 - 休眠唤醒属于重新加载：会恢复地址、滚动和可恢复历史，但不会保留完整 DOM、表单输入、WASM 实例或页面脚本堆。
 - 沙箱存储不等同于真实 HTTP Cookie，不能读取用户已有网站的登录态。
