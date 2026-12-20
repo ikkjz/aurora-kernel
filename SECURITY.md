@@ -10,7 +10,7 @@ Security fixes are published through GitHub Releases. Version numbers and releas
 
 | Version | Supported | Notes |
 | --- | --- | --- |
-| 1.4.x (including `1.4.0-pre`) | :white_check_mark: | Current development line; fixes land here first |
+| 1.4.x | :white_check_mark: | Current stable line; fixes land here first |
 | 1.3.x | :warning: | Previous stable release; backports are evaluated only for severe, reproducible issues |
 | ≤ 1.2.x | :x: | No longer supported; please upgrade |
 
@@ -101,7 +101,7 @@ Aurora Browser & Kernel（以下简称 Aurora）是一个实验性跨平台浏�
 
 | 版本 | 支持状态 | 说明 |
 | --- | --- | --- |
-| 1.4.x（含 `1.4.0-pre`） | :white_check_mark: | 当前开发线，安全修复优先合入 |
+| 1.4.x | :white_check_mark: | 当前稳定版本线，安全修复优先合入 |
 | 1.3.x | :warning: | 上一稳定版，仅对严重且可复现的问题评估回补 |
 | ≤ 1.2.x | :x: | 已停止支持，请升级 |
 

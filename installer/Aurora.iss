@@ -1,5 +1,5 @@
 #ifndef MyVersion
-#define MyVersion "1.4.0-pre"
+#define MyVersion "1.4.0"
 #endif
 #define AppName "Aurora"
 #define AppPublisher "Aurora Kernel"

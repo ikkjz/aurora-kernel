@@ -33,7 +33,7 @@ body:
     attributes:
       label: 适用 Aurora 版本
       description: 在「设置 → 关于」中查看
-      placeholder: 例如 1.4.0-pre
+      placeholder: 例如 1.4.0
     validations:
       required: true
 
